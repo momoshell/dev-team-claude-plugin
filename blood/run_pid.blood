@@ -59,7 +59,7 @@ pub layer ProbeIo.Held(move vars: Vec<str>): ProbeIo needs { std.sys.Process, st
     }
 }
 
-fn signal_errno(pid: u64) -> i32 needs { std.sys.Process } {
+pub fn signal_errno(pid: u64) -> i32 needs { std.sys.Process } {
     try {
         std.sys.Process.kill(pid, 0)?
         0

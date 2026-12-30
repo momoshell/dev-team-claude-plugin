@@ -1,10 +1,10 @@
 {
   "hooks": {
     "SessionStart": [
-      { "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/crew-gates.mjs\" session-start" }] }
+      { "hooks": [{ "type": "command", "command": "out=$(crew hook session-start 2>/dev/null && printf x) || exit 0; printf '%s' \"${out%x}\"" }] }
     ],
     "PreToolUse": [
-      { "matcher": "Bash|Write|Edit", "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/crew-gates.mjs\" pre-tool-use" }] }
+      { "matcher": "Bash|Write|Edit", "hooks": [{ "type": "command", "command": "out=$(crew hook gates 2>/dev/null && printf x) || exit 0; printf '%s' \"${out%x}\"" }] }
     ]
   }
 }

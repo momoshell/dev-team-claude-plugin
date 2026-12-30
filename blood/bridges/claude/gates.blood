@@ -175,7 +175,7 @@ fn redirect(word: str) -> bool {
 
 /// `accessSync(path, X_OK)`: whether the calling user may run the absolute `path`. No directory
 /// is opened, so a folder on `PATH` needs only search permission.
-fn executable(path: str) -> bool needs { std.os.Libc } {
+pub fn executable(path: str) -> bool needs { std.os.Libc } {
     let here = std.os.DirFd.from_raw(std.os.AT_FDCWD)
     let raw = std.bytes.of_str(path)
     let allowed = std.os.DirFd.access_bytes(here, raw.view_of(), 1)

@@ -39,11 +39,12 @@ pub layer WriteIo.Live: WriteIo needs { std.sys.Fs, std.sys.Clock, std.sys.Proce
         crew.journal.append_once(path, text, create)
     }
 
-    // The shell expands `~name` from the password database, as `os.homedir` reads it.
+    // The shell expands `~name` from the password database, as `os.homedir` reads it. Neither
+    // program is looked up on PATH, so none of the current folder's can run in its place.
     fn passwd_home() -> Option<str> {
-        let cmd = std.sys.command("sh")
+        let cmd = std.sys.command("/bin/sh")
         std.sys.arg(mut cmd, "-c")
-        std.sys.arg(mut cmd, "u=$$(id -un) && case $$u in *[!A-Za-z0-9._-]*) exit 1;; esac && eval \"printf %s ~$$u\"")
+        std.sys.arg(mut cmd, "u=$$(command -p id -un) && case $$u in *[!A-Za-z0-9._-]*) exit 1;; esac && eval \"printf %s ~$$u\"")
         try {
             let out = std.sys.Process.run_status(cmd)?
             if out.status is .Code { code: 0 } && out.stdout.starts_with("/") { .Some(out.stdout.clone()) } else { .None }
@@ -62,6 +63,11 @@ pub fn remove_quiet(path: str) needs { std.sys.Fs } {
 /// `/etc/passwd` and then from the system's lookup. `.None` when neither names one.
 pub fn node_home() -> Option<str> needs { std.sys.Env, std.sys.Fs, WriteIo } {
     if std.sys.Env.var("HOME") is .Some(set) { return .Some(set.clone()) }
+    unset_home()
+}
+
+/// `node_home` for a caller that has seen that there is no `HOME`.
+pub fn unset_home() -> Option<str> needs { std.sys.Fs, WriteIo } {
     let listed: Option<str> = try {
         crew.lane_core.account_home()?
     } catch {

@@ -50,7 +50,7 @@ const USAGE = [
   ['viz', '--bogus'], ['where', 'extra'], ['update', '--bogus'], ['update', '--force', '--force'],
 ]
 
-const PORTED = ['onboard', 'pause', 'lanes', 'wait', 'steps', 'record-pr', 'leftovers', 'inbox', 'show', 'ci-checks', 'start']
+const PORTED = ['onboard', 'pause', 'lanes', 'wait', 'steps', 'record-pr', 'leftovers', 'inbox', 'show', 'ci-checks', 'start', 'where', 'update']
 
 // A node that only records that it was started.
 const trip = join(scratch, 'tripped')
@@ -61,10 +61,13 @@ async function main() {
   // Usage errors match Node's (onboard's come from Blood), and CREW_NO_NODE=1 refuses by name each verb that is not in PORTED.
   assert.deepEqual([...new Set(USAGE.map(([verb]) => verb))], VERBS)
   for (const args of USAGE) {
-    const node = run(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args], { env: { CREW_HOME: checkout } })
+    // `where` and `update` act on their home and need no script in it, so their probes get an empty
+    // one: no `update` here points at the checkout or an install.
+    const env = { CREW_HOME: ['where', 'update'].includes(args[0]) ? dir('probe-home') : checkout }
+    const node = run(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args], { env })
     assert.equal(node.status, 2, `${args}: ${node.stderr}`)
-    assert.deepEqual(run(binary, args, { env: { CREW_HOME: checkout } }), node, args.join(' '))
-    if (PORTED.includes(args[0])) assert.deepEqual(run(binary, args, { env: noNode }), node, args.join(' '))
+    assert.deepEqual(run(binary, args, { env }), node, args.join(' '))
+    if (PORTED.includes(args[0])) assert.deepEqual(run(binary, args, { env: { ...noNode, ...env } }), node, args.join(' '))
     else refusal(run(binary, args, { env: noNode }), 1, new RegExp(`^crew ${args[0]}: not ported`))
   }
   for (const args of [[], [''], ['boot'], ['handshake'], ['a"b\\c\n\t\r\b\f\u0001\u001f\u007f é \u2028']]) {

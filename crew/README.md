@@ -23,8 +23,8 @@ crew closeout <lane>                                 # remove a quiet merged lan
 crew closeout <lane> --discard                       # archive a stopped lane with no PR or a CLOSED PR
 crew ci-checks list | dismiss <id> | accept <id> [--command <text>]  # failed CI steps of this project; accept adds a local check
 crew viz                                             # serve the visualizer from the crew home
-crew where                                           # the crew home, its branch and its commit
-crew update [--force]                                # fast-forward the crew home to origin/main and rebuild what changed
+crew where                                           # the crew home, its branch and its commit; Blood adds the built binary
+crew update [--force]                                # fast-forward the crew home to origin/main and rebuild what changed; Blood also builds and links the binary
 ```
 
 `crew inbox` (`crew/inbox.mjs`) lists a lane that is stopped, ready for the
@@ -79,8 +79,11 @@ not launch a run, they report the lane as unknown rather than running. When a
 returned run has started a stage and its decision is not yet recorded, they
 report it as running while `crew lanes` still reads ready for the operator.
 
-`crew` is `bin/crew.mjs`. The crew home is the checkout it lives in (symlinks
-resolved), or `CREW_HOME` when set. State lives under `~/.crew/dt-<lane>/<lane>/`:
+`crew` is `bin/crew.mjs`, or the binary that a Blood `crew update` builds in the
+home's `bin` folder and links (`blood/README.md`, Install and update). The crew home is the checkout it
+lives in (symlinks resolved), or `CREW_HOME` when set. The Blood `crew where`
+adds a `binary` line: the built binary and its commit, `not built`, or
+`commit not recorded`. State lives under `~/.crew/dt-<lane>/<lane>/`:
 the brief, the task directory, the lane journal and every seat's session file.
 
 `crew onboard --seats` uses seat startup's grant checks for each seated role and
@@ -206,7 +209,7 @@ removing it by hand. With `maxActiveLanes` set, `crew start`, `crew finish --ret
 and `crew finish --rebase` refuse and name any unreadable candidate journal.
 A missing journal does not block admission.
 
-`crew update` refuses unless the crew home is on branch `stable` with no tracked changes; `--force` only overrides the refusal when processes still run from the home. `crew wait` and `crew inbox` only read and do not count.
+`crew update` refuses unless the crew home is on branch `stable` with no tracked changes; `--force` only overrides the refusal when processes still run from the home. `crew wait` and `crew inbox` only read and do not count. The Blood `update` also refuses, before it moves the home, when the Blood toolchain that the fetched `main` pins is missing or another version; `--force` does not override that.
 
 ### Stop checkpoints
 

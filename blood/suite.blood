@@ -120,7 +120,7 @@ fails { std.sys.IoError } {
         if !entry.starts_with("CREW_LANE=") { env.push(entry.clone()) }
     }
     env.push("CREW_LANE=$lane")
-    let program = if locked { std.sys.Process.self_path()? } else { words[0].clone() }
+    let program = if locked { crew.seat_hooks.pinned("")? } else { words[0].clone() }
     let args: Vec<str> = []
     let errfile = "${crew.lane_core.text(spec, "taskDir") ?? cwd}/.suite-spawn-error-${std.sys.Clock.wall().ns}"
     if locked { for one in ["suite-gate", errfile.clone()] { args.push(one.clone()) } }

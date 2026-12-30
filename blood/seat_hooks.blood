@@ -1,0 +1,97 @@
+/// How the seats Blood starts reach their hooks: `crew hook <name>` of the binary that started
+/// them, in place of the Node scripts `crew/adapters/claude-seat.settings.json` names. A shell
+/// command is refused unless that binary answers that it is allowed.
+namespace crew.seat_hooks
+
+const ALLOW: str = "crew-allow"
+const DENY: str = "crew-deny"
+const UNCHECKED: str = "Refusing Bash: the read-only check could not be run."
+
+/// The `crew` a seat's hooks run: `given`, or else the running program. A binary `crew update` has
+/// replaced is found again at its path.
+pub fn pinned(given: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    if !given.is_empty() { return given.clone() }
+    let path = std.sys.Process.self_path()?
+    if path.ends_with(" (deleted)") { "${path[0..path.len() - 10]}" } else { path }
+}
+
+fn entry(matcher: str, command: str, block: bool) -> str {
+    let matched = if matcher.is_empty() { "" } else { "\"matcher\":${std.json.encode(matcher)}," }
+    let failure = if block { ",\"onFailure\":\"block\"" } else { "" }
+    "{$matched\"hooks\":[{\"type\":\"command\",\"command\":${std.json.encode(command)}$failure}]}"
+}
+
+/// The settings of a Claude seat whose hooks run `crew`.
+pub fn settings(path: str) -> str {
+    let bin = crew.seat_transport.shq(path)
+    let fff = "if [ \"$$CREW_FFF\" != \"1\" ]; then exit 0; fi; exec $bin hook fff"
+    // Only a hook that exited 0 with `crew-allow` and nothing else allows. Everything else exits 2,
+    // which blocks the call, with the reason on standard error.
+    let readonly = "case \"$$CREW_READ_ONLY\" in 0|1) ;; *) exit 0;; esac; out=$$($bin hook readonly seat); code=$$?; if [ \"$$code\" = 0 ]; then case $$out in $ALLOW) exit 0;; '$DENY '*) printf '%s\\n' \"$${out#$DENY }\" >&2; exit 2;; esac; fi; echo '$UNCHECKED' >&2; exit 2"
+    let scout = "if [ \"$$CREW_SCOUT\" != \"1\" ]; then exit 0; fi; exec $bin hook scout"
+    let readgate = "if [ -z \"$$CREW_READGATE_STATE\" ]; then exit 0; fi; exec $bin hook readgate"
+    let brief = "if [ -z \"$$CREW_READGATE_BRIEF\" ] || [ -z \"$$CREW_READGATE_STATE\" ]; then exit 0; fi; exec $bin hook readgate"
+    let stop = "if [ -n \"$$CREW_CLAUDE_TURN_RETURN\" ]; then $bin hook turn 2>/dev/null || :; fi"
+    let warn = "if [ \"$$CREW_CLAUDE_TURN_WARN\" = 1 ]; then $bin hook turn 2>/dev/null || :; fi"
+    let before = [entry("Bash", fff, false), entry("Bash", readonly, true), entry("Agent|Task", scout, true), entry("Read|Bash", readgate, false)].to_vec()
+    "{\"attribution\":{\"commit\":\"\",\"pr\":\"\"},\"disableBundledSkills\":true,\"skillOverrides\":{\"design\":\"off\",\"doctor\":\"off\",\"plugin-authoring\":\"off\"},\"hooks\":{\"PreToolUse\":[${std.text.join(before, ",")}],\"PostToolUse\":[${entry("Read", readgate, false)}],\"PostToolUseFailure\":[${entry("Read", readgate, false)}],\"PostCompact\":[${entry("", readgate, false)}],\"SessionStart\":[${entry("compact", brief, false)}],\"Stop\":[${entry("", stop, false)}],\"PostToolBatch\":[${entry("", warn, false)}]}}"
+}
+
+/// The answer a seat's hook reads: `crew-allow`, or `crew-deny` and the reason.
+fn answer(verdict: crew.acp_permission.Verdict) -> str {
+    if verdict.allowed { ALLOW } else { "$DENY ${verdict.reason ?? ""}" }
+}
+
+/// `crew hook readonly seat`: the check of the `readonly` hook, answered. A request it does not
+/// check, anything but a Bash call with a command, gets no answer, which is not an allow.
+pub fn readonly() -> u8
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let checked = crew.bridges.claude.hook.checked(crew.bridges.claude.hook.input() ?? "")
+    let line: Option<str> = if checked is .Some(verdict) { .Some(answer(verdict)) } else { .None }
+    if crew.bridges.claude.hook.print(line) { 0 } else { 1 }
+}
+
+/// One argument holds less than 128 KiB, so a longer command goes as several.
+const PIECE: u64 = 65536
+
+/// `crew hook shell WRITES ROOT PID PIECE...`: the check of a pi seat's command, given in pieces.
+pub fn shell(args: Vec<str>) -> u8
+needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if args.len() < 4 { return 2 }
+    let pieces: Vec<str> = []
+    for i in 3..args.len() { pieces.push(args[i].clone()) }
+    let pid: u32 = try {
+        std.num.parse_u32(args[2])?
+    } catch {
+        std.Malformed { .. } => return 2,
+        std.Overflow { .. } => return 2,
+    }
+    let verdict = crew.seat.shell_verdict(crew.seat.ShellAsk { command: std.text.join(pieces, ""), writes: args[0].clone(), root: args[1].clone(), pid })
+    if crew.bridges.claude.hook.print(.Some(answer(verdict))) { 0 } else { 1 }
+}
+
+/// `seat.shell_verdict` as the `pinned` binary answers it: the refusal, or `.None` for an allow.
+/// With no time left nothing is started.
+pub fn shell_refusal(given: str, ask: crew.seat.ShellAsk, timeout_ms: u64) -> Option<str>
+needs { std.sys.Process, std.sys.Clock } {
+    if timeout_ms == 0 { return .Some(UNCHECKED) }
+    let args: Vec<str> = ["hook", "shell", ask.writes.clone(), ask.root.clone(), "${ask.pid}"].to_vec()
+    let at: u64 = 0
+    loop {
+        let end = ask.command.floor_char_boundary(std.num.min(ask.command.len(), at + PIECE))
+        args.push("${ask.command[at..end]}")
+        at = end
+        if at >= ask.command.len() { break }
+    }
+    let path = try {
+        pinned(given)?
+    } catch {
+        std.sys.IoError { .. } => return .Some(UNCHECKED),
+    }
+    let ran = crew.start_host.run(path, args, "", .None, timeout_ms, 9)
+    if ran.status == 0 && ran.error.is_empty() {
+        if ran.stdout == "$ALLOW\n" { return .None }
+        if ran.stdout.starts_with("$DENY ") { return .Some("${ran.stdout[DENY.len() + 1..ran.stdout.len()].trim()}") }
+    }
+    .Some(UNCHECKED)
+}

@@ -1,0 +1,745 @@
+/// `crew where` and `crew update`, as `bin/crew.mjs` runs them, plus the built binary and its link.
+namespace crew.update
+
+/// The limits of the commands run here. `npm` and `blood build` have none.
+@derive(Copy)
+pub struct Budgets {
+    pub git_ms: u64 = 300000
+    pub scan_ms: u64 = 10000
+    pub probe_ms: u64 = 10000
+    /// How long Git past its limit may take to stop before it is killed.
+    pub grace_ms: u64 = 2000
+}
+
+/// What a run reads from the process that starts it. It is never part of the command line.
+pub struct Host {
+    pub env: Vec<(str, str)>
+    /// The canonical folder relative paths start in.
+    pub cwd: str
+    /// This program's path.
+    pub program: str
+    pub budgets: Budgets
+}
+
+/// Why a run stopped: the line that follows `crew <verb>: `, or empty when a command already said.
+pub struct Stopped {
+    pub why: str
+}
+
+fn stopped(why: str) -> Stopped { Stopped { why: why.clone() } }
+
+fn value(host: Host, name: str) -> str {
+    crew.claude.env_of(host.env, name) ?? ""
+}
+
+fn child_env(host: Host) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..host.env.len() { out.push("${host.env[i].0}=${host.env[i].1}") }
+    out
+}
+
+/// `text` on one line, as Node's `\s*\n\s*` replacement leaves it.
+fn one_line(text: str) -> str {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let part = "${line.trim()}"
+        if !part.is_empty() { out.push(part) }
+    }
+    std.text.join(out, " ")
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+fn canonical(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+}
+
+fn parent(path: str) -> str {
+    "${std.path.parent_view(path) ?? "/"}"
+}
+
+/// `path` as the system takes it from `cwd`: no `..` is removed before links are followed.
+fn against(cwd: str, path: str) -> str {
+    if path.starts_with("/") { path.clone() } else { "$cwd/$path" }
+}
+
+/// The entries of `path` that have `name`, in order. An empty entry is `cwd` when `empties`.
+fn on_path(path: str, name: str, cwd: str, empties: bool) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for dir in path.split(":") {
+        if dir.is_empty() && !empties { continue }
+        let candidate = against(cwd, if dir.is_empty() { "$name" } else { "$dir/$name" })
+        if exists(candidate) { out.push(candidate) }
+    }
+    out
+}
+
+/// The path `name` runs as when started in `cwd`: itself when it holds a `/`, else the first PATH
+/// entry that is a file this user may execute. With none, an unusable one, so that the run fails as
+/// Node's lookup does. With no PATH at all, the system's folders are searched, as Node does; an
+/// empty PATH is `cwd`.
+fn program(host: Host, name: str, cwd: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    if name.contains("/") { return .Some(against(cwd, name)) }
+    let found = on_path(crew.claude.env_of(host.env, "PATH") ?? "/usr/bin:/bin", name, cwd, true)
+    for i in 0..found.len() {
+        if crew.claude.executable(found[i]) && crew.bridges.claude.gates.executable(found[i]) { return .Some(found[i].clone()) }
+    }
+    if found.is_empty() { .None } else { .Some(found[0].clone()) }
+}
+
+/// The compiler as `test/blood.test.mjs` finds it: the first file of that name, usable or not.
+fn compiler_file(host: Host, name: str) -> Option<str> needs { std.sys.Fs } {
+    if name.contains("/") { return .Some(against(host.cwd, name)) }
+    let found = on_path(value(host, "PATH"), name, host.cwd, false)
+    if found.is_empty() { .None } else { .Some(found[0].clone()) }
+}
+
+/// `os.homedir()`: `HOME`, even when empty, else the account's folder.
+fn user_home(host: Host) -> Option<str> needs { std.sys.Fs, crew.run_died.WriteIo } {
+    if crew.claude.env_of(host.env, "HOME") is .Some(set) { return .Some(set.clone()) }
+    crew.run_died.unset_home()
+}
+
+/// Runs `name` as `spawnSync` does, within `limit_ms`. `shown` names the command in a failure.
+/// Git is asked to stop first, so that it can remove its lock files; anything else is killed.
+fn capture(host: Host, name: str, args: Vec<str>, cwd: str, limit_ms: u64, shown: str) -> crew.start_host.Ran
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
+    let .Some(path) = program(host, name, cwd) else { fail stopped("$shown: spawnSync $name ENOENT") }
+    let ran = crew.start_host.run_graced(path, args, cwd, .Some(child_env(host)), limit_ms, if name == "git" { 15 } else { 9 }, host.budgets.grace_ms)
+    if ran.error.ends_with(" ENOBUFS") { fail stopped("$shown: output exceeded 16777216 bytes") }
+    if ran.error.ends_with(" ETIMEDOUT") { fail stopped("$shown: timed out after $limit_ms ms") }
+    if ran.error != "" { fail stopped("$shown: ${ran.error.replace("spawnSync $path ", "spawnSync $name ")}") }
+    ran
+}
+
+fn git(host: Host, home: str, args: Vec<str>) -> str
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
+    let shown = "git ${std.text.join(args.clone(), " ")}"
+    git_as(host, home, args, shown)?
+}
+
+/// `git`, with the command a failure names given apart from the one that runs.
+fn git_as(host: Host, home: str, args: Vec<str>, shown: str) -> str
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
+    let all: Vec<str> = ["-C", home.clone()].to_vec()
+    for arg in args { all.push(arg.clone()) }
+    let ran = capture(host, "git", all, host.cwd, host.budgets.git_ms, shown)?
+    if ran.status != 0 { fail stopped("$shown: ${ran.stderr.trim()}") }
+    "${ran.stdout.trim()}"
+}
+
+fn is_home(dir: str) -> bool needs { std.sys.Fs } {
+    exists(std.path.join(dir, "bin/crew.mjs")) || exists(std.path.join(dir, "blood/package.blood"))
+}
+
+/// `CREW_HOME` as Node resolves it, else the checkout the resolved program lives in.
+pub fn crew_home(host: Host) -> str needs { std.sys.Fs } fails { Stopped } {
+    let named = value(host, "CREW_HOME")
+    if !named.is_empty() { return crew.onboard_record.resolve(host.cwd, named) }
+    let dir = canonical(host.program)
+    loop {
+        let up = parent(dir)
+        if up == dir { fail stopped("cannot find the crew home; set CREW_HOME") }
+        dir = up
+        if is_home(dir) { return dir }
+    }
+}
+
+fn hash_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(crew.readgate.sha256_hex(std.sys.Fs.read(path)?.view_of()))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// The commit the binary at `binary` was built from: the one recorded for exactly its bytes.
+fn built_from(binary: str) -> Option<str> needs { std.sys.Fs } {
+    let record = try { std.sys.Fs.read_text("$binary.commit")? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let parts = "${record.trim()}".split(" ")
+    if parts.len() != 2 || !crew.published_points.valid_oid(parts[0]) || hash_of(binary) != .Some(parts[1].clone()) { return .None }
+    .Some(parts[0].clone())
+}
+
+/// What `crew where` prints.
+pub fn status(host: Host, home: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
+    let head = git(host, home, ["log", "-1", "--format=%h %s"].to_vec())?
+    let branch = git(host, home, ["rev-parse", "--abbrev-ref", "HEAD"].to_vec())?
+    let binary = std.path.join(home, "bin/crew")
+    // Only a look that found nothing says `not built`.
+    let there = try { std.sys.Fs.exists(binary)? } catch {
+        std.sys.IoError { kind, .. } => fail stopped("cannot read $binary: ${crew.journal.error_code(kind)}"),
+    }
+    let built = if !there {
+        "not built"
+    } else if built_from(binary) is .Some(commit) {
+        "$binary $commit"
+    } else {
+        "$binary commit not recorded"
+    }
+    "home    $home\nbranch  $branch\nhead    $head\nbinary  $built\n"
+}
+
+/// One running process whose executable was read.
+pub struct Image {
+    pub pid: u64
+    pub exe: str
+    pub argv: Vec<str>
+}
+
+/// The processes counted as running from `home`, one `pid command` line each: `matched`, the lines
+/// `pgrep` found, then those found by their executable under `canon`, the resolved home. This
+/// process, its parent, Node's launcher, `wait` and `inbox` are left out.
+pub fn counted(home: str, canon: str, own: Vec<u64>, matched: Vec<str>, images: Vec<Image>) -> Vec<str> {
+    let quiet: Vec<u64> = own.clone()
+    let ours: Vec<u64> = []
+    for i in 0..images.len() {
+        let exe = images[i].exe.clone()
+        if exe.ends_with(" (deleted)") { exe = "${exe[0..exe.len() - 10]}" }
+        if !exe.starts_with("$canon/") { continue }
+        if images[i].argv.len() > 1 && (images[i].argv[1] == "wait" || images[i].argv[1] == "inbox") {
+            quiet.push(images[i].pid)
+        } else {
+            ours.push(i)
+        }
+    }
+    let out: Vec<str> = []
+    let seen: Vec<u64> = []
+    for i in 0..matched.len() {
+        let line = matched[i].clone()
+        if line.is_empty() { continue }
+        let words = line.split(" ")
+        let pid: u64 = try { std.num.parse_u64(words[0].clone())? } catch {
+            std.Malformed { .. } => 0,
+            std.Overflow { .. } => 0,
+        }
+        if quiet.contains(pid) || seen.contains(pid) { continue }
+        if line.contains("$home/bin/crew.mjs") || line.contains("$home/crew/wait.mjs") || line.contains("$home/crew/inbox.mjs") { continue }
+        seen.push(pid)
+        out.push(line)
+    }
+    for i in 0..ours.len() {
+        let at = ours[i]
+        let pid = images[at].pid
+        if quiet.contains(pid) || seen.contains(pid) { continue }
+        seen.push(pid)
+        out.push("$pid ${std.text.join(images[at].argv.clone(), " ")}")
+    }
+    out
+}
+
+/// The non-empty words of `text`.
+fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.trim().split(" ") {
+        if !part.is_empty() { out.push("$part") }
+    }
+    out
+}
+
+/// One process of `/proc`, or `.None` when it has gone or may not be read.
+fn linux_image(pid: u64) -> Option<Image> needs { std.sys.Fs } {
+    try {
+        let exe = std.sys.Fs.read_link("/proc/$pid/exe")?
+        let line = std.sys.decode_utf8_lossy(std.sys.Fs.read("/proc/$pid/cmdline")?)
+        let argv: Vec<str> = []
+        for part in line.split("\0") { argv.push("$part") }
+        if argv.len() > 0 && argv[argv.len() - 1] == "" { let _ = argv.pop() ?? "" }
+        .Some(Image { pid, exe, argv })
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+fn linux_images() -> Vec<Image> needs { std.sys.Fs } fails { Stopped } {
+    let out: Vec<Image> = []
+    try {
+        for entry in std.sys.Fs.list("/proc")? {
+            let pid: u64 = try { std.num.parse_u64(entry.name)? } catch {
+                std.Malformed { .. } => 0,
+                std.Overflow { .. } => 0,
+            }
+            if pid != 0 && linux_image(pid) is .Some(image) { out.push(image) }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail stopped("cannot read the process table in /proc: ${crew.journal.error_code(kind)}"),
+    }
+    out
+}
+
+/// Every `txt` file of the processes named `crew`, as `lsof` reports them. One of them is the image
+/// and the rest are mapped libraries; their order is not relied on.
+pub fn lsof_images(text: str) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let pid: u64 = 0
+    for line in text.split("\n") {
+        if line.starts_with("p") {
+            pid = try { std.num.parse_u64("${line[1..line.len()]}")? } catch {
+                std.Malformed { .. } => 0,
+                std.Overflow { .. } => 0,
+            }
+        } else if line.starts_with("n") && line.len() > 1 && pid != 0 {
+            out.push((pid, "${line[1..line.len()]}"))
+        }
+    }
+    out
+}
+
+fn darwin_images(host: Host) -> Vec<Image>
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
+    let listed = capture(host, "lsof", ["-w", "-n", "-P", "-a", "-c", "crew", "-d", "txt", "-Fpn"].to_vec(), host.cwd, host.budgets.scan_ms, "lsof")?
+    // lsof answers 1 when nothing matches.
+    if listed.status != 0 && !(listed.status == 1 && listed.stderr.trim().is_empty()) {
+        fail stopped("lsof: ${one_line(listed.stderr)} (status ${listed.status})")
+    }
+    let out: Vec<Image> = []
+    let found = lsof_images(listed.stdout)
+    // Only a silent 1 says that nothing matched. Any other listing that names no file is unreadable.
+    if found.is_empty() && !(listed.status == 1 && listed.stdout.trim().is_empty()) {
+        fail stopped("lsof: its listing names no process file")
+    }
+    let pid: u64 = 0
+    let argv: Option<Vec<str>> = .None
+    for i in 0..found.len() {
+        if found[i].0 != pid {
+            pid = found[i].0
+            let line = capture(host, "ps", ["-ww", "-p", "$pid", "-o", "args="].to_vec(), host.cwd, host.budgets.scan_ms, "ps")?
+            argv = if line.status == 0 {
+                let comm = capture(host, "ps", ["-ww", "-p", "$pid", "-o", "comm="].to_vec(), host.cwd, host.budgets.scan_ms, "ps")?
+                let exes: Vec<str> = []
+                if comm.status == 0 { exes.push("${comm.stdout.trim()}") }
+                for k in 0..found.len() { if found[k].0 == pid { exes.push(found[k].1.clone()) } }
+                .Some(darwin_argv("${line.stdout.trim()}", exes))
+            } else if gone(pid) {
+                .None
+            } else {
+                // Still running, so it counts.
+                .Some(["(its command could not be read)"].to_vec())
+            }
+        }
+        if argv is .Some(words) { out.push(Image { pid, exe: found[i].1.clone(), argv: words.clone() }) }
+    }
+    out
+}
+
+/// The arguments in `line`, as `ps` prints them: joined by spaces, so they can be split only after
+/// a start that is shown to be the executable, one of `exes`. Else the whole line is one argument,
+/// which names no verb, so the process counts.
+fn darwin_argv(line: str, exes: Vec<str>) -> Vec<str> {
+    for i in 0..exes.len() {
+        let exe = exes[i].clone()
+        if (exe != "crew" && !exe.ends_with("/crew")) || !line.starts_with("$exe ") { continue }
+        let out: Vec<str> = [exe.clone()].to_vec()
+        for word in words("${line[exe.len() + 1..line.len()]}") { out.push(word.clone()) }
+        return out
+    }
+    [line.clone()].to_vec()
+}
+
+/// Whether there is no process `pid`. Any other answer counts it as running.
+fn gone(pid: u64) -> bool needs { std.sys.Process } { crew.run_pid.signal_errno(pid) == 3 }
+
+fn parent_pid(host: Host, linux: bool) -> u64
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
+    let me = std.sys.Process.pid()
+    try {
+        if linux {
+            let text = std.sys.Fs.read_text("/proc/self/stat")?
+            let parts = text.split(")")
+            std.num.parse_u64(words(parts[parts.len() - 1].clone())[1].clone())?
+        } else {
+            let ran = capture(host, "ps", ["-o", "ppid=", "-p", "$me"].to_vec(), host.cwd, host.budgets.scan_ms, "ps")?
+            std.num.parse_u64("${ran.stdout.trim()}")?
+        }
+    } catch {
+        std.sys.IoError { .. } => fail stopped("cannot read the parent process"),
+        std.Malformed { .. } => fail stopped("cannot read the parent process"),
+        std.Overflow { .. } => fail stopped("cannot read the parent process"),
+        _ => ?,
+    }
+}
+
+fn busy(host: Host, home: str) -> Vec<str>
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
+    let linux = exists("/proc/self/stat")
+    let flags = if linux { "-af" } else { "-fl" }
+    let shown = "pgrep $flags $home/"
+    let ran = capture(host, "pgrep", [flags.clone(), "$home/"].to_vec(), host.cwd, host.budgets.scan_ms, shown)?
+    let matched: Vec<str> = []
+    if ran.status == 0 {
+        matched = ran.stdout.split("\n")
+    } else if ran.status != 1 {
+        let why = "${ran.stderr.trim()}"
+        fail stopped("$shown: ${if why.is_empty() { "exit status ${ran.status}" } else { why }}")
+    }
+    let images = if linux { linux_images()? } else { darwin_images(host)? }
+    counted(home, canonical(home), [std.sys.Process.pid().to_u64(), parent_pid(host, linux)?].to_vec(), matched, images)
+}
+
+/// `rebuildPlan`: whether `npm ci` and `viz:build` are owed.
+fn rebuild_plan(changed: Vec<str>, has_modules: bool, has_dist: bool) -> (bool, bool) {
+    let install = changed.contains("package-lock.json") || changed.contains("package.json") || !has_modules
+    let build = install || !has_dist
+    for i in 0..changed.len() {
+        if changed[i].starts_with("visualizer/web/") || changed[i].starts_with("visualizer/shared/") { build = true }
+    }
+    (install, build)
+}
+
+/// Runs `npm` with this process's streams; it prints its own failure.
+fn npm(host: Host, home: str, args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Stopped } {
+    let .Some(path) = program(host, "npm", home) else { fail stopped("spawnSync npm ENOENT") }
+    let cmd = std.sys.command(path)
+    for arg in args { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.in_dir(mut cmd, home)
+    cmd.env = .Some(child_env(host))
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        if child.wait()? != (std.sys.Exit.Code { code: 0 }) { fail stopped("") }
+    } catch {
+        std.sys.IoError { kind, .. } => fail stopped("spawnSync npm ${crew.journal.error_code(kind)}"),
+        _ => ?,
+    }
+}
+
+/// The Blood the fetched `package.blood` pins, found as `test/blood.test.mjs` finds it, or a
+/// refusal that says what was found and where it looked.
+fn toolchain(host: Host, pin: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, crew.run_died.WriteIo } fails { Stopped } {
+    let needed = "needs Blood $pin"
+    let looked = "(looked at BLOOD_BIN, PATH and ~/.blood/bin/blood)"
+    let named = value(host, "BLOOD_BIN")
+    let found: Option<str> = .None
+    if !named.is_empty() {
+        found = compiler_file(host, named)
+    } else {
+        found = compiler_file(host, "blood")
+        let installed = against(host.cwd, "${user_home(host) ?? ""}/.blood/bin/blood")
+        if found.is_none() && exists(installed) { found = .Some(installed.clone()) }
+    }
+    let .Some(path) = found else {
+        let what = if named.is_empty() { "nothing" } else { "no $named" }
+        fail stopped("$needed; found $what $looked")
+    }
+    let version = try {
+        let ran = capture(host, path, ["--version"].to_vec(), host.cwd, host.budgets.probe_ms, "--version")?
+        if ran.status != 0 { fail stopped("--version: exit status ${ran.status}") }
+        let said = words("${ran.stdout.trim()}")
+        if said.len() < 2 { fail stopped("--version: ${one_line(ran.stdout)}") }
+        "${said[0]} ${said[1]}"
+    } catch {
+        Stopped { why } => fail stopped("$needed; found $path that could not be run: ${one_line(why)} $looked"),
+    }
+    if version != "blood $pin" { fail stopped("$needed; found $version at $path $looked") }
+    path
+}
+
+/// The toolchain to build `target`, the fetched `origin/main`, with, or `.None` when it has no
+/// Blood package.
+fn fetched_toolchain(host: Host, home: str, target: str) -> Option<str>
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, crew.run_died.WriteIo } fails { Stopped } {
+    if git(raw(host), home, ["ls-tree", "--name-only", target.clone(), "--", "blood/package.blood"].to_vec())?.is_empty() { return .None }
+    let manifest = git(raw(host), home, ["show", "$target:blood/package.blood"].to_vec())?
+    let parts = manifest.split("toolchain:")
+    let quoted = if parts.len() > 1 { parts[1].split("\"") } else { [] }
+    if quoted.len() < 3 { fail stopped("blood/package.blood of origin/main names no toolchain") }
+    .Some(toolchain(host, quoted[1].clone())?)
+}
+
+/// `host` with `name` set to `value` for the commands it runs.
+fn with_var(host: Host, name: str, value: str) -> Host {
+    let env: Vec<(str, str)> = [(name.clone(), value.clone())].to_vec()
+    for i in 0..host.env.len() { if host.env[i].0 != name { env.push((host.env[i].0.clone(), host.env[i].1.clone())) } }
+    Host { env, cwd: host.cwd.clone(), program: host.program.clone(), budgets: host.budgets }
+}
+
+/// Git reads objects as they are stored, replacements off, so that the toolchain check, the
+/// comparison of `blood/` and the export see the same files.
+fn raw(host: Host) -> Host { with_var(host, "GIT_NO_REPLACE_OBJECTS", "1") }
+
+/// `text` on one line, cut to what a failure line may carry.
+fn clipped(text: str) -> str {
+    let said = one_line(text)
+    "${said[0..said.floor_char_boundary(std.num.min(said.len(), 2000))]}"
+}
+
+/// Why the binary at `path` does not start and answer `where` for `home`, or `.None` when it does.
+fn broken(host: Host, home: str, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let probe = with_var(host, "CREW_HOME", home)
+    try {
+        let ran = capture(probe, path, ["where"].to_vec(), host.cwd, host.budgets.probe_ms, "where")?
+        if ran.status != 0 {
+            let said = clipped(ran.stderr)
+            .Some("where: exit status ${ran.status}${if said.is_empty() { "" } else { ": " }}$said")
+        } else if !ran.stdout.starts_with("home    $home\n") {
+            .Some("where: unexpected output: ${clipped(ran.stdout)}")
+        } else {
+            .None
+        }
+    } catch {
+        Stopped { why } => .Some(clipped(why)),
+    }
+}
+
+/// Whether the installed binary is one built from the `blood/` of `commit`.
+fn current(host: Host, home: str, binary: str, commit: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let .Some(built) = built_from(binary) else { return false }
+    try {
+        git(raw(host), home, ["diff", "--name-only", built, commit.clone(), "--", "blood"].to_vec())?.is_empty() && broken(host, home, binary) is .None
+    } catch {
+        Stopped { .. } => false,
+    }
+}
+
+/// Makes a folder, or a link to `target`, that is this run's own: `stem-0`, or the first name
+/// after it that is free.
+fn fresh(stem: str, target: Option<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    loop {
+        let path = "$stem-$n"
+        try {
+            if target is .Some(to) { std.sys.Fs.symlink(to, path)? } else { std.sys.Fs.create_dir_mode(path, 0o700)? }
+            return path
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => n += 1,
+            _ => ?,
+        }
+    }
+}
+
+/// Writes the files of `commit:blood` under `folder/src`, through an index of this run's own. The
+/// working folder and the home's index are not read, and no hook runs.
+fn export(host: Host, home: str, commit: str, folder: str)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
+    let own = with_var(raw(host), "GIT_INDEX_FILE", "$folder/index")
+    let quiet = ["-c", "core.hooksPath=/dev/null", "-c", "core.sparseCheckout=false"]
+    for step in [["read-tree", "$commit:blood"].to_vec(), ["checkout-index", "-a", "--prefix=$folder/src/"].to_vec()] {
+        let args: Vec<str> = []
+        for i in 0..quiet.len() { args.push("${quiet[i]}") }
+        for arg in step { args.push(arg.clone()) }
+        let _ = git_as(own, home, args, "git ${std.text.join(step.clone(), " ")}")?
+    }
+}
+
+/// Builds `bin/crew` from the files of `commit`, in a new folder beside it: runs the binary once,
+/// then renames it and its record into place.
+fn build(host: Host, home: str, blood: str, commit: str)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
+    let binary = std.path.join(home, "bin/crew")
+    let shown = "blood build crew.main"
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(home, "bin"))?
+        let folder = fresh(std.path.join(home, "bin/.crew-build-${std.sys.Process.pid()}"), .None)?
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        export(host, home, commit, folder)?
+        let staged = "$folder/crew"
+        let cmd = std.sys.command(blood)
+        for arg in ["build", "crew.main", "-o", staged.clone()] { std.sys.arg(mut cmd, arg.clone()) }
+        std.sys.in_dir(mut cmd, "$folder/src")
+        cmd.env = .Some(child_env(host))
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let ran = std.sys.Process.run_status(cmd)?
+        if ran.status != (std.sys.Exit.Code { code: 0 }) {
+            fail stopped("$shown: ${clipped("${ran.stderr}\n${ran.stdout}")}")
+        }
+        if broken(host, home, staged) is .Some(why) { fail stopped("$shown: the new binary does not run: $why") }
+        let .Some(hash) = hash_of(staged) else { fail stopped("$shown: the new binary cannot be read") }
+        std.sys.write_text("$folder/crew.commit", "$commit $hash\n")?
+        std.sys.Fs.rename(staged, binary)?
+        std.sys.Fs.rename("$folder/crew.commit", "$binary.commit")?
+    } catch {
+        std.sys.IoError { path, kind } => fail stopped("cannot write $path: ${crew.journal.error_code(kind)}"),
+        _ => ?,
+    }
+}
+
+/// What `path` is without following it, or `.None` when nothing is there.
+fn entry(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?.kind)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => ?,
+    }
+}
+
+/// Where the absolute `path` leads: each link is followed before a later `..` applies, as the
+/// system does it. Names after a missing one are kept as they are. `.None` when that cannot be
+/// decided: a `..` after anything but a folder, over 40 links, or a read error.
+fn followed(path: str) -> Option<str> needs { std.sys.Fs } {
+    // The names still to walk, the next one last.
+    let todo: Vec<str> = []
+    queue(mut todo, path)
+    let done: Vec<str> = []
+    let folder = true
+    let missing = false
+    let links: u64 = 0
+    while !todo.is_empty() {
+        let part = todo.pop() ?? ""
+        if part == "" || part == "." { continue }
+        if part == ".." {
+            if !folder { return .None }
+            let _ = done.pop() ?? ""
+            continue
+        }
+        done.push(part.clone())
+        if missing { continue }
+        let at = "/${std.text.join(done.clone(), "/")}"
+        try {
+            let kind = std.sys.Fs.lstat(at)?.kind
+            folder = kind == std.sys.FileKind.Dir
+            if kind == std.sys.FileKind.Symlink {
+                links += 1
+                if links > 40 { return .None }
+                let raw = std.sys.Fs.read_link(at)?
+                let _ = done.pop() ?? ""
+                if raw.starts_with("/") { done.clear() }
+                queue(mut todo, raw)
+                folder = true
+            }
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => {
+                missing = true
+                folder = false
+            },
+            std.sys.IoError { .. } => return .None,
+        }
+    }
+    .Some("/${std.text.join(done, "/")}")
+}
+
+/// Puts the names of `path` on `todo`, last first.
+fn queue(mut todo: Vec<str>, path: str) {
+    let parts = path.split("/")
+    for i in 0..parts.len() { todo.push("${parts[parts.len() - 1 - i]}") }
+}
+
+/// Sets `~/.local/bin/crew` to the home's binary when nothing is there or a link into this home
+/// is. Anything else is left alone; the line that says so is returned.
+fn link(host: Host, home: str) -> str needs { std.sys.Fs, std.sys.Process, crew.run_died.WriteIo } fails { Stopped } {
+    let user = user_home(host) ?? ""
+    if user.is_empty() { return "crew update: HOME is not set; no link was made\n" }
+    let path = against(host.cwd, "$user/.local/bin/crew")
+    let target = std.path.join(home, "bin/crew")
+    let left = "crew update: $path is not a link into $home; left alone\n"
+    try {
+        loop {
+            if entry(path)? is .Some(kind) {
+                if kind != std.sys.FileKind.Symlink { return left }
+                if std.sys.Fs.read_link(path)? == target { return "" }
+                // A dangling link still names its home through the folder it points into.
+                let .Some(real) = followed(path) else { return left }
+                if !real.starts_with("${canonical(home)}/") { return left }
+                let staged = fresh("$path.${std.sys.Process.pid()}", .Some(target))?
+                errdefer crew.run_died.remove_quiet(staged)
+                std.sys.Fs.rename(staged, path)?
+                return ""
+            }
+            std.sys.Fs.make_dir_all(parent(path))?
+            // None was seen, so one is made only where there is still none. Whatever is there by
+            // now is decided on like any other.
+            let made = try {
+                std.sys.Fs.symlink(target, path)?
+                true
+            } catch {
+                std.sys.IoError { kind: .Exists, .. } => false,
+                _ => ?,
+            }
+            if made { return "" }
+        }
+    } catch {
+        std.sys.IoError { path: at, kind } => fail stopped("cannot link $at: ${crew.journal.error_code(kind)}"),
+    }
+}
+
+/// Writes `text`. False when the reader has gone, which fails no step.
+fn say(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn update(host: Host, home: str, force: bool) -> u8
+needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, crew.run_died.WriteIo } fails { Stopped } {
+    let branch = git(host, home, ["rev-parse", "--abbrev-ref", "HEAD"].to_vec())?
+    if branch != "stable" {
+        std.sys.Stdio.eprintln("crew update: $home is on $branch, not stable — refusing")
+        return 1
+    }
+    if !git(host, home, ["status", "--porcelain", "--untracked-files=no"].to_vec())?.is_empty() {
+        std.sys.Stdio.eprintln("crew update: $home has local changes — refusing")
+        return 1
+    }
+    let running = busy(host, home)?
+    if !running.is_empty() && !force {
+        let lines: Vec<str> = []
+        for i in 0..running.len() { lines.push("  ${running[i]}") }
+        std.sys.Stdio.eprintln("crew update: ${running.len()} process(es) run from $home; updating would change code under them:\n${std.text.join(lines, "\n")}\nStop them, or pass --force.")
+        return 1
+    }
+    let _ = git(host, home, ["fetch", "--quiet", "origin"].to_vec())?
+    // The toolchain is checked before the home moves, and the home moves to the commit that was
+    // checked, though another fetch may move `origin/main` meanwhile.
+    let target = git(host, home, ["rev-parse", "origin/main"].to_vec())?
+    let blood = fetched_toolchain(host, home, target)?
+    let from = git(host, home, ["rev-parse", "HEAD"].to_vec())?
+    let _ = git_as(host, home, ["merge", "--ff-only", "--quiet", target.clone()].to_vec(), "git merge --ff-only --quiet origin/main")?
+    let to = git(host, home, ["rev-parse", "HEAD"].to_vec())?
+    let changed: Vec<str> = []
+    if from != to { changed = git(host, home, ["diff", "--name-only", "$from..$to"].to_vec())?.split("\n") }
+    let (install, viz) = rebuild_plan(changed, exists(std.path.join(home, "node_modules")), exists(std.path.join(home, "visualizer/web/dist/index.html")))
+    let _ = say(if from == to { "crew update: already at ${to[0..8]}\n" } else { "crew update: ${from[0..8]}..${to[0..8]}\n" })
+    if install { npm(host, home, ["ci", "--silent"].to_vec())? }
+    if viz { npm(host, home, ["run", "-s", "viz:build"].to_vec())? }
+    if blood is .Some(compiler) {
+        if !current(host, home, std.path.join(home, "bin/crew"), to) { build(host, home, compiler, to)? }
+        let _ = say(link(host, home)?)
+    }
+    if !running.is_empty() { let _ = say("crew update: --force used; restart the processes listed above to pick up the update\n") }
+    0
+}
+
+/// Runs `where` or `update [--force]`: 2 for any other arguments, before anything is run.
+pub fn run(verb: str, args: Vec<str>, host: Host) -> u8
+needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, crew.run_died.WriteIo } {
+    let force = args.len() == 1 && args[0] == "--force"
+    if !(args.is_empty() || (verb == "update" && force)) {
+        std.sys.Stdio.eprintln("usage: crew $verb${if verb == "update" { " [--force]" } else { "" }}")
+        return 2
+    }
+    try {
+        let home = crew_home(host)?
+        if verb == "where" {
+            let _ = say(status(host, home)?)
+            0
+        } else {
+            update(host, home, force)?
+        }
+    } catch {
+        Stopped { why } => {
+            if !why.is_empty() { std.sys.Stdio.eprintln("crew $verb: ${one_line(why)}") }
+            1
+        },
+    }
+}
+
+/// `run` for this process.
+pub fn verb(name: str, args: Vec<str>) -> u8
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, crew.run_died.WriteIo } {
+    try {
+        let host = Host { env: std.sys.Env.vars(), cwd: std.sys.Fs.resolve(".")?, program: std.sys.Process.self_path()?, budgets: Budgets {} }
+        run(name, args, host)
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("crew $name: io error at '$path'")
+            1
+        },
+    }
+}

@@ -3,6 +3,8 @@ namespace crew.start_host
 
 const CAP: u64 = 16777216
 const READ_NS: u64 = 2000000
+/// How long a command past its limit may ignore its signal before it is killed.
+const GRACE_NS: u64 = 2000000000
 
 /// The limits of the Git and issue reads.
 @derive(Copy)
@@ -52,7 +54,18 @@ fn pump(mut child: std.sys.IoChild, errors: bool, mut into: std.bytes.Bytes) -> 
     }
 }
 
-fn collect(mut child: std.sys.IoChild, timeout_ms: u64, stop: i32) -> Ran
+/// Sends `number` to `pid`; a process that has gone is not an error.
+fn signal_to(pid: u64, number: i32) needs { std.sys.Process } fails { std.sys.IoError } {
+    try {
+        std.sys.Process.kill(pid, number)?
+    } catch {
+        std.os.Errno { code } => {
+            if code != 3 { fail std.sys.IoError { kind: .Other { code }, path: "" } }
+        },
+    }
+}
+
+fn collect(mut child: std.sys.IoChild, timeout_ms: u64, stop: i32, grace_ns: u64) -> Ran
 needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let out = std.bytes.Bytes.new()
     let err = std.bytes.Bytes.new()
@@ -63,6 +76,7 @@ needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let program_pid = std.sys.IoChild.pid(child).to_u64()
     let deadline = std.sys.Clock.now() + timeout_ms * 1000000
     let ended: u64 = 0
+    let kill_at = std.u64.MAX
     loop {
         if out_open { out_open = pump(mut child, false, mut out)? }
         if err_open { err_open = pump(mut child, true, mut err)? }
@@ -76,14 +90,13 @@ needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
         if error.is_empty() && (std.sys.Clock.now() >= deadline || out.len() + err.len() > CAP) {
             error = if out.len() + err.len() > CAP { "ENOBUFS" } else { "ETIMEDOUT" }
             if exit.is_none() {
-                try {
-                    std.sys.Process.kill(program_pid, stop)?
-                } catch {
-                    std.os.Errno { code } => {
-                        if code != 3 { fail std.sys.IoError { kind: .Other { code }, path: "" } }
-                    },
-                }
+                signal_to(program_pid, stop)?
+                kill_at = std.sys.Clock.now() + grace_ns
             }
+        }
+        if exit.is_none() && std.sys.Clock.now() >= kill_at {
+            signal_to(program_pid, 9)?
+            kill_at = std.u64.MAX
         }
         if !out_open && !err_open { std.sys.Clock.sleep(std.time.nanos(READ_NS)) }
     }
@@ -107,6 +120,12 @@ needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
 /// inherited.
 pub fn run(program: str, args: Vec<str>, cwd: str, env: Option<Vec<str>>, timeout_ms: u64, stop: i32) -> Ran
 needs { std.sys.Process, std.sys.Clock } {
+    run_graced(program, args, cwd, env, timeout_ms, stop, GRACE_NS / 1000000)
+}
+
+/// `run`, with how long a command past its limit may ignore `stop` before it is killed.
+pub fn run_graced(program: str, args: Vec<str>, cwd: str, env: Option<Vec<str>>, timeout_ms: u64, stop: i32, grace_ms: u64) -> Ran
+needs { std.sys.Process, std.sys.Clock } {
     let cmd = std.sys.command(program)
     for arg in args { std.sys.arg(mut cmd, arg) }
     if cwd != "" { std.sys.in_dir(mut cmd, cwd) }
@@ -117,7 +136,7 @@ needs { std.sys.Process, std.sys.Clock } {
     try {
         let child = std.sys.spawn_io(cmd, options)?
         defer std.sys.IoChild.abort(move child)
-        let ran = collect(mut child, timeout_ms, stop)?
+        let ran = collect(mut child, timeout_ms, stop, grace_ms * 1000000)?
         if ran.error != "" { ran.error = "spawnSync $program ${ran.error}" }
         ran
     } catch {

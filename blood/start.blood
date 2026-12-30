@@ -702,7 +702,7 @@ fails { Refused } {
     let program = "node"
     let entry = std.path.join(host.crew_home, "crew/lean.mjs")
     if std.sys.Env.var("CREW_BLOOD_LOOP") == .Some("1") {
-        program = try { "${std.sys.Process.self_path()?}" } catch {
+        program = try { crew.seat_hooks.pinned("")? } catch {
             std.sys.IoError { .. } => fail refused("cannot launch lane $name; this executable's path is unreadable"),
         }
         entry = "lean"

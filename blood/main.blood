@@ -210,6 +210,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
             let hook: crew.claude_readgate.Hook = if name == "fff" { .Fff } else { .Readgate }
             return crew.claude_readgate.run(hook, crew.claude_readgate.environment())
         }
+        // `readonly seat` is how a seat asks: it answers an allow as well as a refusal.
+        if raw.len() == 3 && std.sys.decode_utf8_lossy(raw[1].view_of().to_vec()) == "readonly" && std.sys.decode_utf8_lossy(raw[2].view_of().to_vec()) == "seat" {
+            return crew.seat_hooks.readonly()
+        }
+        if raw.len() > 2 && std.sys.decode_utf8_lossy(raw[1].view_of().to_vec()) == "shell" {
+            let rest: Vec<str> = []
+            for i in 2..raw.len() {
+                rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
+            }
+            return crew.seat_hooks.shell(rest)
+        }
         return provide { std.sys.ProcSys } { crew.bridges.claude.hook.run(name) }
     }
     if verb == "suite-gate" && raw.len() > 2 {
@@ -225,6 +236,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
             rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
         }
         return provide { std.tasks.PoolTasks, std.sys.ProcSys } { crew.serve.run(rest) }
+    }
+    if verb == "where" || verb == "update" {
+        let rest: Vec<str> = []
+        for i in 1..raw.len() {
+            rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
+        }
+        return crew.update.verb(verb, rest)
     }
     if verb == "lanes" || verb == "wait" || verb == "pause" || verb == "steps" || verb == "record-pr" || verb == "leftovers" || verb == "inbox" || verb == "show" || verb == "ci-checks" {
         let rest: Vec<str> = []

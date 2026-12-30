@@ -11,6 +11,8 @@ const SCRIPT = 'hooks/skill-gate.mjs'
 const MANIFEST = 'hooks/hooks.json'
 const MAP_PATH = 'skills/skill-map.json'
 const ROOT = new URL('..', import.meta.url).pathname
+// A hook of an installed `crew`; its output is forwarded only when it exits 0.
+const crewHook = (name) => `out=$(crew hook ${name} 2>/dev/null && printf x) || exit 0; printf '%s' "\${out%x}"`
 const ids = ['code-less', 'backend-node', 'qa-test-writing', 'frontend-svelte', 'ui-design', 'ux']
 const pathRules = [
   { when: { paths: ['crew/**/*.mjs', 'crew/**/*.ts', 'scripts/**/*.mjs', 'hooks/**/*.mjs', 'test/**/*.mjs', 'skills/**/*.mjs', 'visualizer/**/*.mjs', 'visualizer/**/*.js', 'visualizer/**/*.svelte'] }, skills: ['dev-team:code-less'] },
@@ -157,7 +159,26 @@ test('U1 loadMap refuses an unparseable map', () => { const dir = fixture(); wri
 test('GH1 the plugin hook manifest registers only the crew gates', () => {
   const hooks = JSON.parse(readFileSync(join(ROOT, MANIFEST), 'utf8')).hooks
   assert.deepEqual(Object.keys(hooks).sort(), ['PreToolUse', 'SessionStart'])
-  for (const event of Object.values(hooks)) for (const entry of event) for (const hook of entry.hooks) assert.ok(hook.command.includes('hooks/crew-gates.mjs'))
+  const registered = (event) => hooks[event].flatMap((entry) => entry.hooks.map((hook) => hook.command))
+  assert.deepEqual(registered('SessionStart'), [crewHook('session-start')])
+  assert.deepEqual(registered('PreToolUse'), [crewHook('gates')])
+})
+test('GH3 each plugin hook command is silent without a working crew and forwards what a hook answers', () => {
+  const commands = Object.values(JSON.parse(readFileSync(join(ROOT, MANIFEST), 'utf8')).hooks).flatMap((event) => event.flatMap((entry) => entry.hooks.map((hook) => hook.command)))
+  for (const [name, body, answer] of [
+    ['no crew', null, ''],
+    ['a Node crew', 'echo "crew: unknown verb" >&2; exit 2', ''],
+    ['a hook that fails', 'echo partial; exit 1', ''],
+    ['a hook that crashes', 'echo partial; kill -9 $$', ''],
+    ['a deny', `printf '%s\\n\\n' '{"permissionDecision":"deny"}'`, '{"permissionDecision":"deny"}\n\n'],
+  ]) {
+    const bin = scratchDir('crew-hook-bin-')
+    if (body !== null) writeFileSync(join(bin, 'crew'), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
+    for (const command of commands) {
+      const result = spawnSync('/bin/sh', ['-c', command], { input: '{}', env: { PATH: bin }, encoding: 'utf8' })
+      assert.deepEqual([result.status, result.stdout, result.stderr], [0, answer, ''], name)
+    }
+  }
 })
 // MUTATION GH2: remove the ADR-059 record or its blind spot.
 test('GH2 ADR-059 records the crew gate hooks and their blind spot', () => {

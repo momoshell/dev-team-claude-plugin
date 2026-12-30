@@ -62,6 +62,8 @@ pub struct Host {
     pub env: Vec<(str, str)>
     /// Fails the turn when a session row cannot be appended.
     pub strict_record: bool = false
+    /// The `crew` the seat's hooks run; empty for the running one.
+    pub crew: str = ""
 }
 
 /// A checked request: everything the launch needs, resolved before anything is written.
@@ -492,11 +494,10 @@ pub fn set(mut vars: Vec<(str, Option<str>)>, name: str, value: str) {
 
 /// Writes the runtime's files and returns the launch. `journal` is the canonical lane journal.
 pub fn launch(plan: Plan, req: Request, host: Host, runtime: str, journal: str) -> Launch
-needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refused } {
     let prompt_file = "$runtime/system.md"
     std.sys.write_text(prompt_file, "")?
     if !plan.skills.is_empty() { write_skills(plan, runtime)? }
-    let adapters = std.path.join(host.home, "crew/adapters")
     let issued = if req.return_path.starts_with("/") { req.return_path.clone() } else { "" }
     let warn = !issued.is_empty() && plan.role == "builder" && req.partial_return_eligible
     let bash_ms = "${plan.wait_s}000"
@@ -509,27 +510,17 @@ needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     set(mut vars, "CREW_PARENT_RECORDING", session_parts[session_parts.len() - 1].clone())
     set(mut vars, "CREW_READ_ONLY", if plan.writes == "repo" { "0" } else { "1" })
     set(mut vars, "CREW_READ_ONLY_ROOT", plan.workdir)
-    set(mut vars, "CREW_READ_ONLY_NODE", plan.node)
-    set(mut vars, "CREW_READ_ONLY_HOOK", "$adapters/claude-readonly.mjs")
     set(mut vars, "CLAUDE_CODE_EXECUTABLE", plan.claude)
     set(mut vars, "CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")
     set(mut vars, "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
     set(mut vars, "CREW_FFF", if plan.fff.is_some() { "1" } else { "0" })
-    set(mut vars, "CREW_FFF_NODE", if plan.fff.is_some() { plan.node.clone() } else { "" })
-    set(mut vars, "CREW_FFF_HOOK", if plan.fff.is_some() { "$adapters/adapter-claude.mjs" } else { "" })
     set(mut vars, "CREW_SCOUT", if plan.agents.is_some() { "1" } else { "0" })
-    if plan.agents.is_some() {
-        set(mut vars, "CREW_SCOUT_NODE", plan.node)
-        set(mut vars, "CREW_SCOUT_HOOK", "$adapters/adapter-claude.mjs")
-    }
     set(mut vars, "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1")
     set(mut vars, "BASH_DEFAULT_TIMEOUT_MS", bash_ms)
     set(mut vars, "BASH_MAX_TIMEOUT_MS", bash_ms)
     set(mut vars, "CREW_CLAUDE_TURN_RETURN", issued)
     set(mut vars, "CREW_CLAUDE_TURN_STATE", if issued.is_empty() { "" } else { runtime.clone() })
     set(mut vars, "CREW_CLAUDE_TURN_JOURNAL", if issued.is_empty() { "" } else { journal.clone() })
-    set(mut vars, "CREW_CLAUDE_TURN_NODE", if issued.is_empty() { "" } else { plan.node.clone() })
-    set(mut vars, "CREW_CLAUDE_TURN_HOOK", if issued.is_empty() { "" } else { "$adapters/claude-turn-hooks.mjs" })
     set(mut vars, "CREW_CLAUDE_TURN_WARN", if warn { "1" } else { "0" })
     let window: Option<str> = .None
     if plan.role == "builder" { window = .Some("233000") }
@@ -547,8 +538,6 @@ needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
             }
         }
         set(mut vars, "CREW_READGATE_STATE", state)
-        set(mut vars, "CREW_READGATE_NODE", plan.node)
-        set(mut vars, "CREW_READGATE_HOOK", "$adapters/claude-readgate.mjs")
         // `CREW_TASK_DIR` comes from the seat's own values only.
         if plan.task_dir.is_none() { set(mut vars, "CREW_TASK_DIR", "") }
         set(mut vars, "CREW_READGATE_BRIEF", brief)
@@ -591,7 +580,9 @@ needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     }
     if plan.fff.is_none() { push_new(mut denied, "mcp__*") }
 
-    let options = "{\"model\":${std.json.encode(plan.model)},\"settingSources\":[],\"settings\":${std.json.encode("$adapters/claude-seat.settings.json")}"
+    let settings = "$runtime/claude-seat.settings.json"
+    std.sys.write_text(settings, crew.seat_hooks.settings(crew.seat_hooks.pinned(host.crew)?))?
+    let options = "{\"model\":${std.json.encode(plan.model)},\"settingSources\":[],\"settings\":${std.json.encode(settings)}"
     if plan.fff is .Some(bin) { options.push(",\"mcpServers\":{\"fff\":{\"command\":${std.json.encode(bin)},\"args\":[]}}") }
     if plan.agents is .Some(agents) { options.push(",\"agents\":$agents") }
     options.push(",\"strictMcpConfig\":true,\"allowedTools\":${json_list(unasked)},\"tools\":${json_list(allowed)}")

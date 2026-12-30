@@ -1,13 +1,14 @@
 // Runs Node's and Blood's `crew closeout` on equal synthetic lanes and compares stdout, stderr, exit code, files,
 // refs and journal rows:
 //   node closeout-world.mjs <crew binary, or - to build one> <empty folder> [case]
-// A case is numbered by its place in crew/closeout.test.mjs; without one, every case runs.
+// Without a case it runs all of them, several at a time, each in a folder of its own.
+// A case is numbered by its place in crew/closeout.test.mjs; the cases after 51 have no test there.
 // Every lane, repository and process is made here; `gh` is a stand-in script on PATH.
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFile, execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { tmpdir } from 'node:os'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { availableParallelism, tmpdir } from 'node:os'
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -34,7 +35,7 @@ const archive = join(home, '.crew-journal-archive')
 const url = 'https://github.com/o/r/pull/7'
 const env = {
   HOME: home, PATH: `${join(home, 'bin')}:${process.env.PATH}`, LANG: 'C', LC_ALL: 'C', TZ: 'UTC',
-  GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', CREW_NO_NODE: '1',
+  GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', CREW_NO_NODE: '1', CREW_HOME: resolve(dirname(crew), '..'), READY: join(scratch, 'ready'),
   GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com',
   GIT_AUTHOR_DATE: '2026-12-29T00:00:00Z', GIT_COMMITTER_DATE: '2026-12-29T00:00:00Z',
 }
@@ -85,25 +86,31 @@ const quiet = (cwd, ...args) => spawnSync('git', args, { cwd, env, encoding: 'ut
 function observe(result) {
   const state = {
     code: result.status, signal: result.signal, stdout: result.stdout, stderr: result.stderr,
-    live: files(join(home, '.crew')), archive: files(archive), tree: files(tree).filter((name) => !name.startsWith('.git:')),
+    live: files(join(home, '.crew')), archive: files(archive), tree: files(tree).filter((name) => !/^\.git[:/]/.test(name)),
     refs: quiet(checkout, 'for-each-ref', '--format=%(refname) %(objectname)'),
     worktrees: quiet(checkout, 'worktree', 'list', '--porcelain'),
     gh: existsSync(join(home, 'gh.log')) ? readFileSync(join(home, 'gh.log'), 'utf8') : '',
   }
   let text = JSON.stringify(state, null, 1)
   // A checkpoint commit carries a random token: check what it holds, then name it.
-  const saved = [...new Set([...result.stdout.matchAll(/^checkpoint ([0-9a-f]{40}):/gm)].map((match) => match[1]))]
+  const saved = [...new Set([...`${result.stdout}${text}`.matchAll(/^checkpoint ([0-9a-f]{40}):|closeout-checkpoint\\"[^{}]*\\"checkpoint\\":\\"([0-9a-f]{40})/gm)].map((match) => match[1] ?? match[2]))]
   const contents = saved.map((oid) => [quiet(checkout, 'rev-parse', `${oid}^{tree}`), quiet(checkout, 'rev-parse', `${oid}^`)])
   saved.forEach((oid, index) => { text = text.replaceAll(oid, `<checkpoint ${index}>`) })
   return { ...JSON.parse(text.replace(/(\\*"(?:at|unattributedMs)\\*": ?)\d{6,}/g, '$1<now>').replace(/(PID|pgid) \d+/g, '$1 <n>')), contents }
 }
 
+// Runs a command whose standard output is a pipe that nobody reads.
+const UNREAD = 'rm -f pipe; mkfifo pipe; exec 3<>pipe 4>pipe 3<&-; exec "$@" >&4 4>&-'
+
 // `setup` returns, when it starts processes, a function that reports what became of them.
-function compare(name, setup = () => {}, args = [lane], expect = null) {
+function compare(name, setup = () => {}, args = [lane], expect = null, unread = false) {
   const seen = [[process.execPath, [crew, 'closeout']], [binary, ['closeout']]].map(([program, first]) => {
     build()
     const after = setup()
-    const result = spawnSync(program, [...first, ...args], { cwd: scratch, env, encoding: 'utf8', timeout: 30000 })
+    const options = { cwd: scratch, env, encoding: 'utf8', timeout: 30000 }
+    const result = unread ? spawnSync('sh', ['-c', UNREAD, 'sh', program, ...first, ...args], options) : spawnSync(program, [...first, ...args], options)
+    // Node adds the stack of its write error.
+    if (unread) result.stderr = ''
     const processes = typeof after === 'function' ? after() : undefined
     return { ...observe(result), processes }
   })
@@ -126,6 +133,13 @@ const brokenGit = (pattern, status = 128) => () => {
   write(join(home, 'bin/git'), `#!/bin/sh\ncase "$*" in ${pattern}) echo 'bad config' >&2; exit ${status};; esac\nexec '${real}' "$@"\n`)
   chmodSync(join(home, 'bin/git'), 0o755)
 }
+// A `git` that runs the shell text `action` before the `nth` call that matches, or before each, with the real
+// program as $real.
+const changedAt = (pattern, action, nth = 0) => () => {
+  const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
+  write(join(home, 'bin/git'), `#!/bin/sh\nreal='${real}'\ncase "$*" in ${pattern}) echo >> '${home}/seen'; [ ${nth} = 0 ] || [ $(wc -l < '${home}/seen') = ${nth} ] && { ${action}; } >/dev/null 2>&1;; esac\nexec "$real" "$@"\n`)
+  chmodSync(join(home, 'bin/git'), 0o755)
+}
 // Deleting the branch leaves the live folder read-only, so only the move that follows fails.
 const lockedLate = () => {
   const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
@@ -137,10 +151,8 @@ const sibling = (name, origin) => () => {
   if (origin) git(join(home, name), 'remote', 'add', 'origin', origin)
 }
 
-// The seat cases observe a process, so they run on Linux only.
 function seated(setup, expect, alive, args = [lane]) {
-  if (process.platform !== 'linux') return
-  assert.equal(compare('seat', setup, args, expect).processes, alive)
+  assert.deepEqual(compare('seat', setup, args, expect).processes, alive)
 }
 
 const locator = (change = {}) => ({ event: 'start-locator', lane, worktree: tree, commonDir: join(checkout, '.git'), base: 'main', pid: deadPid, startedAt: 1, at: 1, ...change })
@@ -153,22 +165,32 @@ const dirty = () => { rows(stopped); write(join(tree, 'new.txt'), 'n\n'); write(
 const refused = () => chmodSync(join(home, '.crew'), 0o555)
 
 // Seats and processes this script starts, each reparented so that its exit is seen.
-const alive = (pid) => { try { return !/\) Z /.test(readFileSync(`/proc/${pid}/stat`, 'utf8')) } catch { return false } }
-const start = (command, args) => {
-  const pid = Number(execFileSync('sh', ['-c', 'setsid "$0" "$@" >/dev/null 2>&1 & echo $!', command, ...args], { env, cwd: scratch, encoding: 'utf8' }))
+const alive = (pid) => /^[^Z]/.test((spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout ?? '').trim())
+const end = (pid) => { const was = alive(pid); if (was) process.kill(pid, 'SIGKILL'); return was }
+const SPAWN = 'const c = require("node:child_process").spawn(process.argv[1], process.argv.slice(2), { detached: true, stdio: "ignore" }); console.log(c.pid); c.unref()'
+// A copy of Homebrew's Node finds its library only through this name, which other systems ignore.
+const LIBS = { ...env, DYLD_LIBRARY_PATH: resolve(dirname(process.execPath), '../lib') }
+const start = (command, args, cwd = scratch) => {
+  const pid = Number(execFileSync(process.execPath, ['-e', SPAWN, command, ...args], { env: LIBS, cwd, encoding: 'utf8' }))
   owned.push(pid)
-  spawnSync('sleep', ['0.2'])
   return pid
 }
-const seat = (change = {}, argument, code = 'setInterval(() => {}, 1000)') => () => {
+const DEAF = 'process.on("SIGTERM", () => {});'
+// A Node program that has run `code` when this returns, and then waits.
+const startNode = (program, code, ...args) => {
+  rmSync(env.READY, { force: true })
+  const pid = start(program, ['-e', `${code}; require("node:fs").writeFileSync(process.env.READY, ""); setInterval(() => {}, 1000)`, ...args])
+  for (let wait = 0; !existsSync(env.READY); wait++) { assert.ok(wait < 200, 'the program did not start'); spawnSync('sleep', ['0.05']) }
+  return pid
+}
+const seat = (change = {}, argument, code = '') => () => {
   const acp = join(laneDir, lane, 'seat-runtime/acp-seat-x/acp'), file = join(acp, 'builder/pgid')
-  const pid = start(process.execPath, ['-e', code, argument ?? file])
+  const pid = startNode(process.execPath, code, argument ?? file)
   const at = Date.now()
   write(file, `${pid}\n`)
   write(join(acp, '.builder.active.json'), JSON.stringify({ evidence: { kind: 'pgid', file }, pid, phase: 'running', dir: dirname(file), owner: { pid: deadPid, startedAt: at }, startedAt: at, at, ...change }))
   return () => {
-    const after = alive(pid)
-    if (after) process.kill(pid, 'SIGKILL')
+    const after = end(pid)
     // The marker differs between the two runs by its PID and times.
     for (const root of [laneDir, join(archive, `dt-${lane}`)]) rmSync(join(root, lane, 'seat-runtime'), { recursive: true, force: true })
     return after
@@ -191,7 +213,16 @@ const cases = {
   6() { compare('absent', gone, [lane], /already absent; deleted branch/) },
   7() { compare('no checkout', () => { gone(); git(checkout, 'remote', 'set-url', 'origin', 'https://github.com/o/x.git') }, [lane], /no checkout of o\/r/) },
   8() { compare('origin-less sibling', then(sibling('aaa'), gone), [lane], /deleted branch/) },
-  9() { compare('failed probe', then(sibling('aaa', 'git@github.com:o/r.git'), gone, brokenGit(`*"${checkout} remote"*`)), [lane], /could not check origin/) },
+  9() {
+    // The branch is in two checkouts of the repository, or held by a worktree that closeout may not remove.
+    compare('two checkouts', () => {
+      git(home, 'clone', '-q', checkout, 'aaa'); git(join(home, 'aaa'), 'remote', 'set-url', 'origin', 'git@github.com:o/r.git')
+      git(join(home, 'aaa'), 'branch', '-q', lane, `origin/${lane}`); gone()
+    }, [lane], /present in more than one checkout/)
+    compare('absent, branch held elsewhere', () => { gone(); git(checkout, 'worktree', 'add', '-q', '-f', join(home, 'other'), lane) }, [lane], /held by a worktree/)
+    compare('absent, locked', () => { git(checkout, 'worktree', 'lock', tree); gone() }, [lane], /held by a worktree/)
+    compare('failed probe', then(sibling('aaa', 'git@github.com:o/r.git'), gone, brokenGit(`*"${checkout} remote"*`)), [lane], /could not check origin/)
+  },
   10() {
     // The first run removes the worktree and branch and cannot move the lane; the second finishes, unless the
     // checkpoint ref cannot be looked up.
@@ -229,6 +260,28 @@ const cases = {
     compare('orphan', () => { bare(); rows(locator()); orphaned() }, discard, /already absent/)
     compare('starter alive', () => { bare(); rows(locator({ pid: process.pid, startedAt: selfStarted })); orphaned() }, discard, /may still be starting/)
     compare('pending', () => { bare(); rows(locator()); orphaned(); note('launch.pending', '') }, discard)
+    // Something changes between the proof that the lane is an orphan and its move.
+    const during = (action, expect = /^1 .*is not stopped/, call = `*"rev-parse --verify --quiet refs/heads/${lane}"`) => compare(`orphan, then ${action}`, () => { bare(); rows(locator()); orphaned(); changedAt(call, action, 2)() }, discard, expect)
+    for (const action of [`"$real" -C '${checkout}' branch ${lane}`, `mkdir '${tree}'`, `: > '${task}/closeout-start.json'`, `: > '${task}/launch.pending'`, `echo ${process.pid} > '${task}/run.pid'`,
+      `echo ${process.pid} > '${task}/finish-4.claim'`, `mv '${laneDir}' '${home}/was'; cp -Rp '${home}/was' '${laneDir}'`, `echo '{"event":"worktree-setup"}' >> '${task}/journal.jsonl'`, `mkdir -p '${archive}/dt-${lane}'`]) during(action)
+    during(`"$real" -C '${checkout}' worktree add '${tree}' -b other`, /^1 .*is not stopped/, '*"worktree list"*')
+    // A second run of a partial start, after the first one approved it.
+    const approved = (change, ...after) => () => {
+      bare(); rows(locator()); git(checkout, 'update-ref', `refs/remotes/origin/${lane}`, head())
+      note('closeout-start.json', JSON.stringify({ worktree: tree, commonDir: join(checkout, '.git'), tip: head(), ...change })); after.forEach((step) => step())
+    }
+    const removed = () => git(checkout, 'worktree', 'remove', tree)
+    compare('retry', approved({}), discard, /^0 discarded/)
+    compare('retry, worktree gone', approved({}, removed), discard, /already absent; deleted branch/)
+    compare('retry, still registered', approved({}, gone), discard, /already absent; deleted branch/)
+    compare('retry, both gone', approved({}, orphaned), discard, /and branch one already absent/)
+    compare('retry, branch gone, still registered', approved({}, gone, () => git(checkout, 'update-ref', '-d', `refs/heads/${lane}`)), discard, /^1 /)
+    for (const change of [{ tip: 'a'.repeat(40) }, { worktree: checkout }, { commonDir: home }, { tip: 'x' }]) {
+      compare(`retry, other ${Object.keys(change)}`, approved(change), discard, /no longer matches the worktree/)
+      compare(`retry, worktree gone, other ${Object.keys(change)}`, approved(change, removed), discard, /could not verify branch|no matching closeout receipt/)
+    }
+    compare('retry, junk receipt', approved({}, removed, () => note('closeout-start.json', '{')), discard, /cannot read partial closeout receipt/)
+    compare('retry, linked receipt', approved({}, () => { renameSync(join(task, 'closeout-start.json'), join(home, 'saved')); symlinkSync(join(home, 'saved'), join(task, 'closeout-start.json')) }), discard, /not a regular file/)
     compare('registered', () => { bare(); rows(locator()); git(checkout, 'update-ref', `refs/remotes/origin/${lane}`, head()) }, discard, /^0 discarded/)
     compare('branch only', () => { bare(); rows(locator()); git(checkout, 'worktree', 'remove', tree) }, discard)
   },
@@ -241,6 +294,34 @@ const cases = {
   17() { compare('dead finish, abandoned', () => { rows(stopped, { event: 'finish-ready' }, { event: 'stage-start', stage: 'finish' }, { event: 'finish-decision', choice: 'abandon' }); note('run.pid', `${deadPid}\n`) }, discard) },
   18() {
     for (const content of [`${process.pid}\n`, 'invalid']) compare(`run.pid ${content}`, () => note('run.pid', content), [lane], /is not stopped/)
+    // Linux cannot tell whether this process is the recorded one; macOS proves by its start time that it is not.
+    compare('unprovable run', () => note('run.pid', `${process.pid} 5\n`), [lane], process.platform === 'linux' ? /is not stopped/ : /^0 closed out/)
+    // Only a regular file names a process: a link could lead to another lane's, and a FIFO would block.
+    const recorded = join(home, 'recorded')
+    const linked = (name) => () => { write(recorded, `${deadPid}\n`); symlinkSync(recorded, join(task, name)) }
+    const fifo = (name) => () => execFileSync('mkfifo', [join(task, name)])
+    const open = { event: 'stage-start', stage: 'build', at: 1 }, legacy = { ...pr, actor: 'operator', stage: 'operator' }
+    for (const make of [linked, fifo]) {
+      compare('claim', make('finish-1.claim'), [lane], /is not stopped/)
+      compare('claim, discard', then(journal(stopped), make('finish-0.claim')), discard, /is not stopped/)
+      compare('claim of a dead run', then(journal(open), () => note('run.pid', `${deadPid}\n`), make('finish-1.claim')), discard, /is not stopped/)
+      compare('other claim', make('finish-7.claim'), [lane], /is not stopped/)
+      compare('reclaim', then(() => note('finish-1.claim', `${deadPid}\n`), make('finish-1.reclaim')), [lane], /is not stopped/)
+      compare('run.pid', make('run.pid'), [lane], /is not stopped/)
+      compare('run.pid of an open run', then(journal(open), make('run.pid')), discard, /is not stopped/)
+      compare('run.pid before an operator PR', then(journal(open, legacy), closed, make('run.pid')), discard, /is not stopped/)
+      compare('launch.pending', make('launch.pending'), [lane], /launch\.pending remains/)
+      compare('closeout-mode.json', make('closeout-mode.json'), [lane], /invalid closeout receipt file/)
+      compare('checkpoint-repo.json', then(gone, make('checkpoint-repo.json')), [lane], /not a regular file/)
+    }
+    compare('linked run.pid inside the lane', then(journal(open, legacy), closed, () => { note('recorded', `${deadPid}\n`); symlinkSync('recorded', join(task, 'run.pid')) }), discard, /is not stopped/)
+    // The journal grows while GitHub is asked.
+    compare('journal changed', () => write(join(home, 'bin/gh'), `#!/bin/sh\necho '{"event":"run-start"}' >> '${task}/journal.jsonl'\ncat '${home}/gh.out'\n`), [lane], /is not stopped/)
+    // On macOS `ps` proves a run dead, so a run can start while closeout, which holds the claim, checks the owners.
+    if (process.platform === 'darwin') compare('run started late', () => {
+      rows(open, legacy); closed(); note('run.pid', `${process.pid} 5\n`)
+      write(join(home, 'bin/ps'), `#!/bin/sh\n[ -e '${task}/finish-1.claim' ] && echo ${process.pid} > '${task}/run.pid'\nexec /bin/ps "$@"\n`); chmodSync(join(home, 'bin/ps'), 0o755)
+    }, discard, /is not stopped/)
     for (const file of ['finish-3.claim', 'finish-3.reclaim']) compare(file, () => { rows(stopped, pr); closed(); note(file, `${process.pid}\n`) }, discard)
     compare('unreadable claim', () => note('finish-9.claim', 'junk'), [lane], /is not stopped/)
     compare('stale claim', () => note('finish-9.claim', `${deadPid}\n`), [lane], /^0 closed out/)
@@ -278,14 +359,41 @@ const cases = {
   },
   28() {
     seated(seat(), /stopped seat builder/, false)
-    seated(seat({}, undefined, 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'), /stopped seat builder/, false)
+    seated(seat({}, undefined, DEAF), /stopped seat builder/, false)
+    // A Claude seat runs a shell command in a group of its own, which only the sweep reaches.
+    const stray = join(scratch, 'stray')
+    const code = `${DEAF} const c = require("node:child_process").spawn("sleep", ["30"], { detached: true, stdio: "ignore" }); require("node:fs").writeFileSync(${JSON.stringify(stray)}, String(c.pid))`
+    seated(() => {
+      const after = seat({ reapDescendants: true }, undefined, code)(), pid = Number(readFileSync(stray, 'utf8'))
+      owned.push(pid)
+      return () => [after(), end(pid)]
+    }, /stopped seat builder pgid <n>\n/, [false, false])
+  },
+  52() {
+    // Node reads any number in the PGID file.
+    const text = (change) => () => { const after = seat()(), file = join(laneDir, lane, 'seat-runtime/acp-seat-x/acp/builder/pgid'); write(file, change(readFileSync(file, 'utf8').trim())); return after }
+    for (const change of [(pid) => `+${pid}`, (pid) => `${pid}.0\n`, (pid) => `\u00a0${pid}`]) seated(text(change), /stopped seat builder/, false)
+    for (const change of [() => '', () => 'x', () => '1.5', () => '-7']) seated(text(change), /not proven stopped/, true)
+  },
+  53() {
     // A seat that started just before the clocks went back, as `ps` prints it in local time.
     env.TZ = 'Europe/Budapest'
-    const at = Date.parse('2026-10-24T23:30:00Z')
-    seated(then(() => {
-      write(join(home, 'bin/ps'), `#!/bin/sh\necho "$5 $5 Sun Oct 25 01:30:00 2026 ${join(laneDir, lane, 'seat-runtime/acp-seat-x/acp/builder/pgid')}"\n`)
-      chmodSync(join(home, 'bin/ps'), 0o755)
-    }, seat({ startedAt: at, at, owner: { pid: deadPid, startedAt: at } })), /stopped seat builder/, false)
+    const began = (lstart, iso, expect, left) => {
+      const at = Date.parse(iso)
+      seated(then(() => {
+        write(join(home, 'bin/ps'), `#!/bin/sh\ncase "$*" in *command=*) echo "$5 $5 ${lstart} ${join(laneDir, lane, 'seat-runtime/acp-seat-x/acp/builder/pgid')}";; *) PATH=/bin:/usr/bin exec ps "$@";; esac\n`)
+        chmodSync(join(home, 'bin/ps'), 0o755)
+      }, seat({ startedAt: at, at, owner: { pid: deadPid, startedAt: at } })), expect, left)
+    }
+    began('Sun Oct 25 01:30:00 2026', '2026-10-24T23:30:00Z', /stopped seat builder/, false)
+    // 02:30 comes twice that night: JavaScript reads the first. In spring it does not come at all.
+    began('Sun Oct 25 02:30:00 2026', '2026-10-25T00:30:00Z', /stopped seat builder/, false)
+    began('Sun Oct 25 02:30:00 2026', '2026-10-25T01:30:00Z', /not proven stopped/, true)
+    began('Sun Oct 25 03:30:00 2026', '2026-10-25T02:30:00Z', /stopped seat builder/, false)
+    began('Sun Mar 29 02:30:00 2026', '2026-03-29T01:30:00Z', /stopped seat builder/, false)
+    began('Sun Mar 29 03:30:00 2026', '2026-03-29T01:30:00Z', /stopped seat builder/, false)
+    began('Sun 25 Oct 01:30:00 2026', '2026-10-24T23:30:00Z', /stopped seat builder/, false)
+    began('zo 25 okt 01:30:00 2026', '2026-10-24T23:30:00Z', /not proven stopped/, true)
     env.TZ = 'UTC'
   },
   29() { seated(seat({ owner: { pid: process.pid, startedAt: 1 } }), /not proven stopped/, true) },
@@ -297,27 +405,22 @@ const cases = {
   31() { compare('live pid', () => { rows(stopped); note('run.pid', `${process.pid}\n`) }, discard, /is not stopped/) },
   32() {
     compare('dirty', dirty, discard, /recover with git branch/)
+    // Changes made while closeout runs.
+    const late = `echo late > '${join(tree, 'late.txt')}'`
+    compare('file after the first checkpoint', then(dirty, changedAt('*"update-ref --no-deref --create-reflog"*', late)), discard, /recover with git branch/)
+    compare('file before a clean removal', then(journal(stopped), changedAt('*"worktree remove"*', late)), discard, /^1 /)
+    compare('row after the first checkpoint', then(dirty, changedAt('*"update-ref --no-deref --create-reflog"*', `echo '{"event":"run-start"}' >> '${join(task, 'journal.jsonl')}'`)), discard, /task journal changed/)
+    // The worktree becomes one of another repository before its changes are saved, or its lane names another one.
+    compare('other repository', then(dirty, () => { git(home, 'clone', '-q', checkout, 'copy'); git(join(home, 'copy'), 'worktree', 'add', '-q', '-B', lane, join(home, 'spare'), `origin/${lane}`) },
+      changedAt('*"ls-files --stage"*', `cp '${home}/spare/.git' '${tree}/.git'`, 1)), discard, /checkpoint repository changed/)
+    compare('other repository named', then(dirty, () => { git(home, 'init', '-q', 'copy'); note('checkpoint-repo.json', JSON.stringify({ commonDir: join(home, 'copy/.git') })) }), discard, /checkpoint repository changed/)
+    // Nobody reads the output: the work goes on, and the exit code says so.
+    for (const [name, setup, args] of [['discard', dirty, discard], ['plain', undefined, [lane]], ['refused', then(dirty, unpush), discard]]) {
+      const seen = compare(`unread ${name}`, setup, args, /^1 /, true)
+      assert.equal(seen.archive.length > 0, name !== 'refused', name)
+    }
     compare('dirty, no newline', () => { dirty(); note('journal.jsonl', JSON.stringify(stopped)) }, discard, /recover with git branch/)
     compare('files in a gitlink', () => { rows(stopped); git(tree, 'update-index', '--add', '--cacheinfo', `160000,${head()},sub`); write(join(tree, 'sub/inside'), 'x') }, discard, /cannot save files inside/)
-    if (process.platform !== 'linux') return
-    const processes = () => {
-      const program = join(tree, 'ignored-sleep')
-      copyFileSync(realpathSync('/bin/sleep'), program); chmodSync(program, 0o755)
-      const inside = start(program, ['30'])
-      // A program that ignores TERM, and one in a folder whose name only starts like the worktree's.
-      const stubborn = join(tree, 'ignored-node'), beside = `${tree}-other/sleep`
-      copyFileSync(process.execPath, stubborn); chmodSync(stubborn, 0o755)
-      mkdirSync(dirname(beside)); copyFileSync(program, beside); chmodSync(beside, 0o755)
-      const deaf = start(stubborn, ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)']), other = start(beside, ['30'])
-      const visitor = Number(execFileSync('sh', ['-c', 'cd "$0" && { setsid sleep 30 >/dev/null 2>&1 & echo $!; }', tree], { encoding: 'utf8' }))
-      owned.push(visitor); spawnSync('sleep', ['0.2'])
-      return () => {
-        const after = [inside, visitor, deaf, other].map(alive)
-        for (const pid of [visitor, other]) if (alive(pid)) process.kill(pid, 'SIGKILL')
-        return after
-      }
-    }
-    assert.deepEqual(compare('worktree processes', processes, [lane], /cwd only, left running/).processes, [false, true, false, true])
   },
   33() { compare('other worktree, discard', () => { rows(stopped); note('lean.json', JSON.stringify({ id: lane, cwd: checkout })) }, discard, /is not dt-one/) },
   34() { for (const args of [[], ['--discard'], [lane, '--force'], [lane, '--discard', 'x']]) compare(`usage ${args}`, undefined, args, /^2 usage: crew closeout/) },
@@ -359,6 +462,8 @@ const cases = {
   37() {
     compare('clean', undefined, [lane], /^0 closed out one: removed .*checkpoint ref none/)
     compare('checkpoint ref', () => git(checkout, 'update-ref', `refs/crew/${lane}/checkpoint`, head()), [lane], /checkpoint ref deleted/)
+    // Deleting through the symbolic ref would delete `main`.
+    compare('symbolic checkpoint ref', () => git(checkout, 'symbolic-ref', `refs/crew/${lane}/checkpoint`, 'refs/heads/main'), [lane], /checkpoint ref deleted/)
     compare('behind', ahead, [lane], /^0 closed out/)
     compare('behind and dirty', () => { ahead(); write(join(tree, 'new.txt'), 'n\n') }, [lane], /not the merged head/)
   },
@@ -367,6 +472,7 @@ const cases = {
   40() { compare('discard archived before', () => { rows(stopped); earlier('dt-one')() }, discard, /dt-one\.archive-2;/) },
   41() { compare('third', earlier('dt-one', 'dt-one.archive-3'), [lane], /dt-one\.archive-2;/) },
   42() {
+    compare('archive taken', changedAt('*"branch -D"*', `mkdir -p '${archive}/dt-${lane}'`), [lane], /archive destination already exists/)
     compare('failing move', refused, [lane], /^1 /)
     chmodSync(join(home, '.crew'), 0o755)
     compare('archive inside the lane', () => symlinkSync(join(laneDir, lane), archive), [lane], /outside the lane/)
@@ -380,6 +486,10 @@ const cases = {
     compare('wrong branch', () => git(tree, 'checkout', '-q', '-b', 'other'), [lane], /is on refs\/heads\/other/)
     // Node reports the failed git call, not its own detached-HEAD refusal.
     compare('detached', () => git(tree, 'checkout', '-q', '--detach'), [lane], /symbolic-ref -q failed/)
+    compare('main worktree', () => {
+      git(checkout, 'worktree', 'remove', tree); git(home, 'clone', '-q', '-b', lane, checkout, tree); git(tree, 'remote', 'set-url', 'origin', 'https://github.com/o/r')
+    }, [lane], /not a removable registration/)
+    compare('branch held elsewhere', () => git(checkout, 'worktree', 'add', '-q', '-f', join(home, 'other'), lane), [lane], /not a removable registration/)
     compare('locked', () => git(checkout, 'worktree', 'lock', tree), [lane], /not a removable registration/)
     compare('populated submodule', () => mkdirSync(join(git(tree, 'rev-parse', '--absolute-git-dir'), 'modules')), [lane], /populated submodules/)
   },
@@ -389,14 +499,62 @@ const cases = {
     compare('no PR', journal(done), [lane], /records no pull request/)
     compare('bad PR url', journal({ ...pr, pr: { url: 'https://x/\u0007' } }, done), [lane], /malformed pull request url/)
   },
-  47() { compare('other worktree', () => note('lean.json', JSON.stringify({ id: lane, cwd: checkout })), [lane], /is not dt-one/) },
+  47() {
+    compare('other worktree', () => note('lean.json', JSON.stringify({ id: lane, cwd: checkout })), [lane], /is not dt-one/)
+    const slashed = () => note('lean.json', JSON.stringify({ id: lane, cwd: `${tree}//`, branch: lane, base: 'main', tier: 'build' }))
+    compare('slash after the path', slashed, [lane], /^0 closed out/)
+    compare('slash after the path, absent', then(slashed, gone), [lane])
+    compare('slash after the path, pruned', then(slashed, gone, () => git(checkout, 'worktree', 'prune')), [lane], /already absent; deleted branch/)
+  },
   48() {
     compare('diverged', () => { ahead(); git(tree, 'commit', '-q', '--allow-empty', '-m', 'local') }, [lane], /not a fast-forward/)
+    // Each of these would lose or misreport commits if the fast-forward went on.
+    compare('ancestry unmeasured', then(ahead, brokenGit('*"merge-base --is-ancestor"*')), [lane], /could not verify ancestry/)
+    compare('head moved', then(ahead, changedAt('*"merge-base --is-ancestor"*', `"$real" -C '${tree}' reset -q --hard main`)), [lane], /worktree head changed during closeout/)
+    compare('merge without effect', then(ahead, brokenGit('*"merge --ff-only"*', 0)), [lane], /did not reach the merged head/)
+    // The merged commit is only on the remote: `origin` keeps its GitHub name, and Git reads the folder instead.
+    const remote = (more = () => {}) => () => {
+      git(home, 'clone', '-q', '--bare', checkout, 'up'); git(home, 'clone', '-q', '-b', lane, 'up', 'work')
+      write(join(home, 'work/m.txt'), 'm\n'); git(join(home, 'work'), 'add', '.'); git(join(home, 'work'), 'commit', '-qm', 'merged'); git(join(home, 'work'), 'push', '-q', 'origin', lane)
+      gh({ state: 'MERGED', headRefOid: git(join(home, 'work'), 'rev-parse', 'HEAD') }); more()
+    }
+    const mapped = (then = '', fetched = 'exec "$real" "$@"') => {
+      const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
+      write(join(home, 'bin/git'), `#!/bin/sh\nreal='${real}'\ncase "$*" in *" fetch "*) ${then}\n"$real" -C '${checkout}' config 'url.${home}/up.insteadOf' https://github.com/O/R.git; ${fetched};; esac\nexec "$real" "$@"\n`)
+      chmodSync(join(home, 'bin/git'), 0o755)
+    }
+    compare('fetched', remote(() => mapped()), [lane], /^0 closed out/)
+    compare('fetched nothing', remote(() => mapped('', 'exit 0')), [lane], /origin did not supply the merged commit/)
+    compare('changed while fetching', remote(() => mapped(`echo late > '${tree}/late.txt'`)), [lane], /uncommitted changes/)
+    // The fast-forward runs no hook and keeps an ignored file it would overwrite.
+    compare('hooks', () => {
+      ahead()
+      for (const name of ['post-merge', 'post-checkout', 'reference-transaction']) { write(join(checkout, '.git/hooks', name), `#!/bin/sh\necho ${name} "$1" >> '${home}/gh.log'\n`); chmodSync(join(checkout, '.git/hooks', name), 0o755) }
+    }, [lane], /^0 closed out/)
+    compare('ignored file in the way', () => { ahead(); write(join(checkout, '.git/info/exclude'), 'c.txt\n'); write(join(tree, 'c.txt'), 'mine\n') }, [lane], /^1 /)
+    // A replace ref that makes the local commit an ancestor of the merged head proves nothing.
+    compare('grafted head', () => {
+      ahead(); const merged = JSON.parse(readFileSync(join(home, 'gh.out'), 'utf8')).headRefOid
+      git(tree, 'commit', '-q', '--allow-empty', '-m', 'local'); git(checkout, 'replace', '--graft', merged, head())
+    }, [lane], /not a fast-forward/)
     for (const headRefOid of ['nope', '', null, undefined]) compare(`invalid head ${headRefOid}`, () => gh({ state: 'MERGED', headRefOid }), [lane], /invalid merged head/)
   },
   49() { compare('other repository', journal({ ...pr, pr: { number: 7, url: 'https://github.com/o/other/pull/7' } }, done), [lane], /not in this worktree's origin/) },
   50() { compare('lookalike', () => git(checkout, 'remote', 'set-url', 'origin', 'https://github.com.evil/o/r.git'), [lane], /not a GitHub remote/) },
   51() { for (const origin of ['ssh://git@github.com/o/r', 'git@github.com:o/r.git']) compare(origin, () => git(checkout, 'remote', 'set-url', 'origin', origin), [lane], /^0 closed out/) },
+  54() {
+    const processes = () => {
+      const program = join(tree, 'ignored-node'), beside = `${tree}-other/node`
+      copyFileSync(process.execPath, program); chmodSync(program, 0o755)
+      mkdirSync(dirname(beside)); linkSync(program, beside)
+      // One that ends, one that ignores TERM, one in a folder whose name only starts like the worktree's, one that
+      // only stands in the worktree, and one that becomes a program outside it on TERM: KILL is not for that one.
+      const pids = [startNode(program, ''), startNode(program, DEAF), startNode(beside, ''), start('/bin/sleep', ['30'], tree),
+        startNode(program, 'process.on("SIGTERM", () => process.execve("/bin/sleep", ["sleep", "30"], process.env))')]
+      return () => pids.map(end)
+    }
+    assert.deepEqual(compare('worktree processes', processes, [lane], /cwd only, left running/).processes, [false, false, true, true, true])
+  },
 }
 
 const ahead = () => {
@@ -407,8 +565,22 @@ const ahead = () => {
   gh({ state: 'MERGED', headRefOid: merged })
 }
 
-try {
-  for (const number of only ? [only] : Object.keys(cases)) cases[number]()
+async function all() {
+  // The longest first, so that none is left alone at the end.
+  const long = ['32', '53', '13', '18', '48', '28', '52', '36']
+  const left = [...long, ...Object.keys(cases).filter((number) => !long.includes(number))], failed = []
+  const next = async () => {
+    for (let number; (number = left.shift());) await new Promise((done) => {
+      execFile(process.execPath, [fileURLToPath(import.meta.url), binary, join(scratch, number), number], (error, out, err) => { if (error) failed.push(`case ${number}\n${out}${err}`); done() })
+    })
+  }
+  await Promise.all(Array.from({ length: Math.min(8, availableParallelism()) }, next))
+  if (failed.length) { console.error(failed.join('\n')); process.exitCode = 1 }
+}
+
+if (!only) await all()
+else try {
+  cases[only]()
 } finally {
   for (const pid of owned) { try { process.kill(pid, 'SIGKILL') } catch {} }
   if (existsSync(join(home, '.crew'))) chmodSync(join(home, '.crew'), 0o755)

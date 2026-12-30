@@ -131,3 +131,20 @@ test "crew leftovers matches Node on the same archived copies" {
         assert same(home, repo, none.clone(), limits())?.starts_with("crew leftovers: ")
     }
 }
+
+test "a child that may write gets SIGTERM at its limit, and SIGKILL only when it stays" { provide { std.sys.Host, std.sys.ProcSys } {
+    let dir = std.test.TempDir.new()?
+    defer std.test.TempDir.close(move dir) ?? ()
+    let at = std.test.TempDir.path(dir).clone()
+    let bounds = RunLimits { timeout_ns: 500000000, max_stream_bytes: 1048576, own_group: false }
+    let tidy = "trap 'echo tidied > done; exit 1' TERM; while :; do sleep 0.05; done"
+    let ran = run_writer("sh", ["-c", tidy].to_vec(), at, process_env(), bounds)
+    assert ran.code == .Some("ETIMEDOUT")
+    assert crew.lane_core.read_lossy(std.path.join(at, "done"))? == "tidied\n"
+    let loud = run_writer("sh", ["-c", "trap 'echo cut > loud; exit 1' TERM; echo 12345; while :; do sleep 0.05; done"].to_vec(), at, process_env(), RunLimits { timeout_ns: 20000000000, max_stream_bytes: 2, own_group: false })
+    assert loud.code == .Some("ENOBUFS")
+    assert crew.lane_core.read_lossy(std.path.join(at, "loud"))? == "cut\n"
+    let gone = run_writer("sh", ["-c", "exit 3"].to_vec(), at, process_env(), bounds)
+    assert gone.code is .None
+    assert gone.status == .Some(3u8)
+} }

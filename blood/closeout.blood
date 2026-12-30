@@ -6,14 +6,17 @@ namespace crew.closeout
 const USAGE: str = "usage: crew closeout <lane> [--discard]"
 const NO_DEADLINE_NS: u64 = 31536000000000000
 
-
 fn refuse(message: str) -> crew.run_died.Refused {
     crew.run_died.Refused { message: message.clone() }
 }
 
+/// Prints a line. False when nobody can read it: that does not stop a removal that is under way.
+fn told(line: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("$line\n").view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
 fn say(line: str) needs { std.sys.Stdio } {
-    // Output that cannot be written does not stop a removal that is under way.
-    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of())?; true } catch { std.sys.IoError { .. } => false }
+    let _ = told(line)
 }
 
 /// What a lane closeout works on.
@@ -85,13 +88,20 @@ fn real_or(path: str) -> str needs { std.sys.Fs } fails { crew.run_died.Refused 
     }
 }
 
+/// `path` without the slashes at its end, which name the same folder.
+fn unslashed(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    path[0..end].clone()
+}
+
 fn base_name(path: str) -> str {
-    let parts = path.split("/")
+    let parts = unslashed(path).split("/")
     parts[parts.len() - 1].clone()
 }
 
 fn parent_of(path: str) -> str {
-    std.path.parent(path) ?? "/"
+    std.path.parent(unslashed(path)) ?? "/"
 }
 
 fn text(v: std.json.Value, key: str) -> str {
@@ -125,11 +135,11 @@ fn env_of(git: Git) -> Vec<str> needs { std.sys.Env } {
 }
 
 fn exec(program: str, args: Vec<str>, cwd: str, env: Vec<str>, timeout_ns: u64) -> crew.leftovers.Ran
-needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    crew.leftovers.run_child(program, args, cwd, env, crew.leftovers.RunLimits { timeout_ns, max_stream_bytes: 16777216, own_group: false })
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    crew.leftovers.run_writer(program, args, cwd, env, crew.leftovers.RunLimits { timeout_ns, max_stream_bytes: 16777216, own_group: false })
 }
 
-fn run_git(git: Git, args: Vec<str>) -> crew.leftovers.Ran needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+fn run_git(git: Git, args: Vec<str>) -> crew.leftovers.Ran needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
     exec("git", args, ".", env_of(git), 60000000000)
 }
 
@@ -151,13 +161,13 @@ fn must(what: str, program: str, out: crew.leftovers.Ran, inspect: bool) -> str 
 }
 
 /// A query: Git must succeed and say nothing on standard error.
-fn ask(git: Git, prefix: Vec<str>, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { crew.run_died.Refused } {
+fn ask(git: Git, prefix: Vec<str>, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { crew.run_died.Refused } {
     let what = if args.len() > 1 { "git ${args[0]} ${args[1]}" } else { "git ${args[0]}" }
     must(what, "git", run_git(git, joined(prefix, args)), true)?
 }
 
 /// A change to the repository, which may print progress.
-fn mutate(git: Git, prefix: Vec<str>, args: Vec<str>, timeout_ns: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { crew.run_died.Refused } {
+fn mutate(git: Git, prefix: Vec<str>, args: Vec<str>, timeout_ns: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { crew.run_died.Refused } {
     let what = if args.len() > 1 { "git ${args[0]} ${args[1]}" } else { "git ${args[0]}" }
     must(what, "git", exec("git", joined(prefix, args), ".", env_of(git), timeout_ns), false)?
 }
@@ -170,7 +180,7 @@ fn oid(s: str) -> bool {
     crew.published_points.valid_oid(s)
 }
 
-fn common_dir(git: Git, prefix: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { crew.run_died.Refused } {
+fn common_dir(git: Git, prefix: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { crew.run_died.Refused } {
     one_line(ask(git, prefix, ["rev-parse", "--path-format=absolute", "--git-common-dir"].to_vec())?)
 }
 
@@ -188,7 +198,7 @@ struct Entry {
 }
 
 /// `parseWorktrees` over the line form, refusing anything it does not expect.
-fn worktrees(git: Git, repo: Vec<str>) -> Vec<Entry> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { crew.run_died.Refused } {
+fn worktrees(git: Git, repo: Vec<str>) -> Vec<Entry> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { crew.run_died.Refused } {
     let listing = ask(git, repo, ["worktree", "list", "--porcelain"].to_vec())?
     if !listing.ends_with("\n\n") { fail refuse("git worktree list returned no complete registrations") }
     let out: Vec<Entry> = []
@@ -230,7 +240,7 @@ fn worktrees(git: Git, repo: Vec<str>) -> Vec<Entry> needs { std.sys.Fs, std.sys
 }
 
 /// The commit of `ref_name`, or `.None` when there is no such branch.
-fn branch_at(git: Git, prefix: Vec<str>, ref_name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { crew.run_died.Refused } {
+fn branch_at(git: Git, prefix: Vec<str>, ref_name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { crew.run_died.Refused } {
     let out = run_git(git, joined(prefix, ["rev-parse", "--verify", "--quiet", "$ref_name^{commit}"].to_vec()))
     if out.code is .None && out.stderr.is_empty() {
         let found = "${out.stdout.trim()}"
@@ -441,7 +451,7 @@ fn mismatch(lane: str, tip: str, merged: str) -> str {
 
 /// The status of a removable worktree: refuses changes that would be lost, and populated submodules.
 fn status_of(git: Git, at: Vec<str>, registered: str, worktree: str, recover_dirty: bool) -> str
-needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { crew.run_died.Refused } {
+needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { crew.run_died.Refused } {
     let status = ask(git, at, ["-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"].to_vec())?
     if !status.is_empty() && (!status.ends_with("\0") || !recover_dirty) {
         fail refuse("worktree $worktree has uncommitted changes or git status could not be measured; save any changes and retry")
@@ -462,7 +472,7 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { crew.r
 }
 
 fn registration(git: Git, c: Check, common: str, approval: Option<str>) -> Verified
-needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { crew.run_died.Refused } {
+needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { crew.run_died.Refused } {
     let lane = c.lane.clone()
     let lane_ref = "refs/heads/$lane"
     let registered = if c.absent { c.worktree.clone() } else { real_or(c.worktree)? }
@@ -552,7 +562,7 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { crew.r
 }
 
 /// With the worktree gone, the sibling checkout of the PR's repository that holds the branch.
-fn branch_holder(git: Git, c: Check) -> Verified needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { crew.run_died.Refused } {
+fn branch_holder(git: Git, c: Check) -> Verified needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { crew.run_died.Refused } {
     let lane = c.lane.clone()
     let lane_ref = "refs/heads/$lane"
     let parent = parent_of(c.worktree)
@@ -599,7 +609,7 @@ fn branch_holder(git: Git, c: Check) -> Verified needs { std.sys.Fs, std.sys.Env
     out
 }
 
-fn verify(git: Git, c: Check, receipt: str) -> Verified needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { crew.run_died.Refused } {
+fn verify(git: Git, c: Check, receipt: str) -> Verified needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { crew.run_died.Refused } {
     let approval: Option<str> = .None
     if c.partial {
         if stat(receipt)? is .Some(saved) {
@@ -635,12 +645,12 @@ fn verify(git: Git, c: Check, receipt: str) -> Verified needs { std.sys.Fs, std.
     Verified { common, branch: "unchecked", diagnostic }
 }
 
-fn have(git: Git, at: Vec<str>, commit: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+fn have(git: Git, at: Vec<str>, commit: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
     let found = run_git(git, joined(at, ["rev-parse", "--verify", "--quiet", "$commit^{commit}"].to_vec()))
     found.code is .None && found.status == .Some(0u8) && found.stderr.is_empty() && "${found.stdout.trim()}" == commit
 }
 
-fn fast_forward(git: Git, c: Check, tip: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { crew.run_died.Refused } {
+fn fast_forward(git: Git, c: Check, tip: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { crew.run_died.Refused } {
     let merged = c.merged.clone()
     let registered = real_or(c.worktree)?
     let at: Vec<str> = ["-C", registered.clone()].to_vec()
@@ -673,7 +683,7 @@ fn fast_forward(git: Git, c: Check, tip: str) -> str needs { std.sys.Fs, std.sys
 }
 
 /// The commit checked out, or empty when the worktree is not on the lane.
-fn lane_head(git: Git, at: Vec<str>, lane_ref: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { crew.run_died.Refused } {
+fn lane_head(git: Git, at: Vec<str>, lane_ref: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { crew.run_died.Refused } {
     if "${ask(git, at, ["symbolic-ref", "-q", "HEAD"].to_vec())?.trim()}" != lane_ref { return "" }
     "${ask(git, at, ["rev-parse", "--verify", "HEAD"].to_vec())?.trim()}"
 }
@@ -801,7 +811,7 @@ fn stop_processes(worktree: str) needs { std.sys.Fs, std.sys.Env, std.sys.Proces
     if !found.cwds_checked { say("working directories not checked") }
 }
 
-fn delete_ref(git: Git, common: str, lane: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { crew.run_died.Refused } {
+fn delete_ref(git: Git, common: str, lane: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { crew.run_died.Refused } {
     let name = crew.checkpoint.checkpoint_ref(lane)
     let at = "--git-dir=$common"
     let lookup = run_git(git, [at.clone(), "rev-parse", "--verify", "--quiet", name.clone()].to_vec())
@@ -835,7 +845,7 @@ fn starter_stopped(locator: std.json.Value, pending: str) -> bool needs { std.sy
 }
 
 fn orphan_repo(git: Git, locator: std.json.Value, worktree: str, lane_ref: str) -> bool
-needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { crew.run_died.Refused } {
+needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { crew.run_died.Refused } {
     let common = text(locator, "commonDir")
     if !canonical(common) { return false }
     let repo: Vec<str> = ["--git-dir=$common"].to_vec()
@@ -844,6 +854,21 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { crew.r
         if entry.path == worktree || entry.head == lane_ref { return false }
     }
     ref_missing(run_git(git, joined(repo, ["rev-parse", "--verify", "--quiet", lane_ref.clone()].to_vec())))
+}
+
+/// Whether `name` in the lane's task folder is a regular file or is not there. Node takes a stop claim or reads
+/// `run.pid` only then: a link could name another lane's dead process, and a FIFO would block.
+fn plain_or_absent(task: str, name: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lstat(std.path.join(task, name))?.kind is .File
+    } catch {
+        std.sys.IoError { kind, .. } => kind is .NotFound,
+    }
+}
+
+/// `deadRun` over a regular `run.pid`.
+fn run_dead(dir: str, rows: Vec<std.json.Value>) -> bool needs { std.sys.Fs, crew.run_pid.ProbeIo } {
+    plain_or_absent(std.path.join(dir, "task"), "run.pid") && crew.lane_source.dead_run(dir, rows)
 }
 
 /// Every `run.pid` and other claim must name a process proven dead.
@@ -877,6 +902,7 @@ fn claim_quiet(c: Ctx, stop_at: i64, seen: Option<str>, orphan: bool, mut held: 
 needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo } fails { crew.run_died.Refused } {
     let gone = refuse("lane ${c.lane} is not stopped")
     if !orphan {
+        if !plain_or_absent(c.task, "finish-$stop_at.claim") { fail gone }
         let taken = try { crew.run_died.claim(c.task, "finish-$stop_at")? } catch {
             std.sys.IoError { .. } => { fail gone },
             crew.run_died.Unwritten { .. } => { fail gone },
@@ -892,14 +918,15 @@ needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo } fails { crew.run_die
     check_owners(c, held.claim, orphan)?
 }
 
-fn pr_view(c_url: str, fields: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { crew.run_died.Refused } {
+fn pr_view(c_url: str, fields: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { crew.run_died.Refused } {
     let out = exec("gh", ["pr", "view", c_url.clone(), "--json", fields.clone()].to_vec(), ".", crew.leftovers.process_env(), 60000000000)
     let body = must("gh pr view", "gh", out, false)?
     try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => { fail refuse("gh pr view returned unparseable output") } }
 }
 
-fn print_points(points: crew.published_points.Points, head: str, repo: Vec<str>)
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+/// False when the last line could not be written.
+fn print_points(points: crew.published_points.Points, head: str, repo: Vec<str>) -> bool
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } {
     let h = crew.open_point_text.History { cwd: ".", repo: repo.clone(), bounds: crew.leftovers.limits(), default_head: .None, measured: false, heads: Map.new() }
     let from: Option<str> = points.head.clone()
     if from is .None && !head.is_empty() { from = .Some(head.clone()) }
@@ -918,11 +945,12 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
     if points.turns is .Some(turns) {
         say("Open-findings turns: $turns.${if points.bound_ended { " The three-turn cap ended fixing." } else { "" }}")
     }
-    say(if points.malformed { "Open consider count unavailable: some last review data could not be read" } else { "Open considers: $considers" })
+    told(if points.malformed { "Open consider count unavailable: some last review data could not be read" } else { "Open considers: $considers" })
 }
 
-/// Closes the lane and prints what was done. `home` holds `.crew` and `.crew-journal-archive`.
-fn close(lane: str, discard: bool, home: str, mut held: Held)
+/// Closes the lane and prints what was done. `home` holds `.crew` and `.crew-journal-archive`. False when
+/// the lane is closed and nobody could read the last line.
+fn close(lane: str, discard: bool, home: str, mut held: Held) -> bool
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, crew.run_pid.ProbeIo, crew.run_died.WriteIo }
 fails { crew.run_died.Refused } {
     if !crew.lane_source.is_lane(lane) { fail refuse("lane must be a lean lane slug") }
@@ -1010,8 +1038,9 @@ fails { crew.run_died.Refused } {
         }
     }
     let is_orphan = orphan.is_some()
-    // Only a regular run.pid proves a run dead: record_dead itself follows a link and reads any file.
-    if !is_orphan && seen is .Some(body) && is_file(std.path.join(task, "run.pid"))? {
+    // `record_dead` itself follows a link and reads any file.
+    if !is_orphan && seen is .Some(body) && run_dead(dir, rows) {
+        if !plain_or_absent(task, "finish-${rows.len()}.claim") { fail refuse("lane $lane is not stopped") }
         try {
             let after = crew.run_died.record_dead(lane, task, journal, crew.run_died.Journal { text: body.clone(), rows: rows.clone() })?
             seen = .Some(after.text.clone())
@@ -1053,11 +1082,11 @@ fails { crew.run_died.Refused } {
         }
         // A legacy operator PR can follow an open dead run. Only its prefix counts for eligibility.
         let stop_rows = first_rows(rows, history.stop_end)
-        let died = crew.lane_source.dead_run(dir, stop_rows)
+        let died = run_dead(dir, stop_rows)
         let ending = discard_ending(rows, lane, partial, located, history, died)?
         recover_dirty = ending.recover_dirty
         claim_quiet(c, ending.stop_at, seen, is_orphan, mut held)?
-        if died && !crew.lane_source.dead_run(dir, stop_rows) { fail refuse("lane $lane is not stopped") }
+        if died && !run_dead(dir, stop_rows) { fail refuse("lane $lane is not stopped") }
         if partial && !starter_stopped(locator, pending)? {
             let tail = if stat(pending)?.is_some() { advice.clone() } else { "" }
             fail refuse("lane $lane may still be starting$tail")
@@ -1162,28 +1191,29 @@ fails { crew.run_died.Refused } {
         else if verified.branch == "deleted" { "worktree $worktree already absent; deleted branch $lane (was $tip)" }
         else if verified.branch == "absent" { "worktree $worktree and branch $lane already absent" }
         else { "worktree $worktree already absent; branch $lane not checked" }
-    say("${if discard { "discarded" } else { "closed out" }} $lane: $removal, archived to $archived; checkpoint ref $outcome")
+    let read = told("${if discard { "discarded" } else { "closed out" }} $lane: $removal, archived to $archived; checkpoint ref $outcome")
     for seat in seats.stopped {
         let unswept = if seat.unswept.is_empty() { "" } else { "; shell commands outside the seat's group were not checked and may still be running (${seat.unswept})" }
-        say("stopped seat ${seat.role} pgid ${seat.pgid ?? 0}$unswept")
+        read = told("stopped seat ${seat.role} pgid ${seat.pgid ?? 0}$unswept")
     }
     for seat in seats.unproven {
         let group = if seat.pgid is .Some(pgid) { " pgid ${if seat.shown.is_empty() { "$pgid" } else { seat.shown.clone() }}" } else { "" }
-        say("seat ${seat.role}$group: not proven stopped")
+        read = told("seat ${seat.role}$group: not proven stopped")
     }
     if !discard {
         if points is .Some(found_points) {
             let repo = if !verified.history.is_empty() { verified.history.clone() } else { verified.repo.clone() }
-            print_points(found_points, merged, repo)
+            read = print_points(found_points, merged, repo)
         } else {
             let why = if replay.is_empty() { "" } else { ": ${crew.published_points.terminal(replay)}" }
-            say("Open points unavailable$why")
+            read = told("Open points unavailable$why")
         }
     }
     // The claim moved with the lane.
     if !held.claim.is_empty() {
         crew.run_died.remove_quiet(std.path.join(std.path.join(std.path.join(archived, base_name(dir)), "task"), base_name(held.claim)))
     }
+    read
 }
 
 /// The verb.
@@ -1200,8 +1230,10 @@ needs { crew.run_pid.ProbeIo, crew.run_died.WriteIo, std.os.Libc, std.sys.Env, s
     }
     let held = Held {}
     let code: u8 = try {
-        close(args[0], args.len() == 2, home, mut held)?
-        0
+        if close(args[0], args.len() == 2, home, mut held)? { 0 } else {
+            std.sys.Stdio.eprintln("crew closeout: the lane is closed, but its output could not be written")
+            1
+        }
     } catch {
         crew.run_died.Refused { message } => {
             std.sys.Stdio.eprintln("crew closeout: ${crew.record_pr.flat(message)}")

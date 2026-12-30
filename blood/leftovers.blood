@@ -54,9 +54,8 @@ fn locate(program: str, cwd: str, env: Vec<str>) -> Option<str> needs { std.sys.
     blocked
 }
 
-pub fn run_child(program: str, args: Vec<str>, cwd: str, env: Vec<str>, bounds: RunLimits) -> Ran
-needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let .Some(found) = locate(program, cwd, env) else { return not_run("ENOENT") }
+fn spawned(found: str, args: Vec<str>, cwd: str, env: Vec<str>, bounds: RunLimits) -> std.sys.IoChild
+needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(found)
     for a in args {
         std.sys.arg(mut cmd, a)
@@ -65,11 +64,39 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     cmd.env = .Some(env.clone())
     let options = std.sys.SpawnOptions.piped()
     options.own_group = bounds.own_group
+    let child = std.sys.spawn_io(cmd, options)?
+    child.close_stdin()
+    child
+}
+
+/// Runs a child that only reads. One that passes its limits is killed.
+pub fn run_child(program: str, args: Vec<str>, cwd: str, env: Vec<str>, bounds: RunLimits) -> Ran
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(found) = locate(program, cwd, env) else { return not_run("ENOENT") }
     try {
-        let child = std.sys.spawn_io(cmd, options)?
+        let child = spawned(found, args, cwd, env, bounds)?
         defer std.sys.IoChild.abort(move child)
-        child.close_stdin()
         collect(mut child, bounds)?
+    } catch {
+        std.sys.IoError { kind, .. } => not_run(crew.journal.error_code(kind)),
+    }
+}
+
+/// Runs a child that may write. One that passes its limits gets SIGTERM, as from Node's `spawnSync`, so that
+/// Git removes its lock files, and is killed only when it is still there ten seconds later.
+pub fn run_writer(program: str, args: Vec<str>, cwd: str, env: Vec<str>, bounds: RunLimits) -> Ran
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    let .Some(found) = locate(program, cwd, env) else { return not_run("ENOENT") }
+    try {
+        let child = spawned(found, args, cwd, env, bounds)?
+        defer std.sys.IoChild.abort(move child)
+        let ran = collect(mut child, bounds)?
+        if ran.code.is_some() {
+            // A child that has already gone needs no signal.
+            let _ = try { std.sys.ProcSys.send_signal(child.pid().to_i32(), 15i32)?; true } catch { std.os.Errno { .. } => false }
+            let _ = child.wait_within(10000000000)?
+        }
+        ran
     } catch {
         std.sys.IoError { kind, .. } => not_run(crew.journal.error_code(kind)),
     }

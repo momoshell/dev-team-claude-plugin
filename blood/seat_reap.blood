@@ -68,7 +68,6 @@ struct Group {
 /// `String(Number(text))` of a text that is no group number.
 // shortcut: hex, octal and binary texts print NaN where Node prints their value; the launch shell writes only `$$`.
 fn printed(text: str) -> str {
-    if text.is_empty() { return "0" }
     try {
         let n = std.num.parse_f64(text)?
         if std.f64.is_finite(n) { crew.run_died.js_number(n).encode() } else if text == "Infinity" || text == "-Infinity" { text.clone() } else { "NaN" }
@@ -80,13 +79,19 @@ fn printed(text: str) -> str {
 /// `Number(text.trim())` of a PGID file; `.None` when it cannot be read, 0 when it is no group number.
 fn group_in(file: str) -> Option<Group> needs { std.sys.Fs } {
     try {
-        let text = "${crew.lane_core.read_lossy(file)?.trim()}"
-        if !crew.lane_core.all_digits(text) || text.len() > 10 { return .Some(Group { pgid: 0, shown: printed(text) }) }
-        .Some(Group { pgid: std.num.parse_u64(text)?.to_i64() })
+        let text = crew.shell_tokenizer.js_trim(crew.lane_core.read_lossy(file)?)
+        if text.is_empty() { return .Some(Group { pgid: 0, shown: "0" }) }
+        for i in 0..text.len() {
+            // `Number` also takes a sign, a fraction and an exponent; of the words it only knows `Infinity`.
+            let c = text.byte(i)
+            if !crew.shell_tokenizer.is_digit(c) && c != '+' && c != '-' && c != '.' && c != 'e' && c != 'E' { return .Some(Group { pgid: 0, shown: printed(text) }) }
+        }
+        let n = std.num.parse_f64(text)?
+        if !std.f64.is_finite(n) || std.f64.trunc(n) != n || std.f64.abs(n) > 9007199254740991.0 { return .Some(Group { pgid: 0, shown: printed(text) }) }
+        .Some(Group { pgid: n.to_i64() })
     } catch {
         std.sys.IoError { .. } => .None,
         std.Malformed { .. } => .Some(Group { pgid: 0, shown: "NaN" }),
-        std.Overflow { .. } => .Some(Group { pgid: 0, shown: "NaN" }),
     }
 }
 
@@ -151,22 +156,26 @@ fn signal(pgid: i64, sig: i32) -> i32 needs { std.sys.ProcSys } {
     } catch { std.os.Errno { code } => code }
 }
 
-/// Milliseconds of `lstart` in local time, given as `Tue Dec 29 10:11:12 2026`.
-fn local_ms(month: str, day: str, clock: str, year: str) -> Option<i64> needs { std.sys.Clock } {
-    let months = "JanFebMarAprMayJunJulAugSepOctNovDec"
-    let at = try { months.find(month)? } catch { NotFound => return .None }
+/// `Date.parse` of an `lstart`: `Dec 29`, or `29 Dec` in a day-first locale, then the clock and the year.
+fn local_ms(first: str, second: str, clock: str, year: str) -> Option<i64> needs { std.sys.Clock } {
+    let day_first = crew.lane_core.all_digits(first)
+    let month = if day_first { second.lower() } else { first.lower() }
+    let day = if day_first { first.clone() } else { second.clone() }
+    let at = try { "janfebmaraprmayjunjulaugsepoctnovdec".find(month)? } catch { NotFound => return .None }
     if month.len() != 3 || at % 3 != 0 { return .None }
     let n = at / 3 + 1
     let mm = if n < 10 { "0$n" } else { "$n" }
     let dd = if day.len() == 1 { "0$day" } else { day.clone() }
     let ms = crew.lane_core.iso_ms("$year-$mm-${dd}T${clock}Z")?
-    try {
-        // The offset at the local time read as UTC can be the one of the other side of a clock change.
-        let near = ms - std.sys.Clock.zone_offset(std.time.Timestamp { ns: ms * 1000000 })? * 1000
-        .Some(ms - std.sys.Clock.zone_offset(std.time.Timestamp { ns: near * 1000000 })? * 1000)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
+    // Around a clock change JavaScript reads the time with the offset from before it, unless only the later one fits.
+    let before = offset_ms(ms - 86400000)?
+    let after = offset_ms(ms + 86400000)?
+    if offset_ms(ms - before)? != before && offset_ms(ms - after)? == after { .Some(ms - after) } else { .Some(ms - before) }
+}
+
+/// What the local clock is ahead of UTC at `ms`.
+fn offset_ms(ms: i64) -> Option<i64> needs { std.sys.Clock } {
+    try { .Some(std.sys.Clock.zone_offset(std.time.Timestamp { ns: ms * 1000000 })? * 1000) } catch { std.sys.IoError { .. } => .None }
 }
 
 /// Whether `ps` shows the group's leader with the command and a start time the marker allows.

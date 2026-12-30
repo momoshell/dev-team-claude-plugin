@@ -220,7 +220,7 @@ pub fn seated(lane: Lane, role: str, files: Option<Vec<str>>) -> Seated needs { 
         for skill in crew.seat_value.items(at(fields, "skills")) {
             if crew.seat_value.str_of(skill) is .Some(name) { skills.push(name.clone()) }
         }
-        if role == "builder" || role == "reviewer" {
+        if role == "builder" || role == "reviewer" || role == "tech-lead" {
             let map = std.json.Value.parse(std.sys.Fs.read_text("${lane.root}/skills/skill-map.json")?)?
             for name in mapped_skills(map, role, files) { if !skills.contains(name) { skills.push(name.clone()) } }
         }

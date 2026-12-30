@@ -801,6 +801,23 @@ for (const moved of [false, true]) {
   assert.ok(readFileSync(join(lane.root, 'gh.log'), 'utf8').includes(`Suite on pre-rebase commit ${committed}: green`))
 }
 
+// Paused after a lock-only commit was reviewed, and the base moves again: the recheck starts over at
+// the commit the suite ran on, so the PR claims that commit and no other.
+for (const [stage, asked] of [['outward-check', '"event":"seat-turn".*"role":"reviewer"'], ['publish', '"event":"stage-start".*"stage":"outward-check"']]) {
+  const lane = world('late-lock', `cont-lock-${stage}`, 'dt-lane')
+  const changes = { fastChecks: ['true'] }
+  // Once the journal has the second such row, the next Git command raises the request.
+  gitDouble(lane, `[ ! -f '${lane.task}/asked' ] && [ "$(grep -c '${asked}' '${lane.task}/journal.jsonl')" -ge 2 ] && : > '${lane.task}/asked' && for d in '${lane.task}'/pause-*; do : > "$d/request"; done\nexec '${REAL_GIT}' "$@"\n`)
+  const stopped = await launch(lane, BLOOD, changes).ended
+  assert.equal(verdictOf(lane)?.observation.nextStage, stage, stopped.out)
+  const ran = await launch(lane, BLOOD, { ...changes, ...resume(lane) }).ended
+  assert.equal(ran.status, 0, ran.out)
+  lane.git(lane.origin, 'merge-base', '--is-ancestor', 'trunk', 'lane')
+  const committed = lane.rows().find((row) => row.event === 'commit').head
+  assert.deepEqual(lane.rows().filter((row) => row.event === 'recheck-scope').map((row) => [row.reviewed, row.reason]), [[committed, 'lockfile-only'], [committed, 'lockfile-only']])
+  assert.ok(readFileSync(join(lane.root, 'gh.log'), 'utf8').includes(`The suite ran on pre-rebase commit ${committed} `))
+}
+
 // Paused between the last fetch and the last rebase, then resumed where the base cannot be fetched:
 // nothing is rebased on the old base or published.
 {

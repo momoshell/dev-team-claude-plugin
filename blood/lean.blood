@@ -172,6 +172,10 @@ struct Run {
     lock_only: bool = false
     /// The lock-only commit is already on its base: Node publishes it with no second commit or rebase.
     carried: bool = false
+    /// The commit before the lock-only one: the suite ran on it.
+    lock_from: str = ""
+    /// The base moved while a lock-only commit was checked in a paused run: it is rebased again.
+    stale: bool = false
     /// The open PR, for the CI wait and its repairs.
     pr_number: u64 = 0
     /// The head the PR shows, and the one it replaced.
@@ -1596,7 +1600,12 @@ fails { std.sys.IoError } {
     if run.lock_only {
         // The reviewed tree is the commit already made.
         run.lock_only = false
+        if run.stale {
+            run.stale = false
+            return .Passed
+        }
         run.carried = true
+        run.lock_from = run.committed.clone()
         run.committed = run.sha.clone()
         return .Passed
     }
@@ -2133,9 +2142,16 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
                 let current = fetched && (state.at == .Rebase || crew.publish.holds_base(run.checkout))
                 if !current {
                     state.at = .Fetch
-                    // A lock-only commit is no longer on its base either.
+                    // A lock-only commit is no longer on its base either. The suite ran on the commit before
+                    // it, so the next recheck starts there.
                     run.carried = false
+                    if !run.lock_from.is_empty() {
+                        run.committed = run.lock_from.clone()
+                        run.lock_from = ""
+                    }
                 }
+            } else if run.lock_only {
+                run.stale = !fetched || !crew.publish.holds_base(run.checkout)
             }
         }
         // A stage that cannot go on still ends the run with one verdict.

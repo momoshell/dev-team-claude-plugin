@@ -47,13 +47,20 @@ pub fn real(path: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-fn verdict_line(verdict: crew.acp_permission.Verdict) -> Option<str> {
-    if verdict.allowed { return .None }
-    .Some(deny(verdict.reason ?? ""))
+fn refusal(reason: str) -> Option<crew.acp_permission.Verdict> {
+    .Some(crew.acp_permission.Verdict { allowed: false, reason: .Some(reason.clone()) })
 }
 
 /// The line the `readonly` hook prints for `payload`, or `.None` for silence.
 pub fn readonly(payload: str) -> Option<str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(verdict) = checked(payload) else { return .None }
+    if verdict.allowed { return .None }
+    .Some(deny(verdict.reason ?? ""))
+}
+
+/// What the `readonly` check says of `payload`: `.None` when there is nothing it checks.
+pub fn checked(payload: str) -> Option<crew.acp_permission.Verdict>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let mode = std.sys.Env.var("CREW_READ_ONLY") ?? ""
     if mode == "0" {
@@ -62,20 +69,20 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
         let .Some(name) = first_of(value, ["tool_name", "toolName"].to_vec().view_of()) else { return .None }
         if name.as_str() != .Some("Bash") { return .None }
         let .Some(command) = text_field(input, "command") else { return .None }
-        return verdict_line(crew.acp_permission.check_shell(command, .Signal { seat_pid: seat_pid(), refuse_nested: true }))
+        return .Some(crew.acp_permission.check_shell(command, .Signal { seat_pid: seat_pid(), refuse_nested: true }))
     }
     if mode != "1" { return .None }
-    let .Some(value) = crew.record_json.parse_read(payload) else { return .Some(deny(MALFORMED)) }
-    if !(value is .Object { .. }) { return .Some(deny(MALFORMED)) }
+    let .Some(value) = crew.record_json.parse_read(payload) else { return refusal(MALFORMED) }
+    if !(value is .Object { .. }) { return refusal(MALFORMED) }
     let name = first_of(value, ["tool_name", "toolName"].to_vec().view_of())
-    if name is .None && value.get_view("toolName") is .None { return .Some(deny(MALFORMED)) }
+    if name is .None && value.get_view("toolName") is .None { return refusal(MALFORMED) }
     let tool: str = match name {
         .Some(found) => found.as_str() ?? "",
         .None => "",
     }
     if tool != "Bash" { return .None }
-    let .Some(input) = first_of(value, ["tool_input", "toolInput", "input"].to_vec().view_of()) else { return .Some(deny(MALFORMED)) }
-    let .Some(command) = text_field(input, "command") else { return .Some(deny(MALFORMED)) }
+    let .Some(input) = first_of(value, ["tool_input", "toolInput", "input"].to_vec().view_of()) else { return refusal(MALFORMED) }
+    let .Some(command) = text_field(input, "command") else { return refusal(MALFORMED) }
     let root = std.sys.Env.var("CREW_READ_ONLY_ROOT")
     let at_root = false
     if root is .Some(r) && text_field(value, "cwd") is .Some(cwd) && r.starts_with("/") && cwd.starts_with("/") {
@@ -90,7 +97,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
         }
         git_refusal = .Some("git runs only in the seat's root directory$place; cd there in a call of its own first")
     }
-    verdict_line(crew.acp_permission.check_shell(command, .ReadOnly { seat_root: root, git_refusal }))
+    .Some(crew.acp_permission.check_shell(command, .ReadOnly { seat_root: root, git_refusal }))
 }
 
 /// The checkout `cwd` is in, by the nearest folder at or above it that holds `.git`.
@@ -132,7 +139,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
 }
 
 /// Standard input as Node's `readFileSync(0, 'utf8')` decodes it, or `.None` when it cannot be read.
-fn input() -> Option<str> needs { std.sys.Stdio } {
+pub fn input() -> Option<str> needs { std.sys.Stdio } {
     try {
         let bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
         .Some(std.sys.decode_utf8_lossy(bytes.view_of().to_vec()))
@@ -142,7 +149,7 @@ fn input() -> Option<str> needs { std.sys.Stdio } {
 }
 
 /// Writes `line`. False when it could not be written.
-fn print(line: Option<str>) -> bool needs { std.sys.Stdio } {
+pub fn print(line: Option<str>) -> bool needs { std.sys.Stdio } {
     if line is .Some(text) {
         try {
             // A closed reader is an error here, not a SIGPIPE that ends the hook.

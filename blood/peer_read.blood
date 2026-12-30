@@ -148,7 +148,15 @@ fn text_of(bytes: [u8], from: u64, to: u64) -> str {
 }
 
 fn number(s: str, base: u64) -> Option<u64> {
-    if s.is_empty() || s.len() > 12 { return .None }
+    // An HTTP length or chunk size of more digits is not believed.
+    if s.len() > 12 { return .None }
+    digits(s, base, std.u64.MAX)
+}
+
+/// `s` read in `base`, 16 at most. `.None` when it is no number or passes `max`; past twelve digits
+/// `max` must leave room for one more.
+pub fn digits(s: str, base: u64, max: u64) -> Option<u64> {
+    if s.is_empty() { return .None }
     let n: u64 = 0
     for i in 0..s.len() {
         let b = s.byte(i)
@@ -163,6 +171,7 @@ fn number(s: str, base: u64) -> Option<u64> {
         }
         if digit >= base { return .None }
         n = n * base + digit
+        if n > max { return .None }
     }
     .Some(n)
 }

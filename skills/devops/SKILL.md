@@ -58,9 +58,16 @@ description: >-
 
 ## The crew install
 
-- `crew where` prints the crew home, its branch and its commit.
+- `crew where` prints the crew home, its branch and its commit. The Blood `crew`
+  adds a `binary` line: the built binary and its commit, `not built`, or
+  `commit not recorded`.
 - `crew update [--force]` fast-forwards the crew home to `origin/main` and
   rebuilds what changed (`bin/crew.mjs`). It refuses unless the home is on
   `stable` with no local changes, and refuses while processes run from the home
   unless `--force`; with `--force`, restart those processes afterwards. A
   `crew wait` or `crew inbox` only reads and does not count.
+- The Blood `update` also builds the binary and links `~/.local/bin/crew` to it.
+  It refuses before moving the home when the pinned Blood toolchain is missing or
+  another version. A `~/.local/bin/crew` that is not a link into the home is left
+  alone: the run says so and still exits 0. See `blood/README.md`, Install and
+  update.

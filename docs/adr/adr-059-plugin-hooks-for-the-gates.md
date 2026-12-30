@@ -12,4 +12,6 @@ The plugin registers these hooks:
 
 Both hooks do nothing when `CREW_ROLE` is set or the current directory is outside a git checkout. Following ADR-028, they deny only on positive evidence and fail open on errors. Shell inspection is not a full shell parser: uncommon shell forms and symlinks into the protected roots can be missed.
 
+`hooks/hooks.json` runs them as `crew hook session-start` and `crew hook gates`, so they need the Blood `crew` on `PATH`. With no `crew` there, with the Node launcher, or when the hook fails or takes over 5 seconds, both are silent and nothing is gated.
+
 A session that runs with hooks disabled bypasses them.

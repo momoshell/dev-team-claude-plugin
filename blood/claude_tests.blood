@@ -29,7 +29,7 @@ fn verdict(req: Request, host: Host) -> str needs { std.sys.Fs } {
 }
 
 /// The launch of a builder with `extra` definition members: its environment, session params and guidance.
-fn launched(base: str, extra: str) -> Launch needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Refused } {
+fn launched(base: str, extra: str) -> Launch needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.json.Bad, Refused } {
     let host = host_at(base)?
     let req = ask("\"claude\"", extra)?
     std.sys.Fs.make_dir_all("$base/runtime")?
@@ -126,6 +126,9 @@ test "every launch is model-stripped, strict about MCP, reads no settings and ca
         assert has(got, "CREW_READ_ONLY=0")
         assert has(got, "CREW_READ_ONLY_ROOT=$base/w")
         assert has(got, "BASH_DEFAULT_TIMEOUT_MS=2400000")
+        // The seat's hooks are Blood's own, never the Node settings.
+        assert option(got, "settings")? == "\"$base/runtime/claude-seat.settings.json\""
+        assert std.sys.Fs.read_text("$base/runtime/claude-seat.settings.json")?.contains("hook readonly seat")
     }
 }
 

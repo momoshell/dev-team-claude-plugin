@@ -6,15 +6,10 @@ test "thin Blood lane opens one local PR and refuses unsupported runs" {
         let dir = std.test.TempDir.new()?
         defer std.test.TempDir.close(move dir) ?? ()
         let root = std.test.TempDir.path(dir).clone()
-        // The suite also runs a Blood found under `~/.blood/bin`, which need not be on PATH.
-        let build = std.sys.command("sh")
-        for arg in ["-c", r#"PATH="$PATH:$HOME/.blood/bin" exec "${BLOOD_BIN:-blood}" build crew.main -o "$0""#, "$root/crew"] { std.sys.arg(mut build, arg.clone()) }
-        let built = std.sys.Process.run_status(build)?
-        assert built.status is .Code
-        if built.status is .Code { code } { assert code == 0 }
+        let bin = crew.seat_hooks.built_crew(root)?
         std.sys.Fs.make_dir_all("$root/world")?
         let world = std.sys.command("node")
-        for arg in ["testdata/lean-world.mjs", "$root/crew", "$root/world"] { std.sys.arg(mut world, arg.clone()) }
+        for arg in ["testdata/lean-world.mjs", bin.clone(), "$root/world"] { std.sys.arg(mut world, arg.clone()) }
         let ran = std.sys.Process.run_status(world)?
         assert ran.stderr == ""
         assert ran.status is .Code

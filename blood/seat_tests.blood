@@ -557,8 +557,9 @@ test "pi seat compares Node and Blood on one scripted RPC double" {
                 let root = "$base/blood"
                 env.push(("SEAT_LOG", "$base/blood.verdicts"))
                 let req = crew.claude.request(std.json.Value.parse(pi_request(root, checkout)?)?)?
+                let bin = crew.seat_hooks.built_crew(base)?
                 let ran = try {
-                    run_acp_seat(req, crew.claude.Host { home: checkout, base: root.clone(), env }, { _ => false })?
+                    run_acp_seat(req, crew.claude.Host { home: checkout, base: root.clone(), env, crew: bin }, { _ => false })?
                 } catch { Failure { message } => Ran { result: message.clone(), teardown: "" } }
 
                 assert ran.result == node_result.trim()
@@ -615,7 +616,8 @@ test "pi seat refuses a shell command before a permission row" {
         }
         provide { crew.readgate.Inspect.Real } {
             let config = crew.pi.gate_config("$root/work", .None, false, [])
-            let talk = crew.pi.talk(move seating, crew.readgate.new(move config), false, req, crew.claude.Host { home: checkout, base: root.clone(), env: [] })
+            let bin = crew.seat_hooks.built_crew(root)?
+            let talk = crew.pi.talk(move seating, crew.readgate.new(move config), false, req, crew.claude.Host { home: checkout, base: root.clone(), env: [], crew: bin })
             for record in [
                 r#"{"type":"response","id":"state","success":true,"data":{"sessionId":"s"}}"#,
             ] {
@@ -624,6 +626,8 @@ test "pi seat refuses a shell command before a permission row" {
             let asked = std.json.Value.parse(r#"{"type":"extension_ui_request","id":"q","method":"input","title":"crew.tool_call","placeholder":"{\"id\":\"t\",\"tool\":\"bash\",\"input\":{\"command\":\"kill 1\"}}"}"#)?
             let reply = crew.pi.receive(mut talk, asked)? ?? ""
             assert reply.contains("\\\"allow\\\":false")
+            // The refusal is the policy's, not that of a check that did not run.
+            assert !reply.contains("could not be run")
             assert std.sys.Fs.read_text("$root/turn.jsonl")? == ""
         }
     }
@@ -690,8 +694,9 @@ fails { std.sys.IoError, std.json.Bad } {
     env.push(("AGENT_SCRIPT", script.clone()))
     env.push(("AGENT_DIR", "$root/kids"))
     let req = crew.claude.request(std.json.Value.parse(granted_request(root, checkout, wait_s)?)?)?
+    let bin = crew.seat_hooks.built_crew(root)?
     try {
-        run_acp_seat(req, crew.claude.Host { home: checkout.clone(), base: root.clone(), env }, { _ => false })?.teardown
+        run_acp_seat(req, crew.claude.Host { home: checkout.clone(), base: root.clone(), env, crew: bin }, { _ => false })?.teardown
     } catch { Failure { message } => message.clone() }
 }
 

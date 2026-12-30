@@ -29,7 +29,7 @@ function act(prompt) {
   const nth = ids.indexOf(n) + 1
   const envelope = (details, status = 'done') => writeFileSync(task + '/' + role + '-' + n + '.json', JSON.stringify({ role, id: 'lane.' + role + '.' + n, status, summary: 'ok', details }))
   if (role === 'lead') {
-    envelope(mode === 'replan' ? { decision: 'bounce', target: 'planner', instructions: 'plan the greeting' } : ['lead-bounce', 'lead-again', 'continue', 'outward-lead'].includes(mode) ? { decision: 'bounce', target: 'builder', instructions: 'say hello properly' } : { decision: 'escalate', question: 'which way?' })
+    envelope(mode === 'outward-accept' && nth === 1 ? { decision: 'accept', instructions: 'leave it' } : mode === 'replan' ? { decision: 'bounce', target: 'planner', instructions: 'plan the greeting' } : ['lead-bounce', 'lead-again', 'continue', 'outward-lead', 'outward-accept'].includes(mode) ? { decision: 'bounce', target: 'builder', instructions: 'say hello properly' } : { decision: 'escalate', question: 'which way?' })
   } else if (role === 'planner') {
     writeFileSync(task + '/planned-on', spawnSync('git', ['status', '--porcelain'], { cwd: work, encoding: 'utf8' }).stdout)
     writeFileSync(task + '/plan.md', '# Plan\\n\\n## Drill steps\\n\\nRun it.\\n')
@@ -53,9 +53,10 @@ function act(prompt) {
     if (mode === 'outward-held' && nth === 2) return void envelope({ summary: 'nothing to do' }, 'insufficient')
     // It owes answers and gives none: the lead sends it on.
     if (mode === 'outward-lead' && nth === 2) return void envelope({ summary: 'nothing to do' }, 'insufficient')
+    if (mode === 'outward-accept' && nth === 2) return void envelope({ summary: 'stuck', question: 'which?' }, 'escalate')
     if (mode === 'outward-question' && nth === 2) return void envelope({ summary: 'stuck' }, 'escalate')
     const owed = [...prompt.matchAll(/^(\{"id":"outward-item-.*)$/gm)].map((found) => JSON.parse(found[1]))
-    for (const { candidate } of owed) writeFileSync(candidate, ['outward-items', 'outward-lead', 'outward-judge'].includes(mode)
+    for (const { candidate } of owed) writeFileSync(candidate, ['outward-items', 'outward-lead', 'outward-accept', 'outward-judge'].includes(mode)
       ? "import test from 'node:test'\\nimport assert from 'node:assert'\\nimport { readFileSync } from 'node:fs'\\ntest('greets', () => assert.equal(readFileSync('a.txt', 'utf8'), 'hello 2\\\\n'))\\n"
       // Red before the fix, and green on the fix and on the base it is moved to.
       : mode === 'outward-rebased' ? "import test from 'node:test'\\nimport assert from 'node:assert'\\nimport { readFileSync } from 'node:fs'\\ntest('greets', () => assert.match(readFileSync('a.txt', 'utf8'), /^hello (2|both)/))\\n"
@@ -75,7 +76,7 @@ function act(prompt) {
     }
     // The turn after the resolution names one of the two tests the build named.
     if (mode === 'proof-renamed' && prompt.includes('"rebase-resolved"')) return void envelope({ summary: 'resolved', tests: [{ file: 'a.test.mjs', title: 'greets' }], notes: 'kept both' })
-    if ((mode.startsWith('resolved') || ['late-conflict', 'proof-renamed', 'outward-rebased'].includes(mode)) && onto) {
+    if ((mode.startsWith('resolved') || ['late-conflict', 'late-raised', 'proof-renamed', 'outward-rebased'].includes(mode)) && onto) {
       spawnSync('sh', ['-c', 'git rebase ' + onto + ' || { echo hello both > a.txt && git add a.txt && GIT_EDITOR=true git rebase --continue; }'], { cwd: work })
       if (mode === 'resolved-escalate') envelope({ summary: 'stuck', question: 'which?' }, 'escalate')
       else if (['resolved-silent', 'proof-renamed'].includes(mode)) envelope({ summary: 'stuck' }, 'escalate')
@@ -125,14 +126,14 @@ function act(prompt) {
     if (mode === 'stop-returned') { ready(); return 'hold' }
   } else if (prompt.includes('Use status done for a completed report')) {
     const item = (id, kind) => ({ id, kind, location: 'a.txt:1', other: 'README.md:1', summary: 'The ' + kind + ' point. Closes #7.', fix: 'say it' })
-    envelope(mode === 'outward-held' ? { items: [item('D1', 'docs')] } : ['outward-items', 'outward-judge', 'outward-lead', 'outward-touched', 'outward-staged', 'outward-answered', 'outward-question', 'outward-rebased'].includes(mode) || mode === 'outward-signal' ? { items: [item('O1', 'reader'), item('D1', 'docs'), { id: 'bad' }] } : mode === 'outward-measured' ? { items: ['L', 'U', 'G', 'R'].map((id) => item(id, 'reader')) } : mode === 'outward-refused' ? { items: {} } : { items: [] })
+    envelope(mode === 'outward-held' ? { items: [item('D1', 'docs')] } : ['outward-items', 'outward-judge', 'outward-lead', 'outward-accept', 'outward-touched', 'outward-staged', 'outward-answered', 'outward-question', 'outward-rebased'].includes(mode) || mode === 'outward-signal' ? { items: [item('O1', 'reader'), item('D1', 'docs'), { id: 'bad' }] } : mode === 'outward-measured' ? { items: ['L', 'U', 'G', 'R'].map((id) => item(id, 'reader')) } : mode === 'outward-refused' ? { items: {} } : { items: [] })
   } else {
     if (mode === 'stray') writeFileSync(work + '/stray.txt', 'x')
     // A review that commits, and one whose change is only staged, which no snapshot shows.
     if (mode === 'review-commits') spawnSync('git', ['commit', '-q', '--allow-empty', '-m', 'seat'], { cwd: work })
     if (mode === 'outward-staged' && nth === 3) spawnSync('git', ['rm', '-q', '--cached', 'a.txt'], { cwd: work })
     // The base moves after the refresh and the prediction, so only the publication recheck sees it.
-    if (['late-base', 'proof-late-base', 'late-conflict', 'absorbed'].includes(mode)) spawnSync('sh', ['-c', 'git clone -q -b trunk ../origin.git ../other && cd ../other && ' + (mode === 'absorbed' ? 'echo hello 1 > a.txt' : mode === 'late-conflict' ? 'echo theirs > a.txt' : 'echo theirs > b.txt') + ' && git add -A && git commit -qm theirs && git push -q origin trunk'], { cwd: work })
+    if (['late-base', 'proof-late-base', 'late-conflict', 'late-raised', 'absorbed'].includes(mode)) spawnSync('sh', ['-c', 'git clone -q -b trunk ../origin.git ../other && cd ../other && ' + (mode === 'absorbed' ? 'echo hello 1 > a.txt' : ['late-conflict', 'late-raised'].includes(mode) ? 'echo theirs > a.txt' : 'echo theirs > b.txt') + ' && git add -A && git commit -qm theirs && git push -q origin trunk'], { cwd: work })
     if (mode.startsWith('late-lock') && nth === 1) spawnSync('sh', ['-c', 'git clone -q -b trunk ../origin.git ../other && cd ../other && sed s/^nine$/theirs/ package-lock.json > next && mv next package-lock.json && git commit -qam theirs && git push -q origin trunk'], { cwd: work })
     // The base moves again during the lock-only review: the commit is published where it is.
     if (mode === 'late-lock' && nth === 3) spawnSync('sh', ['-c', 'cd ../other && echo again > b.txt && git add -A && git commit -qm again && git push -q origin trunk'], { cwd: work })
@@ -142,8 +143,8 @@ function act(prompt) {
     const changes = ['rounds', 'one-round', 'reserve'].includes(mode) || (mode === 'lead-bounce' && nth <= 2) || (['rework', 'part-read', 'lead-again'].includes(mode) && nth === 1) || (mode === 'judge' && role === 'reviewer' && nth === 1) || (mode === 'reserve-judge' && (role === 'tech-lead' || nth === 1)) || (mode === 'outward-raised' && nth === 3)
     // Under the cap mode each review raises a should-fix of its own, so one is always left to send.
     const findings = changes ? [{ id: 'F1', severity: 'must-fix', summary: 'greet better', location: 'a.txt:1', trigger: 'run it' }]
-      : mode === 'outward-raised' && nth === 1 ? [{ id: 'F1', severity: 'should-fix', summary: 'greet better', location: 'a.txt:1', trigger: 'run it' }]
-      : mode === 'outward-cap' ? [{ id: 'S' + nth, severity: 'should-fix', summary: 'point ' + nth, location: 'a.txt:1', trigger: 'run it' }] : []
+      : (mode === 'outward-raised' && nth === 1) || (mode === 'late-raised' && nth === 3) ? [{ id: 'F1', severity: 'should-fix', summary: 'greet better', location: 'a.txt:1', trigger: 'run it' }]
+      : mode === 'outward-cap' || (mode === 'outward-once' && [1, 3].includes(nth)) ? [{ id: 'S' + nth, severity: 'should-fix', summary: 'point ' + nth, location: 'a.txt:1', trigger: 'run it' }] : []
     envelope({ verdict: changes ? 'changes-needed' : 'pass', findings, closed: (['rework', 'part-read', 'lead-again'].includes(mode) && nth === 2) || (['judge', 'reserve-judge'].includes(mode) && role === 'reviewer' && nth === 2) || (mode === 'lead-bounce' && nth === 3) ? [{ id: 'F1', evidence: 'fixed' }] : role === 'reviewer' && ['outward-items', 'outward-lead', 'outward-judge'].includes(mode) && nth === 3 ? [{ id: 'outward-doc-1', evidence: 'a.txt:1 says it' }] : [], quality: [], requirements: [{ requirement: 'greet', status: 'met', evidence: 'read' }], failure_modes: [], coverage: { read: ['a.txt'], complete: (mode !== 'part-read' || nth === 2) && !(mode === 'reserve-judge' && role === 'tech-lead' && nth === 1) } })
   }
 }
@@ -352,7 +353,7 @@ for (const [project, reason] of [[undefined, 'not-onboarded'], [unstamped, 'not-
 }
 
 // The scenarios that guard one of this step's stops or rows. The others belong to earlier steps.
-const OWNED_LANES = ['pr', 'moved-base', 'conflict', 'conflict-escalate', 'resolved', 'resolved-escalate', 'resolved-silent', 'resolved-gap', 'late-base', 'late-conflict', 'late-lock', 'late-lock-red', 'absorbed', 'taken', 'other-base']
+const OWNED_LANES = ['pr', 'moved-base', 'conflict', 'conflict-escalate', 'resolved', 'resolved-escalate', 'resolved-silent', 'resolved-gap', 'late-base', 'late-conflict', 'late-raised', 'late-lock', 'late-lock-red', 'absorbed', 'taken', 'other-base']
 // The rows, stage names and stops this step owns are Node's on the same scenario. Allowed
 // differences, each removed by `owned` and no other:
 // - `sleep_credited_s`: Node credits host suspension to a CI wait; Blood does not measure it.
@@ -376,8 +377,10 @@ const LANES = [
   ['outward-items', null, 'planner builder reviewer builder reviewer', { roster: { overrides: { planner: seat, builder: { ...seat, rounds: 1 }, reviewer: { ...seat, rounds: 1 } } } }],
   // Both reviews read the turn, and neither is counted.
   ['outward-judge', null, 'planner builder reviewer tech-lead builder reviewer tech-lead', { tier: 'judge', roster: judged }],
-  // A first return that changed nothing but owes answers goes to the lead, and its next turn is free too.
+  // A first return that changed nothing but owes answers goes to the lead, and its bounce grants the next turn.
   ['outward-lead', null, 'planner builder reviewer builder lead builder reviewer', { roster: { overrides: { planner: seat, builder: { ...seat, rounds: 1 }, reviewer: { ...seat, rounds: 1 } } } }],
+  // The lead may not accept a return that still owes answers.
+  ['outward-accept', null, 'planner builder reviewer builder lead lead builder reviewer'],
   // Only the turn itself is free: with no round left its retry is the lead's to decide.
   ['outward-question', 'lead-escalated', 'planner builder reviewer builder lead', { roster: { overrides: { planner: seat, builder: { ...seat, rounds: 1 }, reviewer: { ...seat, rounds: 1 } } } }],
   ['outward-answered', null, 'planner builder reviewer builder reviewer'],
@@ -385,6 +388,8 @@ const LANES = [
   ['outward-measured', null, 'planner builder reviewer builder reviewer'],
   ['outward-held', null, 'planner builder reviewer builder'],
   ['outward-cap', null, 'planner builder reviewer builder reviewer builder reviewer builder reviewer'],
+  // A should-fix is sent once: one nobody closes stays open on the PR and starts no further turn.
+  ['outward-once', null, 'planner builder reviewer builder reviewer builder reviewer'],
   ['outward-touched', 'dirty-worktree', 'planner builder reviewer builder reviewer'],
   ['outward-staged', 'dirty-worktree', 'planner builder reviewer builder reviewer'],
   // A should-fix raised to a must-fix under its own id: the next review may not pass without closing it.
@@ -442,6 +447,8 @@ const LANES = [
   ['symlink-kept', 'no-progress', 'planner builder builder'],
   ['late-base', null, 'planner builder reviewer'],
   ['late-conflict', null, 'planner builder reviewer builder reviewer'],
+  // A finding of the review after the commit is a point on the PR, never an open-findings turn.
+  ['late-raised', null, 'planner builder reviewer builder reviewer'],
   // Only a lock file is shared: the commit gets the fast checks and a scoped review, and no suite.
   ['late-lock', null, 'planner builder reviewer reviewer', { fastChecks: ['true'], roster: { overrides: { planner: seat, builder: seat, reviewer: { ...seat, rounds: 1 } } } }],
   // The lock-only fast check is red on the new base too.
@@ -489,7 +496,7 @@ for (const [mode, reason, turns, changes] of LANES) {
   assert.equal(rows.find((row) => row.event === 'memory-empty').stage, 'plan', context())
   // A moved base is rebased before the review, or rechecked before publishing.
   const moves = rows.filter((row) => ['pre-check-base-move', 'recheck-scope'].includes(row.event)).map((row) => [row.event, row.review])
-  assert.deepEqual(moves, ['moved-base', 'resolved', 'resolved-silent'].includes(mode) ? [['pre-check-base-move', 'fresh']] : mode === 'late-base' ? [['recheck-scope', 'skipped']] : mode === 'late-conflict' ? [['recheck-scope', 'fresh']] : mode === 'late-lock' ? [['recheck-scope', 'scoped']] : [], context())
+  assert.deepEqual(moves, ['moved-base', 'resolved', 'resolved-silent'].includes(mode) ? [['pre-check-base-move', 'fresh']] : mode === 'late-base' ? [['recheck-scope', 'skipped']] : ['late-conflict', 'late-raised'].includes(mode) ? [['recheck-scope', 'fresh']] : mode === 'late-lock' ? [['recheck-scope', 'scoped']] : [], context())
   assert.equal(rows.some((row) => row.check === 'base-ci'), false, context())
   if (turns.includes('reviewer')) assert.equal(rows.find((row) => row.event === 'conflict-prediction').result, 'clean', context())
   lane.readers()
@@ -517,7 +524,7 @@ for (const [mode, reason, turns, changes] of LANES) {
     continue
   }
   assert.equal(result.pr, 'https://example.invalid/pr/1')
-  assert.match(lane.git(lane.origin, 'show', 'lane:a.txt'), ['resolved', 'resolved-silent', 'late-conflict', 'outward-rebased'].includes(mode) ? /^hello both$/ : /^hello \d$/)
+  assert.match(lane.git(lane.origin, 'show', 'lane:a.txt'), ['resolved', 'resolved-silent', 'late-conflict', 'late-raised', 'outward-rebased'].includes(mode) ? /^hello both$/ : /^hello \d$/)
   // The committed tree is the one the last complete reviewer verdict read.
   const snapshot = rows.findLast((row) => row.event === 'verdict' && row.reviewerSnapshot)?.reviewerSnapshot
   const scope = rows.find((row) => row.event === 'recheck-scope' && row.review !== 'fresh')
@@ -536,7 +543,7 @@ for (const [mode, reason, turns, changes] of LANES) {
   if (mode === 'replan') assert.equal(rows.some((row) => row.event === 'stage-end' && row.stage === 'replan'), true, context())
   if (mode === 'lead-bounce') assert.equal(rows.some((row) => row.event === 'lead-rulings'), true, context())
   assert.equal(lane.git(lane.origin, 'rev-list', '--count', 'trunk..lane'), '1')
-  assert.match(lane.git(lane.origin, 'log', '-1', '--format=%B', 'lane'), /^feat\(greet\): add a greeting\n\nSource: "issue 7"\n\n## Measurements\n- proof: none, no criterion is machine-checked\n(\n## Should-fix\n- S5 \(reviewer\) at a\.txt:1: point 5\n)?\nCloses: #7$/)
+  assert.match(lane.git(lane.origin, 'log', '-1', '--format=%B', 'lane'), /^feat\(greet\): add a greeting\n\nSource: "issue 7"\n\n## Measurements\n- proof: none, no criterion is machine-checked\n(\n## Should-fix\n- (S5 \(reviewer\) at a\.txt:1: point 5|F1 \(reviewer\) at a\.txt:1: greet better)\n)?\nCloses: #7$/)
   const created = readFileSync(join(lane.root, 'gh.log'), 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((args) => args[1] === 'create')
   assert.equal(created.length, 1)
   const body = created[0].join('\n')
@@ -584,6 +591,10 @@ for (const [mode, reason, turns, changes] of LANES) {
     assert.match(lane.prompt('lead', 6), /"id":"open-findings-incomplete"/, context())
     assert.match(lane.prompt('builder', 7), /"id":"open-findings-incomplete".*"id":"lead-bounce"/, context())
     assert.match(lane.prompt('builder', 7), /outward-candidate-7-1/, context())
+  } else if (mode === 'outward-accept') {
+    assert.match(lane.prompt('lead', 7), /"id":"accept-owes-answers"/, context())
+  } else if (mode === 'outward-once') {
+    for (const at of [1, 3]) assert.ok(body.includes('point ' + at), context())
   } else if (mode === 'outward-answered') {
     // The answer is reviewed although the tree already passed.
     assert.match(lane.prompt('reviewer', 6), /"builderAnswer":\{"result":"fixed"/, context())
@@ -597,12 +608,13 @@ for (const [mode, reason, turns, changes] of LANES) {
   } else if (mode === 'outward-held') {
     assert.match(body, /## Open points\n\n- outward docs: The docs point\./, context())
   } else assert.match(body, /## Outward review\n\nNo items\./, context())
-  const fixes = { 'outward-items': 1, 'outward-judge': 1, 'outward-lead': 1, 'outward-measured': 1, 'outward-answered': 1, 'outward-rebased': 1, 'outward-held': 1, 'outward-cap': 3 }[mode] ?? 0
+  const fixes = { 'outward-items': 1, 'outward-judge': 1, 'outward-lead': 1, 'outward-accept': 1, 'outward-once': 2, 'outward-measured': 1, 'outward-answered': 1, 'outward-rebased': 1, 'outward-held': 1, 'outward-cap': 3 }[mode] ?? 0
   assert.deepEqual(rows.find((row) => row.event === 'commit').openFixes, { turns: fixes, boundEnded: mode === 'outward-cap' }, context())
   assert.match(body, new RegExp(`\nOpen-findings turns: ${fixes}\\.`), context())
   assert.match(body, /Closes: #7/)
   // A conflict turn's notes are the build's.
   if (mode === 'resolved') assert.match(body, /> kept both/)
+  if (mode === 'late-raised') assert.match(body, /\n- should-fix: greet better \(a\.txt:1\)\n/)
   // `crew finish` undoes a rebased commit from the last green `rebase` outcome.
   if (mode === 'late-base' || mode === 'late-lock') {
     const last = rows.filter((row) => row.event === 'stage-end' && row.stage === 'rebase').at(-1).outcome

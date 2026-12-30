@@ -896,6 +896,7 @@ for (const [runtime, program, ask] of [['blood', BLOOD, NODE_PAUSE], ['node', NO
   lane.git(lane.origin, 'merge-base', '--is-ancestor', 'trunk', 'lane')
   assert.equal(lane.rows().filter((row) => row.event === 'run-start').length, 1, runtime)
   seen[runtime] = { stops, next, turns: rolesOf(lane) }
+  assert.equal(lane.rows().filter((row) => row.event === 'stage-start' && row.stage === 'outward-review').length, 1, runtime)
 }
 // The same pauses after the same turns, so no turn is repeated. Blood has no `build-paths` stage.
 assert.deepEqual(seen.blood.stops, seen.node.stops)
@@ -907,6 +908,9 @@ assert.equal(seen.node.turns, seen.blood.turns)
 const outwardSeen = {}
 for (const [runtime, program, ask] of [['blood', BLOOD, NODE_PAUSE], ['node', NODE, BLOOD_PAUSE]]) {
   const lane = world('outward-items', `cont-outward-${runtime}`, 'dt-lane')
+  // Each commit made without a branch, to see what the saved test's trees sit on.
+  gitDouble(lane, `case " $* " in *" commit-tree "*) echo "$*" >> '${lane.root}/commits';; esac\nexec '${REAL_GIT}' "$@"\n`)
+  const base = lane.git(lane.work, 'rev-parse', 'origin/trunk')
   const stops = [], next = []
   const note = (ran) => {
     assert.equal(verdictOf(lane)?.reason, 'paused', `${runtime}: ${ran.out}`)
@@ -923,6 +927,8 @@ for (const [runtime, program, ask] of [['blood', BLOOD, NODE_PAUSE], ['node', NO
   assert.deepEqual(next, ['outward-review', runtime === 'blood' ? 'build' : 'paths'])
   for (const words of [/first words/, /second words/, /"id":"outward-item-1"/]) assert.match(lane.prompt('builder', 5), words, runtime)
   lane.git(lane.origin, 'merge-base', '--is-ancestor', 'trunk', 'lane')
+  const parents = readFileSync(join(lane.root, 'commits'), 'utf8').trim().split('\n').filter((line) => / -m (crew )?outward/.test(line)).map((line) => / -p (\S+)/.exec(line)[1])
+  assert.deepEqual([...new Set(parents)], [base], runtime)
   const rows = lane.rows(), ends = (stage) => rows.filter((row) => row.event === 'stage-end' && row.stage === stage)
   const measured = ends('outward-rerun').at(-1).outcome, { repro } = measured.checks.find((check) => check.repro)
   outwardSeen[runtime] = { stops, turns: rolesOf(lane), scans: ends('outward-review').length, fixes: ends('build').filter((row) => row.outcome.openFindingsFix).length, reruns: ends('outward-rerun').length, id: measured.outwardId, repro: [repro.initial.state, repro.rerun.state] }

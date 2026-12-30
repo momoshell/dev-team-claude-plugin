@@ -888,7 +888,7 @@ const gone = (file) => {
   const pid = Number(readFileSync(file, 'utf8'))
   try { process.kill(pid, 0) } catch (error) { return error.code === 'ESRCH' }
   // A member the lane did not reap yet has ended all the same.
-  return /\) Z /.test(readFileSync(`/proc/${pid}/stat`, 'utf8'))
+  return /^Z|^$/.test(spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim())
 }
 if (mine()) {
   const lane = world('beside')
@@ -1681,9 +1681,8 @@ for (const [mode, tier, turns, steps] of [
 
 // A stop signal at any point where work runs or a scratch checkout is held leaves no process of the lane,
 // no worktree and no temp folder. `ready` places the signal by what the lane has written.
-const leftBehind = (lane) => readdirSync('/proc').filter((pid) => {
-  try { return readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0').includes(`HOME=${lane.env.HOME}`) } catch { return false }
-}).map((pid) => readFileSync(`/proc/${pid}/cmdline`, 'utf8'))
+// `ps e` prints each process's environment after its command; a Mac hides that of its system programs.
+const leftBehind = (lane) => spawnSync('ps', ['axeww', '-o', 'stat=,command='], { encoding: 'utf8', maxBuffer: 1 << 28 }).stdout.split('\n').filter((line) => !line.startsWith('Z') && `${line} `.includes(` HOME=${lane.env.HOME} `))
 const isolated = (mode, name = mode) => {
   const lane = world(mode, name)
   lane.env.TMPDIR = join(lane.root, 'tmp')

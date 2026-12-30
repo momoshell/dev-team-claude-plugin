@@ -267,7 +267,7 @@ test "the macOS scan counts any txt file under the home, and a process ps cannot
     }
 }
 
-test "update sets only a link that leads into the home" {
+test "update sets only a link that leads to the crew of the home" {
     provide { std.sys.Host, std.os.Libc, crew.run_died.WriteIo.Live } {
         let dir = std.r#test.TempDir.with_prefix("crew-update-link")?
         defer std.r#test.TempDir.close(move dir)?
@@ -281,7 +281,9 @@ ln -s "$0/other/sub" home/jump; ln -s "$0/other/bin/crew" home/hop; ln -s bin ho
             ("$root/home/gone/../bin/crew", false),
             ("$root/home/bin/crew/../crew", false),
             ("$root/home/loop/crew", false),
-            ("$root/home/gone/crew", true),
+            ("$root/home/gone/crew", false),
+            // Node's launcher, reached through a link and not there.
+            ("$root/home/in/crew.mjs", true),
             ("../../../home/in/../bin/crew", true),
         ] {
             shell("ln -sfn '$to' \"$$0/user/.local/bin/crew\"", root)

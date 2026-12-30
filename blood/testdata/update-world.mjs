@@ -307,7 +307,7 @@ function install() {
   // Something starts from the home while the toolchain is probed, then while it compiles.
   const pid = join(w.root, 'pid')
   put(w.home, { 'idle.sh': 'sleep 30\n:\n' })
-  for (const [when, said] of [['--version', /1 process\(es\) run from ROOT\/home; updating would change code/], ['build', /1 process\(es\) started from ROOT\/home during the build, such as \d+ sh ROOT\/home\/idle\.sh; bin\/crew was not replaced/]]) {
+  for (const [when, said] of [['--version', /1 process\(es\) run from ROOT\/home; updating would change code/], ['build', /1 process\(es\) started from ROOT\/home during the build, such as (?:\d+|SHA) sh ROOT\/home\/idle\.sh; bin\/crew was not replaced/]]) {
     w.push({ 'blood/other': `during ${when}\n` })
     const [head, was] = [w.head(), readFileSync(built)]
     writeFileSync(w.env.MEANWHILE, `if [ "$1" = ${when} ]; then sh "$CREW_HOME/idle.sh" > /dev/null 2>&1 & echo $! > '${pid}'; fi\n`)

@@ -178,11 +178,12 @@ struct Journal {
     rows: Vec<std.json.Value>
     lines: Vec<u64>
     skipped: u64
+    skipped_lines: Vec<u64>
 }
 
 /// Every object row of a journal's text, as `crew/lean-source.mjs` reads it.
 fn journal_rows(text: str) -> Journal {
-    let out = Journal { rows: [], lines: [], skipped: 0 }
+    let out = Journal { rows: [], lines: [], skipped: 0, skipped_lines: [] }
     let lines = text.split("\n")
     for i in 0..lines.len() {
         if trim_end(lines[i]).is_empty() { continue }
@@ -193,9 +194,13 @@ fn journal_rows(text: str) -> Journal {
                 out.lines.push(i + 1)
             } else {
                 out.skipped += 1
+                out.skipped_lines.push(i + 1)
             }
         } catch {
-            crew.show_json.Bad { .. } => { out.skipped += 1 },
+            crew.show_json.Bad { .. } => {
+                out.skipped += 1
+                out.skipped_lines.push(i + 1)
+            },
         }
     }
     out
@@ -705,6 +710,9 @@ fn heading(journal: Journal, died: bool) -> str needs { std.sys.Clock } {
             if facts.len() > 0 { out.push("${std.text.join(facts, "\n")}\n") }
         }
         out.push("\n")
+    }
+    if crew.review_size.first_review(rows, journal.lines, journal.skipped_lines) is .Some(count) {
+        out.push("${crew.review_size.line(count)}\n\n")
     }
     let timed_out = false
     let unlabeled: Option<std.json.Value> = .None

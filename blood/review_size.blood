@@ -1,0 +1,116 @@
+/// The size hint `crew/lean-source.mjs` reads from a lane's first review, which `crew lanes`,
+/// `crew show` and `crew inbox` print. Unknown is `.None`, never "small".
+namespace crew.review_size
+
+// A starting value from ten lanes (#3047), not a proven limit.
+const TOO_BIG_MUST_FIXES: u64 = 9
+
+/// Whether a count is at the limit.
+pub fn too_big(count: u64) -> bool {
+    count >= TOO_BIG_MUST_FIXES
+}
+
+pub fn line(count: u64) -> str {
+    "first review: $count must-fixes; this lane may be too big, consider splitting it"
+}
+
+fn reviewed(row: std.json.Value) -> bool {
+    crew.lane_core.is(row, "event", "verdict") && crew.lane_core.is(row, "status", "reviewed")
+}
+
+/// A reviewer's verdict. A row with no role is one.
+fn first(row: std.json.Value) -> bool {
+    if !reviewed(row) { return false }
+    let .Some(role) = row.get_view("role") else { return true }
+    role.is_null() || role.as_str() == .Some("reviewer")
+}
+
+fn review_start(row: std.json.Value) -> bool {
+    crew.lane_core.is(row, "event", "stage-start") && crew.lane_core.is(row, "stage", "review")
+}
+
+/// Whether `row.outcome[key]` is truthy, as JavaScript reads it.
+fn outcome(row: std.json.Value, key: str) -> bool {
+    let .Some(found) = row.get_view("outcome") else { return false }
+    let .Some(value) = found.get_view(key) else { return false }
+    crew.published_points.truthy(.Some(value.to_owned()))
+}
+
+/// A review stage that ends with a new envelope, neither reused nor halted, owes a verdict row.
+fn fresh_return(row: std.json.Value) -> bool {
+    crew.lane_core.is(row, "event", "stage-end") && crew.lane_core.is(row, "stage", "review")
+        && outcome(row, "envelope") && !outcome(row, "reused") && !outcome(row, "halt")
+}
+
+/// The must-fixes of one verdict, or `.None` when its findings cannot all be read.
+fn must_fixes(row: std.json.Value) -> Option<u64> {
+    let .Some(findings) = row.get_view("findings") else { return .None }
+    if !findings.is_array() { return .None }
+    let count: u64 = 0
+    for i in 0..findings.len() {
+        let .Some(found) = findings.at_view(i) else { return .None }
+        let finding = found.to_owned()
+        let severity = crew.lane_core.text(finding, "severity") ?? ""
+        if severity != "must-fix" && severity != "should-fix" && severity != "consider" { return .None }
+        if crew.lane_core.text(finding, "location") is .None || crew.lane_core.text(finding, "summary") is .None { return .None }
+        if severity == "must-fix" { count += 1 }
+    }
+    .Some(count)
+}
+
+/// The first review round's must-fix count when it reaches the limit. The round is the first reviewer
+/// verdict, with split parts already joined, and the tech-lead verdict written after it. `lines` holds
+/// the file line of each row, and `skipped` that of each line that is not a row.
+pub fn first_review(rows: Vec<std.json.Value>, lines: Vec<u64>, skipped: Vec<u64>) -> Option<u64> {
+    let returned: Option<u64> = .None
+    for i in 0..rows.len() {
+        if first(rows[i]) || fresh_return(rows[i]) {
+            returned = .Some(i)
+            break
+        }
+    }
+    let .Some(from) = returned else { return .None }
+    // That return's verdict comes before the next review starts, or it was lost or is not written yet.
+    let chosen: Option<u64> = .None
+    for i in from..rows.len() {
+        if first(rows[i]) || review_start(rows[i]) {
+            chosen = .Some(i)
+            break
+        }
+    }
+    let .Some(at) = chosen else { return .None }
+    if !first(rows[at]) { return .None }
+    let second: Option<u64> = .None
+    for i in at + 1..rows.len() {
+        let event = crew.lane_core.text(rows[i], "event") ?? ""
+        if event == "verdict" || event == "stage-start" || event == "run-start" || event == "finish-ready" {
+            if reviewed(rows[i]) && crew.lane_core.is(rows[i], "role", "tech-lead") { second = .Some(i) }
+            break
+        }
+    }
+    if second is .None {
+        // A tech-lead stage in this round with no verdict is unmeasured, however it ended; a reused pass adds nothing.
+        let i = at
+        while i > 0 {
+            i -= 1
+            if review_start(rows[i]) { break }
+            if crew.lane_core.is(rows[i], "stage", "second-review")
+                && (crew.lane_core.is(rows[i], "event", "stage-start") || crew.lane_core.is(rows[i], "event", "stage-end")) {
+                if !outcome(rows[i], "reused") { return .None }
+                break
+            }
+        }
+    }
+    // A skipped line could hide an earlier round, or this round's tech-lead verdict.
+    let after = second ?? at + 1
+    for skip in skipped {
+        if after >= rows.len() || skip < lines[after] { return .None }
+    }
+    let .Some(count) = must_fixes(rows[at]) else { return .None }
+    let total = count
+    if second is .Some(i) {
+        let .Some(more) = must_fixes(rows[i]) else { return .None }
+        total += more
+    }
+    if too_big(total) { .Some(total) } else { .None }
+}

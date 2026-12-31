@@ -19,6 +19,8 @@ pub struct Row {
     pub pause_requested: bool
     pub ambiguous: bool
     pub unreadable_rows: i64
+    /// Absent from most rows and from older peers. Only a running or stopped lane over the limit keeps it.
+    pub first_review_must_fixes: Option<u64>
 }
 
 pub struct Source {
@@ -114,7 +116,7 @@ fn row(kind: str, key: str, group: str, signature: str, text: Vec<Option<str>>) 
     for value in text {
         cleaned.push(clean(value))
     }
-    Row { kind: kind.clone(), key: key.clone(), group: group.clone(), signature: signature.clone(), text: cleaned, pause_requested: false, ambiguous: false, unreadable_rows: 0 }
+    Row { kind: kind.clone(), key: key.clone(), group: group.clone(), signature: signature.clone(), text: cleaned, pause_requested: false, ambiguous: false, unreadable_rows: 0, first_review_must_fixes: .None }
 }
 
 fn lane_row(run: crew.lane_source.Run) -> Row {
@@ -148,19 +150,30 @@ fn lane_row(run: crew.lane_source.Run) -> Row {
     } else {
         need = .Some("state unknown: ${run.reason ?? run.status}")
     }
-    let parts: Vec<str> = []
-    for value in [str_value(state), or_null(run.reason), or_null(question), or_null(summary), or_null(pr), or_null(run.journal_error)] {
-        parts.push(js_json(value))
+    // A running lane's state and last row move all the time: only a new stop or PR ends its snooze.
+    let signature = ""
+    if group == "running_lanes" {
+        let started: std.json.Value = .Null
+        if run.generation.len() > 0 { started = run.generation[0].clone() }
+        let stopped: std.json.Value = .Null
+        if run.stopped_line is .Some(n) { stopped = std.json.Value.from_u64(n) }
+        signature = hash([str_value(group), or_null(pr), started, stopped].to_vec())
+    } else {
+        let parts: Vec<str> = []
+        for value in [str_value(state), or_null(run.reason), or_null(question), or_null(summary), or_null(pr), or_null(run.journal_error)] {
+            parts.push(js_json(value))
+        }
+        let generation: Vec<str> = []
+        for value in run.generation {
+            generation.push(js_json(value))
+        }
+        parts.push("[${std.text.join(generation, ",")}]")
+        signature = digest_of(parts)
     }
-    let generation: Vec<str> = []
-    for value in run.generation {
-        generation.push(js_json(value))
-    }
-    parts.push("[${std.text.join(generation, ",")}]")
-    let signature = digest_of(parts)
-    let out = row("lane", "lane:$lane", group, signature, [Option.Some(lane), Option.Some(state), need, run.reason.clone(), question, summary, pr, .None, .None, .None].to_vec())
+    let out = row("lane", "lane:$lane", group, signature, [Option.Some(lane), Option.Some(state.clone()), need, run.reason.clone(), question, summary, pr, .None, .None, .None].to_vec())
     out.pause_requested = run.pause_requested
     out.unreadable_rows = run.skipped.to_i64()
+    if group == "running_lanes" || state == "stopped" { out.first_review_must_fixes = run.first_review_must_fixes }
     out
 }
 
@@ -350,6 +363,7 @@ needs { std.sys.Fs, crew.run_pid.ProbeIo } {
         out.push("pause_requested", .Bool { value: found.pause_requested })
         out.push("ambiguous", .Bool { value: found.ambiguous })
         out.push("unreadable_rows", std.json.Value.from_i64(found.unreadable_rows))
+        if found.first_review_must_fixes is .Some(count) { out.push("first_review_must_fixes", std.json.Value.from_u64(count)) }
         rows.push(std.json.ObjectBuilder.finish(move out))
     }
     let body = std.json.object()
@@ -445,6 +459,11 @@ fn peer_row(v: std.json.Value) -> Option<Row> {
     out.pause_requested = bool_member(v, "pause_requested")
     out.ambiguous = bool_member(v, "ambiguous")
     if member(v, "unreadable_rows").as_f64() is .Some(n) && n >= -9007199254740991.0 && n <= 9007199254740991.0 && n.to_i64().to_f64() == n { out.unreadable_rows = n.to_i64() }
+    if kind == "lane" && (group == "running_lanes" || crew.lane_core.is(v, "state", "stopped")) {
+        if crew.lane_core.safe_uint(v, "first_review_must_fixes") is .Some(count) && crew.review_size.too_big(count) {
+            out.first_review_must_fixes = .Some(count)
+        }
+    }
     .Some(out)
 }
 
@@ -528,6 +547,11 @@ fn source_value(machine: str, name: str, readable: bool, reason: Option<str>, co
     std.json.ObjectBuilder.finish(move out)
 }
 
+/// What a default listing shows until it is snoozed: what needs the operator, and a running lane with a size hint.
+fn attention(row: Row) -> bool {
+    row.group == "needs_you" || (row.group == "running_lanes" && row.first_review_must_fixes is .Some(_))
+}
+
 /// Marks snoozed rows. An item seen in another state loses its snooze; an unread one keeps it. Only an
 /// entry that was there before the sample is judged stale by it. Returns why the file failed.
 fn apply_snoozes(setup: Setup, mut all: Vec<Item>, before: crew.inbox_snoozes.Store) -> Option<str>
@@ -542,7 +566,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo } {
         let .Some(entry) = crew.inbox_snoozes.Store.find(store, all[i].id) else { continue }
         if crew.inbox_snoozes.signature(entry) != all[i].row.signature {
             if crew.inbox_snoozes.same(crew.inbox_snoozes.Store.find(before, all[i].id), entry) { stale.push((all[i].id.clone(), entry)) }
-        } else if all[i].row.group == "needs_you" && now.to_f64() < crew.inbox_snoozes.until(entry) {
+        } else if attention(all[i].row) && now.to_f64() < crew.inbox_snoozes.until(entry) {
             all[i].snoozed_until = .Some(iso(crew.inbox_snoozes.until(entry).to_i64()))
         }
     }
@@ -644,7 +668,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo } {
     for group in 0..GROUPS.len() {
         for item in found {
             if group_at(item.row.group) != group { continue }
-            if all || (group == 0 && item.snoozed_until is .None) { listed.push(item.clone()) }
+            if all || (attention(item.row) && item.snoozed_until is .None) { listed.push(item.clone()) }
         }
     }
     Snapshot { items: listed, counts: totals, sources, cards, unread, needs_now }
@@ -662,6 +686,7 @@ fn item_value(item: Item) -> std.json.Value {
     out.push("pause_requested", .Bool { value: item.row.pause_requested })
     out.push("ambiguous", .Bool { value: item.row.ambiguous })
     out.push("unreadable_rows", std.json.Value.from_i64(item.row.unreadable_rows))
+    if item.row.first_review_must_fixes is .Some(count) { out.push("first_review_must_fixes", std.json.Value.from_u64(count)) }
     out.push("snoozed_until", or_null(item.snoozed_until))
     std.json.ObjectBuilder.finish(move out)
 }
@@ -718,6 +743,8 @@ fn item_line(item: Item) -> str {
     let parts: Vec<str> = [item.machine.clone(), "${item.row.kind} $name$folder", "$state$reason$paused"].to_vec()
     if text[2] is .Some(need) && need != "" { parts.push(short_need(need)) }
     if text[6] is .Some(pr) && pr != "" { parts.push(pr.clone()) }
+    // Its own field, so a long need cannot cut it off.
+    if item.row.first_review_must_fixes is .Some(count) { parts.push(crew.review_size.line(count)) }
     if item.row.unreadable_rows > 0 { parts.push("journal has ${item.row.unreadable_rows} unreadable rows") }
     if item.snoozed_until is .Some(at) { parts.push("snoozed until $at") }
     parts.push("id ${item.id}")
@@ -840,7 +867,7 @@ needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, 
     for one in matched {
         if one.ambiguous { return refuse("$id may name more than one session; not snoozing it") }
     }
-    if matched.len() == 0 || matched[0].group != "needs_you" {
+    if matched.len() == 0 || !attention(matched[0]) {
         let name = if key.starts_with("lane:") { "lanes" } else { "claude" }
         for one in read.sources {
             if one.source == name && !one.readable && matched.len() == 0 { return refuse("cannot read $machine $name: ${one.reason ?? "null"}") }

@@ -130,6 +130,14 @@ fn tier_of(request: std.json.Value, spec: std.json.Value) -> std.json.Value {
     if own is .Null { val(spec, "tier") } else { own }
 }
 
+/// `PR_FORM_SECTION` of `crew/lean.mjs`, for a builder turn whose commit holds a recognised template.
+fn pr_form_section() -> Vec<str> {
+    ["", "## Pull request form",
+        "This repository has a pull request template. Load the `prose-plain` skill before you write these parts, then return them in `details.prForm`, on every tier and on every builder turn, repairs included, because a turn without them falls back to today's pull request body. Describe the whole lane change, not only this turn. Aim for up to 200 visible words.",
+        "Shape: {\"title\":\"<pull request title, one line, at most 256 characters>\",\"why\":\"<one or two sentences>\",\"needs\":\"nobody\" or {\"name\":\"<who>\",\"question\":\"<question>\"},\"kind\":\"Fix\" or \"Feature\" or \"Internal\",\"live\":\"<when it is live>\",\"rows\":[{\"where\":\"\",\"before\":\"\",\"now\":\"\",\"tests\":[{\"file\":\"\",\"title\":\"\"}]}],\"notCovered\":\"<what is not covered>\",\"breakingChanges\":\"<only when there are any>\",\"uiChanges\":\"<only when there are any>\",\"notes\":[{\"touch\":\"<path>\",\"know\":\"\",\"do\":\"<optional>\",\"left_out\":\"<optional>\"}]}",
+        "A row's `tests` are the entries of `details.tests` that show it, or [] when none does. Never write Proof: crew fills it from its own proof."].to_vec()
+}
+
 /// `repairPromptFor`: the return file failed validation.
 pub fn repair_prompt(request: std.json.Value, spec: std.json.Value) -> str {
     let role = crew.show_json.plain(crew.seat_value.str_of(val(request, "role")) ?? "")
@@ -139,6 +147,7 @@ pub fn repair_prompt(request: std.json.Value, spec: std.json.Value) -> str {
     lines.push(if outward { "Your envelope was refused. Do not redo the assignment. For an outward item named in the defects you may test and fix it and write its candidate file; edit nothing else." } else { "Your envelope was refused. Do not redo the assignment and do not edit any other file." })
     add(mut lines, ["", "## Defects"].to_vec())
     for defect in crew.seat_value.items(val(val(request, "repair"), "defects")) { lines.push("- ${show(defect)}") }
+    if crew.seat_value.truthy(val(request, "prForm")) { add(mut lines, pr_form_section()) }
     if outward { outward_section(batch, mut lines) }
     add(mut lines, ["", "## Return",
         "Read the existing file at the return path below and keep its completed results. Write only a corrected",
@@ -407,6 +416,7 @@ pub fn prompt(request: std.json.Value, spec: std.json.Value, def: Definition, se
         }
     }
     if !section.is_empty() { add(mut lines, ["", section.clone()].to_vec()) }
+    if crew.seat_value.truthy(val(request, "prForm")) { add(mut lines, pr_form_section()) }
     add(mut lines, review.reserve)
     lines.push("")
     add(mut lines, review.assignment)

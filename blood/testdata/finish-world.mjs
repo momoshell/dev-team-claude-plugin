@@ -84,10 +84,14 @@ const at = ${JSON.stringify(join(root, 'gh.json'))}
 const state = JSON.parse(fs.readFileSync(at))
 fs.appendFileSync(at + '.calls', JSON.stringify(args) + '\\n')
 if (process.env.GIT_DIR) fs.appendFileSync(at + '.redirected', process.env.GIT_DIR)
-const pr = { number: 4, url: 'https://github.com/o/r/pull/4', state: 'OPEN', headRefName: 'lane9', baseRefName: 'main', isCrossRepository: false, ...(args[args.indexOf('--json') + 1].split(',').includes('body') ? { body: '' } : {}) }
+const pr = { number: 4, url: 'https://github.com/o/r/pull/4', state: 'OPEN', headRefName: 'lane9', baseRefName: 'main', isCrossRepository: false, ...(args[args.indexOf('--json') + 1].split(',').includes('body') ? { body: state.body } : {}) }
 const body = () => args[args.indexOf('--body') + 1]
 // Board moves, on the gate-only worlds that ask: one open issue whose card reads back where it was put.
-if (args[0] === 'api' && args[1] === '--hostname' && state.board) {
+if (args[0] === 'api' && args.some((arg) => arg.endsWith('/comments') || arg.includes('/issues/comments/'))) {
+  // The one comment a form publication keeps the lane's report in.
+  if (args.includes('--slurp')) console.log(JSON.stringify([state.comment === undefined ? [] : [{ id: 1, body: state.comment }]]))
+  else if (!state.commentLost) state.comment = args.at(-1).slice('body='.length)
+} else if (args[0] === 'api' && args[1] === '--hostname' && state.board) {
   const query = args.find((arg) => arg.startsWith('query=')) ?? ''
   const data = (value) => console.log(JSON.stringify({ data: value }))
   if (query.includes('projectItems')) data({ node: { state: 'OPEN', projectItems: { pageInfo: { hasNextPage: false }, nodes: [{ id: 'C', isArchived: false, project: { id: 'P' }, fieldValueByName: { name: state.column ?? 'Todo' } }] } } })
@@ -98,8 +102,12 @@ if (args[0] === 'api' && args[1] === '--hostname' && state.board) {
   if (state.labelFails) { console.error('no labels here'); process.exit(1) }
   console.log(JSON.stringify(args.includes('GET') || !args.includes('-f') ? {} : [{ name: 'wave:w1' }]))
 } else if (args[1] === 'list') console.log(JSON.stringify(state.open ? [pr] : []))
-else if (args[1] === 'create') Object.assign(state, { open: true, body: body() })
-else if (args[1] === 'edit') { if (state.editFails) process.exit(1); state.body = body() }
+else if (args[1] === 'create' && state.raced !== undefined) {
+  // Another writer opened the PR first, with its own text.
+  fs.writeFileSync(at, JSON.stringify({ ...state, open: true, body: state.raced }))
+  process.exit(1)
+} else if (args[1] === 'create') Object.assign(state, { open: true, body: body() })
+else if (args[1] === 'edit') { if (state.editFails) process.exit(1); if (!state.editDropped) state.body = body() }
 else if (args[1] === 'view' && args.at(-1).includes('mergeable')) console.log(JSON.stringify({ ...pr, mergeable: state.conflicting, headRefOid: require('node:child_process').execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim() }))
 else if (args[1] === 'view') console.log(JSON.stringify({ body: state.body }))
 fs.writeFileSync(at, JSON.stringify(state))
@@ -150,14 +158,6 @@ function finish(w, runtime, args, more = {}, input = 'from stdin\n') {
   return { status: out.status, stdout: normalise(w, out.stdout), stderr: normalise(w, out.stderr) }
 }
 
-// Pending issue 3053: who owns a pull request in the `pr` row, and the text its `gh pr list` also asks for.
-const withoutForm = (files) => {
-  const out = { ...files }, journal = 'W/home/.crew/dt-lane9/lane9/task/journal.jsonl'
-  out[journal] = out[journal]?.replace(/^(\{"event":"pr",.*),"owned":true,"legacyTitle":"(?:[^"\\]|\\.)*"(?:,"formShown":true)?\}$/gm, '$1}')
-  if (out.gh) out.gh = out.gh.replace(/^(\["pr","list",.*,isCrossRepository),body"\]$/gm, '$1"]')
-  return out
-}
-
 let at = 0
 // Each step is [args, expected status, pattern of the output]; both worlds take them in order.
 function compare(name, options, steps) {
@@ -178,7 +178,7 @@ function compare(name, options, steps) {
         for (let waited = 0; !existsSync(join(w.home, 'ran')) && waited < 5000; waited += 20) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
       }
     }
-    assert.deepEqual(written(blood), withoutForm(written(node)), `${name}: files`)
+    assert.deepEqual(written(blood), written(node), `${name}: files`)
   }
   return [node, blood]
 }
@@ -421,6 +421,24 @@ if (group === 'report') {
   compare('reused edit fails', on({ gh: { open: true, editFails: true } }), accept(1, /did not open/))
   compareCut('wave', on({ spec: { ...spec, wave: 'w1' } }), accept(0, /published/))
   compareCut('wave fails', on({ spec: { ...spec, wave: 'w1' }, gh: { labelFails: true } }), accept(0, /published/))
+  // The form `ready` measured: its body, its title and the report's comment, on a new and on an open PR.
+  const prForm = { lane: 'lane9', title: 'Form title', text: 'the form' }
+  const formed = (form, options = {}) => on({ rows: [started, check('suite'), check('proof'), { ...measured, prForm: form }], ...options })
+  const stamped = { open: true, body: 'x\n\n<!-- crew:pr-form lane9 -->' }
+  compare('form', formed(prForm), [...accept(0, /published https/), [['lane9'], 0, /published/]])
+  compare('form, reused', formed(prForm, { gh: stamped }), accept(0, /published/))
+  compare('form, opened by hand', formed(prForm, { gh: { open: true, body: 'by hand' } }), accept(0, /published/))
+  compare('form without parts', formed({ lane: 'lane9', problem: 'No parts.' }), accept(0, /published/))
+  compare('form, comment lost', formed(prForm, { gh: { commentLost: true } }), accept(0, /published/))
+  compare('form, edit fails', formed(prForm, { gh: { editFails: true } }), accept(0, /published/))
+  compare('form, reused edit fails', formed(prForm, { gh: { ...stamped, editFails: true } }), accept(1, /did not open/))
+  const noted = { files: { 'n.txt': 'operator says #9\n' } }
+  compare('form, reused with notes', formed(prForm, { gh: stamped, ...noted }), accept(0, /published/, '--notes', 'NOTES'))
+  compare('form without parts, opened by hand', formed({ lane: 'lane9', problem: 'No parts.' }, { gh: { open: true, body: 'by hand' } }), accept(0, /published/))
+  compare('form, oversize on its own PR', formed({ ...prForm, text: 'x'.repeat(70_000) }, { gh: stamped }), accept(0, /published/))
+  compare('form, stamped create race', formed(prForm, { gh: { raced: stamped.body }, ...noted }), accept(0, /published/, '--notes', 'NOTES'))
+  compare('form, edit dropped', formed(prForm, { gh: { ...stamped, editDropped: true } }), accept(1, /did not open/))
+  compare('form, moved head', on({ rows: [started, { ...measured, head: '0'.repeat(40), prForm }] }), accept(1, /finish-head-moved/))
   compare('moved head', on({ rows: [started, { ...measured, head: '0'.repeat(40) }] }), accept(1, /finish-head-moved/))
   compare('unmeasured', on({ rows: [started, { event: 'finish-ready' }] }), accept(1, /carries no measured/))
   compare('not ready', on({ rows: [started, stop()] }), accept(1, /finish-not-ready/))

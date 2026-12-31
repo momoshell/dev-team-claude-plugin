@@ -47,6 +47,8 @@ struct Loaded {
     text: str
     spec: std.json.Value
     rows: Vec<std.json.Value>
+    /// The journal line of each of `rows` that was read; a `run-died` row appended later has none.
+    lines: Vec<str>
     /// The tier the spec records, before any raise the journal holds.
     recorded_tier: str
 }
@@ -71,13 +73,17 @@ fn load(root: str, lane: str) -> Loaded needs { std.sys.Fs } fails { Refusal } {
     let journal = std.path.join(task, "journal.jsonl")
     let text = read(journal, "the lane journal")?
     let rows: Vec<std.json.Value> = []
+    let lines: Vec<str> = []
     for line in text.split("\n") {
         if line.trim().is_empty() { continue }
         let row = try { std.json.Value.parse(line)? } catch {
             std.json.Bad { .. } => { fail refusal("finish-unreadable", "the lane journal has a malformed row") },
         }
         // A scalar row is skipped, as Node skips it.
-        if row.is_object() { rows.push(row) }
+        if row.is_object() {
+            rows.push(row)
+            lines.push(line.clone())
+        }
     }
     let recorded_tier = crew.lane_core.text(spec, "tier") ?? ""
     // ADR-055 §7: a recorded raise survives a finish run.
@@ -87,7 +93,7 @@ fn load(root: str, lane: str) -> Loaded needs { std.sys.Fs } fails { Refusal } {
         if crew.lane_core.is(row, "event", "tier-raised") && crew.stopped_findings.rank(to) > crew.stopped_findings.rank(tier) { tier = to.clone() }
     }
     if tier != recorded_tier { spec = crew.published_points.set_member(spec, "tier", string(tier)) }
-    Loaded { lane: lane.clone(), root: root.clone(), task, journal, text, spec, rows, recorded_tier }
+    Loaded { lane: lane.clone(), root: root.clone(), task, journal, text, spec, rows, lines, recorded_tier }
 }
 
 /// Nothing may have changed the lane since `seen` was read.
@@ -134,8 +140,14 @@ needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo, crew.run_died.WriteIo
     }
     Loaded {
         lane, root: seen.root.clone(), task: seen.task.clone(), journal: seen.journal.clone(),
-        text: after.text.clone(), spec: seen.spec.clone(), rows: after.rows.clone(), recorded_tier: seen.recorded_tier.clone(),
+        text: after.text.clone(), spec: seen.spec.clone(), rows: after.rows.clone(), lines: seen.lines.clone(), recorded_tier: seen.recorded_tier.clone(),
     }
+}
+
+/// A journal line read again with its lone surrogates held, which `std.json` reads as U+FFFD, so a
+/// `prForm` part taken from it is refused as Node refuses it.
+fn held(line: str) -> std.json.Value {
+    crew.show_json.parse(line) catch { crew.show_json.Bad { .. } => std.json.Value.Null }
 }
 
 fn there(path: str) -> bool needs { std.sys.Fs } {
@@ -372,7 +384,7 @@ needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo } fails { Refusal } {
 
 fn append(path: str, row: std.json.Value, what: str)
 needs { crew.run_died.WriteIo } fails { Refusal } {
-    if crew.run_died.WriteIo.append(path, "${row.encode()}\n", true) is .Some(code) {
+    if crew.run_died.WriteIo.append(path, "${crew.journal.line(row)}\n", true) is .Some(code) {
         fail refusal("finish-unreadable", "cannot record $what in the lane journal: $code")
     }
 }
@@ -626,7 +638,7 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
 
 /// `openPullRequest` of `crew/checks.mjs`: pushes the lane branch, never forced, and opens its PR or
 /// takes the one already open. Every claim is read back.
-fn open_pull_request(at: crew.publish.Checkout, title: str, body: str) -> crew.publish.Pr
+fn open_pull_request(at: crew.publish.Checkout, title: str, body: str, form: std.json.Value, measured: str) -> Opened
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } fails { Refusal } {
     if at.cwd.is_empty() || title.trim().is_empty() || title.contains("\n") || title.contains("\r") || title.contains("\0") || at.branch == at.base {
         fail not_opened("invalid-input")
@@ -639,8 +651,11 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
     if current.status != "green" { fail not_opened(why(current, "push-unmeasured")) }
     if current.stdout.trim() != at.branch { fail not_opened("invalid-input") }
     let sha = head.stdout.trim().clone()
+    // The form was measured at one head, so a branch that has moved since is refused.
+    if !form.is_null() && sha != measured { fail not_opened("push-unmeasured") }
     let .Some(existing) = crew.publish.open_prs(at) else { fail not_opened("pr-unmeasured") }
     if existing.len() > 1 || (existing.len() == 1 && existing[0].1 != at.base) { fail not_opened("pr-unmeasured") }
+    if crew.publish.unreadable(at, existing, form).is_some() { fail not_opened("pr-unmeasured") }
     let ref = "refs/heads/${at.branch}"
     let remote = remote_head(at, ref)
     if remote != .Some(sha.clone()) {
@@ -648,20 +663,18 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
         remote = remote_head(at, ref)
     }
     if remote != .Some(sha.clone()) { fail not_opened("push-unmeasured") }
-    if existing.len() == 1 {
-        let number = "${existing[0].0.number}"
-        let edited = crew.publish.gh(at, ["pr", "edit", number.clone(), "--body", body.clone()])
-        if edited.status != "green" { fail not_opened(why(edited, "pr-unmeasured")) }
-        let viewed = crew.publish.gh(at, ["pr", "view", number.clone(), "--json", "body"])
-        let found: Option<std.json.Value> = if viewed.status == "green" { crew.record_json.parse(viewed.stdout) } else { .None }
-        let .Some(record) = found else { fail not_opened("pr-unmeasured") }
-        if crew.lane_core.text(record, "body") != .Some(body.clone()) { fail not_opened("pr-unmeasured") }
-        return crew.publish.Pr { number: existing[0].0.number, url: existing[0].0.url.clone() }
+    match crew.publish.open(at, existing, title, body, form) {
+        .Put { pr, owned, shown, comment } => Opened { pr, owned, shown, comment },
+        .Unput { reason, .. } => { fail not_opened(reason) },
     }
-    let _ = crew.publish.gh(at, ["pr", "create", "--base", at.base.clone(), "--head", at.branch.clone(), "--title", crew.publish.without_issue_tokens(title), "--body", body.clone()])
-    let .Some(confirmed) = crew.publish.open_prs(at) else { fail not_opened("pr-unmeasured") }
-    if confirmed.len() != 1 || confirmed[0].1 != at.base { fail not_opened("pr-unmeasured") }
-    crew.publish.Pr { number: confirmed[0].0.number, url: confirmed[0].0.url.clone() }
+}
+
+/// What `openPullRequest` says of the PR it wrote.
+struct Opened {
+    pr: crew.publish.Pr
+    owned: bool
+    shown: bool
+    comment: str
 }
 
 /// The first `limit` code points of `text`.
@@ -799,12 +812,21 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process
     let composed = pr_body(body, trailers(loaded.spec)?, member(ready, "builderNotes"))
     end_line(loaded)?
     at.command_ms = 120000
-    let pr = open_pull_request(at, title.clone(), composed)?
+    // Only the parts are read again: the title and text are sent as they are.
+    let form = member(ready, "prForm")
+    if crew.seat_value.has(form, "parts") {
+        form = crew.published_points.set_member(form, "parts", member(member(held(loaded.lines[ready_at]), "prForm"), "parts"))
+    }
+    let written = open_pull_request(at, title.clone(), composed, form, measured_head ?? "")?
+    let pr = crew.publish.Pr { number: written.pr.number, url: written.pr.url.clone() }
     at.command_ms = 60000
-    let edited = crew.publish.gh(at, ["pr", "edit", "${pr.number}", "--title", crew.publish.without_issue_tokens(title), "--body", composed.clone()])
-    if edited.status != "green" {
-        let reason = if edited.reason.is_empty() { "unmeasured" } else { edited.reason.clone() }
-        fail refusal("finish-publish", "the pull request ${pr.number} (${pr.url}) is open but could not be updated with the measured text, and is not recorded: $reason")
+    // A PR that is crew's already has the form's title and body.
+    if !(written.owned && !form.is_null()) {
+        let edited = crew.publish.gh(at, ["pr", "edit", "${pr.number}", "--title", crew.publish.without_issue_tokens(title), "--body", composed.clone()])
+        if edited.status != "green" {
+            let reason = if edited.reason.is_empty() { "unmeasured" } else { edited.reason.clone() }
+            fail refusal("finish-publish", "the pull request ${pr.number} (${pr.url}) is open but could not be updated with the measured text, and is not recorded: $reason")
+        }
     }
     let object = crew.record_json.object([
         ("number", std.json.Value.from_u64(pr.number)), ("url", string(pr.url)), ("state", string("OPEN")),
@@ -815,7 +837,17 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process
     row.push("lane", string(lane))
     row.push("stage", string("publish"))
     row.push("at", std.json.Value.from_i64(crew.run_died.WriteIo.now_ms()))
-    row.push("pr", object.clone())
+    row.push("pr", object)
+    if written.owned {
+        row.push("owned", std.json.Value.Bool { value: true })
+        row.push("legacyTitle", string(title))
+        if !form.is_null() {
+            row.push("body", string(body))
+            row.push("prForm", form)
+        }
+        if written.shown { row.push("formShown", std.json.Value.Bool { value: true }) }
+    }
+    if !written.comment.is_empty() { row.push("reportComment", string(written.comment)) }
     append(loaded.journal, std.json.ObjectBuilder.finish(move row), "the pull request")?
     // The PR is recorded, so the card moves even when recording the decision fails.
     try {
@@ -828,13 +860,13 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process
     }
     move_card("review", loaded)
     if crew.lane_core.text(loaded.spec, "wave") is .Some(wave) {
-        if crew.publish.apply_wave_label(at, pr, wave.clone()) is .Some(fields) {
+        if crew.publish.apply_wave_label(at, pr, wave) is .Some(fields) {
             let failed = std.json.object()
             failed.push("event", string("wave-label-failed"))
             failed.push("lane", string(lane))
             failed.push("stage", string("publish"))
             failed.push("at", std.json.Value.from_i64(crew.run_died.WriteIo.now_ms()))
-            let named = crew.record_json.object(fields.clone())
+            let named = crew.record_json.object(fields)
             for (key, value) in fields { failed.push(key, value) }
             failed.push("pr", std.json.Value.from_u64(pr.number))
             let line = "${std.json.ObjectBuilder.finish(move failed).encode()}\n"
@@ -1356,7 +1388,7 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, 
     let run_pid = std.path.join(task, "run.pid")
     try {
         std.sys.Fs.make_dir_all(folder)?
-        std.sys.write_text(spec_path, "${crew.record_json.encode(document, 2)}\n")?
+        std.sys.write_text(spec_path, "${crew.show_json.escaped(crew.record_json.encode(document, 2))}\n")?
         // Until the child PID is recorded, the stop claim must not prove only the launcher dead.
         std.sys.write_text(claim, "launch pending\n")?
         if there(run_pid) { std.sys.Fs.remove(run_pid)? }
@@ -2146,7 +2178,7 @@ fn preceding_build(rows: Vec<std.json.Value>, fix: u64) -> Option<u64> {
 }
 
 /// `publishedBuild`: the lease and build evidence of one publication, read from its own rows.
-fn published_build(rows: Vec<std.json.Value>, last: u64, pr_at: u64, tier: str) -> Evidence fails { Refusal } {
+fn published_build(rows: Vec<std.json.Value>, lines: Vec<str>, last: u64, pr_at: u64, tier: str) -> Evidence fails { Refusal } {
     let pr_row = rows[pr_at].clone()
     if crew.lane_core.is(pr_row, "actor", "operator") || flag(pr_row, "handFinished") { fail unproven() }
     let accepted = last == pr_at && crew.lane_core.is(pr_row, "stage", "publish")
@@ -2282,8 +2314,28 @@ fn published_build(rows: Vec<std.json.Value>, last: u64, pr_at: u64, tier: str) 
     }
     let tests = member(member(member(rows[build], "parsed"), "details"), "tests")
     if tests.is_null() { tests = std.json.Value.parse("[]") catch { std.json.Bad { .. } => std.json.Value.Null } }
-    Evidence { members: [("expectedHead", string(head)), ("onto", string(base)), ("reviewed", std.json.Value.Bool { value: reviewed }),
-        ("buildId", member(rows[build], "id")), ("tests", tests), ("builderSummary", string(summary))].to_vec() }
+    let out: Vec<(str, std.json.Value)> = [("expectedHead", string(head)), ("onto", string(base)), ("reviewed", std.json.Value.Bool { value: reviewed }),
+        ("buildId", member(rows[build], "id")), ("tests", tests), ("builderSummary", string(summary))].to_vec()
+    // A republish with no builder turn renders the form again from the parts of the build in force.
+    let details = member(member(held(lines[build]), "parsed"), "details")
+    if crew.seat_value.has(details, "prForm") { out.push(("prForm", member(details, "prForm"))) }
+    if flag(rows[build], "formAsked") { out.push(("formAsked", std.json.Value.Bool { value: true })) }
+    // The PRs the journal proves crew opened. A hand record or a hand-finished row is no evidence.
+    let url = crew.lane_core.text(member(pr_row, "pr"), "url")
+    let owned = false
+    let shown = false
+    for row in rows {
+        if event(row, "pr") && !crew.lane_core.is(row, "actor", "operator") && !flag(row, "handFinished")
+            && (flag(row, "owned") || crew.seat_value.has(row, "prForm")) && crew.lane_core.text(member(row, "pr"), "url") == url { owned = true }
+        if flag(row, "formShown") || crew.lane_core.text(member(row, "prForm"), "text") is .Some(_) { shown = true }
+    }
+    if owned {
+        out.push(("owned", std.json.Value.Bool { value: true }))
+        // The title the PR was first published under, which a later build's subject must not replace.
+        if crew.lane_core.non_empty(pr_row, "legacyTitle") is .Some(title) { out.push(("legacyTitle", string(title))) }
+        if shown { out.push(("formShown", std.json.Value.Bool { value: true })) }
+    }
+    Evidence { members: out }
 }
 
 fn unsafe_name(name: str) -> bool {
@@ -2382,7 +2434,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys, std.sys.Process
         && crew.lane_core.safe_uint(member(first, "pr"), "number") == crew.lane_core.safe_uint(recorded, "number")
         && (origin == pr_at || flag(publication, "rebased"))
     let evidence: Vec<(str, std.json.Value)> = []
-    if !hand { evidence = published_build(rows, last, pr_at, crew.lane_core.text(lane.spec, "tier") ?? "")?.members.clone() }
+    if !hand { evidence = published_build(rows, lane.lines.clone(), last, pr_at, crew.lane_core.text(lane.spec, "tier") ?? "")?.members.clone() }
     let unavailable = ""
     let plan = no_plan()
     if hand {

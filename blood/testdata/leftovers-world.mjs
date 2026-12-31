@@ -70,7 +70,9 @@ merged('alpha', 1, [
   { event: 'stage-end', stage: 'publish', outcome: { status: 'green', head, pr: { url: url(1), number: 1 } } },
   pr(1, { at: NOW - DAY }),
 ])
-merged('beta', 2, [...review([finding('tie', 'should-fix')]), pr(2, { at: NOW - DAY })], { tier: 'mechanical' })
+// Published with the repository's form, which its `pr` row holds beside the report.
+const formed = { at: NOW - DAY, body: 'report', prForm: { lane: 'beta', title: 'Form title', text: 'the form' }, owned: true, formShown: true, reportComment: 'confirmed' }
+merged('beta', 2, [...review([finding('tie', 'should-fix')]), pr(2, formed)], { tier: 'mechanical' })
 
 // Hand finished, with no, one, two and a lone tech-lead review.
 const hand = (n) => pr(n, { actor: 'operator', handFinished: true, head })

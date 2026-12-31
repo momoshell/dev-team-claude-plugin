@@ -495,6 +495,8 @@ const cases = {
   },
   36() {
     const listed = (seen) => seen.stdout.split('\n').filter((line) => line.startsWith('should-fix:'))
+    // A publication with the repository's form holds it beside the report.
+    const formed = { ...pr, body: 'report', prForm: { lane, title: 'Form title', text: 'the form' }, owned: true, legacyTitle: 'feat: x', formShown: true, reportComment: 'confirmed' }
     const prior = { id: 'RV1-1', severity: 'should-fix', location: 'src/old.mjs:1', summary: 'Old finding' }
     const repair = { id: 'RV2-1', severity: 'should-fix', location: 'src/repair.mjs:1', summary: 'Repair finding' }
     const next = { ...repair, id: 'RV3-1' }
@@ -517,6 +519,8 @@ const cases = {
       ['two pushes then ci-red', [...pushed, wait('red', 'ci-red'), ...repaired({ ...next, summary: 'Second repair finding' }, repair.id), push('green'), wait('red', 'ci-red'), halt('ci-red')], 'should-fix: src/repair.mjs:1 — Second repair finding'],
       ['died', [...pushed, { event: 'stage-start', stage: 'ci' }]],
       ['republished', [...first, pr, start, { event: 'stage-start', stage: 'republish-checkout' }, first[1], { ...pr, rebased: true }], 'should-fix: src/old.mjs:1 — Old finding'],
+      ['republished with a form', [...first, formed, start, { event: 'stage-start', stage: 'republish-checkout' }, first[1], { ...formed, rebased: true }], 'should-fix: src/old.mjs:1 — Old finding'],
+      ['a form, later push failed', [start, { ...reviewed, findings: [prior] }, { ...formed, awaitingCi: true }, ...repaired(repair, prior.id), push('unmeasured', 'push-unmeasured'), halt('push-unmeasured')], 'should-fix: src/old.mjs:1 — Old finding'],
     ]) {
       const seen = compare(name, () => { rows(...list); if (name === 'died') note('run.pid', `${deadPid}\n`) }, [lane], /^0 closed out/)
       assert.deepEqual(listed(seen), [expected], name)

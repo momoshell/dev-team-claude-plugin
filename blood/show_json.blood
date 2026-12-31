@@ -386,6 +386,27 @@ fn unmark(s: str, escape: bool) -> str {
     out
 }
 
+/// `line`, JSON written from held text by another writer, with each lone surrogate as its escape. A
+/// U+FDD0 that holds nothing stays.
+pub fn escaped(line: str) -> str {
+    let mark = ""
+    std.text.push_scalar(mut mark, MARK)
+    let parts = line.split(mark)
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let part = parts[i].clone()
+        if part.starts_with("fdd0") {
+            out.push(mark)
+            out.push(part[4..part.len()])
+        } else {
+            let surrogate = part.len() >= 4 && part.starts_with("d") && !(part.byte(1) >= '0' && part.byte(1) <= '7')
+            if surrogate { out.push("\\u") } else { out.push(mark) }
+            out.push(part)
+        }
+    }
+    out
+}
+
 /// Text that did not come from `parse`, held so that `plain` and `compact` give it back.
 pub fn hold(s: str) -> str {
     let mark = ""

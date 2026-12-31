@@ -162,6 +162,22 @@ struct Run {
     warmupCleanupUnproven: Option<bool> = .None
     notes: str = ""
     report: std.json.Value = .Null
+    /// The `details.prForm` of the build in force, empty when it returned none, and whether it was asked.
+    @std.Json(omit_empty)
+    form_parts: Vec<std.json.Value> = []
+    @std.Json(omit_empty)
+    form_asked: Option<bool> = .None
+    /// Only a PR with evidence that crew opened it takes the form, its problem line or its comment.
+    @std.Json(omit_empty)
+    owned: Option<bool> = .None
+    /// Whether a form was ever published there, and whether the last write was one.
+    @std.Json(omit_empty)
+    form_shown: Option<bool> = .None
+    @std.Json(omit_empty)
+    form_live: Option<bool> = .None
+    /// The subject the PR was first published under; a later repair can replace `subject`.
+    @std.Json(omit_empty)
+    legacy_title: str = ""
     feedback: Vec<std.json.Value>
     /// Heard by the builder turns of this build stage only, ahead of `feedback`.
     asked: Vec<std.json.Value>
@@ -1265,6 +1281,11 @@ fn adopt_build(mut run: Run, envelope: std.json.Value, joined: bool) {
     if mechanical(run) { run.subject = text(details, "subject") }
     if republishing(run.lane.spec) { run.build_id = text(envelope, "id") }
     run.report = object([("tests", at(details, "tests")), ("notes", at(details, "notes"))].to_vec())
+    // The form's parts and whether they were asked for are adopted together.
+    let parts: Vec<std.json.Value> = []
+    if crew.seat_value.has(details, "prForm") { parts.push(at(details, "prForm")) }
+    run.form_parts = parts
+    run.form_asked = .Some(run.lane.form_asked.contains(text(envelope, "id")))
     // An earlier turn's names never stand in for this build.
     run.named = crew.seat_value.items(at(details, "tests"))
     run.proved_last = []
@@ -2851,6 +2872,50 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     pr_body(run.lane.spec, run.purpose, run.how, run.subject, if bare { "" } else { run.notes }, plan, open, crew.review.quality_lines(run.reviews), said, notes_file(run), outward, crew.seat_value.items(at(run.outward, "items")), if handed(run.lane.spec) { finish_summary(run) } else { "" }, bare)
 }
 
+/// What the publisher is told of the repository's form at `head`: null without a template.
+fn form_at(run: Run, head: str) -> std.json.Value
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let parts: Option<std.json.Value> = if run.form_parts.len() > 0 { .Some(run.form_parts[0].clone()) } else { .None }
+    crew.pr_template.form_for(run.lane.id, crew.pr_template.read_template(run.checkout, head), parts, run.form_asked == .Some(true), run.proved_last, closes(run.lane.spec))
+}
+
+/// The report keeps its own field on a journal row; the form is recorded beside it.
+fn form_record(run: Run, report: str, form: std.json.Value) -> Vec<(str, std.json.Value)> {
+    if run.owned != .Some(true) || form.is_null() { return [] }
+    [("body", string(report)), ("prForm", form.clone())].to_vec()
+}
+
+/// The row members that say crew opened the PR and what it showed there.
+fn ownership(run: Run) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if run.owned == .Some(true) {
+        out.push(("owned", .Bool { value: true }))
+        out.push(("legacyTitle", string(run.legacy_title)))
+    }
+    if run.form_shown == .Some(true) { out.push(("formShown", .Bool { value: true })) }
+    out
+}
+
+/// Node's `updateBody`: writes the open PR on a later publication.
+fn write_body(mut run: Run, number: u64, url: str, report: str, form: std.json.Value) -> crew.publish.Wrote
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    // With the template gone, an earlier form's comment still takes the new report.
+    let sent: std.json.Value = .Null
+    if run.owned == .Some(true) {
+        if !form.is_null() {
+            sent = form.clone()
+        } else if run.form_shown == .Some(true) {
+            sent = object([("lane", string(run.lane.id))].to_vec())
+        }
+    }
+    let title = if run.form_shown == .Some(true) { crew.publish.without_issue_tokens(run.legacy_title) } else { "" }
+    let wrote = crew.publish.update_body(run.checkout, number, crew.ci_wait.repository(url, number) ?? "", report, sent, title)
+    let live = run.owned == .Some(true) && !text(form, "text").is_empty()
+    run.form_live = .Some(live)
+    if live { run.form_shown = .Some(true) }
+    wrote
+}
+
 /// The return that holds the builder notes.
 fn notes_file(run: Run) -> str {
     if run.notes_turn == 0 { "task/journal.jsonl" } else { "task/builder-${run.notes_turn}.json" }
@@ -2890,34 +2955,63 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
                 return failed(refusal.0)
             }
         }
-        let refused = crew.publish.push_repair(run.checkout, run.sha, run.published, run.reviews.checked, crew.publish.Pr { number: run.pr_number, url: run.pr.clone() }, body)
+        let pr = crew.publish.Pr { number: run.pr_number, url: run.pr.clone() }
+        let refused = crew.publish.push_checked(run.checkout, run.sha, run.published, run.reviews.checked, pr)
         // Only the body update follows a confirmed push.
         let pushed = if refused is .Some(why) { why.0 == .PrFailed } else { true }
-        let detail = if refused is .Some(why) { why.1.clone() } else { "" }
+        let why: Option<crew.r#loop.Stop> = if refused is .Some(found) { .Some(found.0) } else { .None }
+        let detail = if refused is .Some(found) { found.1.clone() } else { "" }
         let push = object([("status", string(if pushed { "green" } else { "red" })), ("reason", if pushed { .Null } else { string("push-failed") }), ("head", string(run.sha)), ("parent", string(run.published))].to_vec())
         crew.lean_turn.row(mut run.lane, "check", .Some("publish"), [("check", string("push")), ("result", push.clone())].to_vec())
         run.outcome = push
         if pushed {
-            let edited: Vec<(str, std.json.Value)> = [("status", string(if refused is .None { "green" } else { "unmeasured" })), ("reason", if refused is .None { .Null } else { string("pr-failed") })].to_vec()
-            crew.lean_turn.row(mut run.lane, "check", .Some("publish"), [("check", string("pr-body")), ("result", object(edited))].to_vec())
+            let form: std.json.Value = if by_hand(run.lane.spec) { .Null } else { form_at(run, run.sha) }
+            // A mechanical repair edits a PR with a form only for that form or the one it replaces. Without a
+            // template the body is edited as before.
+            let skipped = mechanical(run) && !republishing(run.lane.spec) && (!form.is_null() || run.form_shown == .Some(true)) && !(run.owned == .Some(true) && (!text(form, "text").is_empty() || run.form_live == .Some(true)))
+            if !skipped {
+                let record = form_record(run, body, form)
+                let comment = ""
+                if why.is_none() {
+                    let wrote = write_body(mut run, pr.number, pr.url, body, form)
+                    if !wrote.reason.is_empty() {
+                        why = .Some(.PrFailed)
+                        detail = wrote.detail.clone()
+                    }
+                    comment = wrote.comment.clone()
+                }
+                let edited: Vec<(str, std.json.Value)> = [("status", string(if why.is_none() { "green" } else { "unmeasured" })), ("reason", if why.is_none() { .Null } else { string("pr-failed") })].to_vec()
+                if !comment.is_empty() { edited.push(("reportComment", string(comment))) }
+                let fields: Vec<(str, std.json.Value)> = [("check", string("pr-body")), ("result", object(edited))].to_vec()
+                for (key, value) in record { fields.push((key.clone(), value.clone())) }
+                crew.lean_turn.row(mut run.lane, "check", .Some("publish"), fields)
+            }
         }
-        if refused is .Some(why) {
+        if why is .Some(stop) {
             run.observation = object([("detail", string(detail))].to_vec())
-            return failed(why.0)
+            return failed(stop)
         }
         run.pushed_at = std.sys.Clock.now() / 1000000
         run.replaced = run.published.clone()
         run.published = run.sha.clone()
         return .Passed
     }
-    match crew.publish.publish(run.checkout, run.sha, title, body) {
-        .Open { pr, confirmed_ms } => {
+    let form = form_at(run, run.sha)
+    match crew.publish.publish(run.checkout, run.sha, title, body, form) {
+        .Open { pr, confirmed_ms, owned, shown, comment } => {
             run.pr = pr.url.clone()
+            run.legacy_title = run.subject.clone()
+            run.owned = .Some(owned)
+            run.form_live = .Some(owned && !text(form, "text").is_empty())
+            run.form_shown = .Some(shown)
             let found = crew.record_json.object([("number", std.json.Value.from_u64(pr.number)), ("url", string(pr.url)), ("state", string("OPEN")), ("headRefName", string(run.checkout.branch)), ("baseRefName", string(run.checkout.base))].to_vec())
             run.pr_number = pr.number
             run.published = run.sha.clone()
             run.pushed_at = confirmed_ms
             let fields: Vec<(str, std.json.Value)> = [("pr", found.clone())].to_vec()
+            for (key, value) in form_record(run, body, form) { fields.push((key.clone(), value.clone())) }
+            if !comment.is_empty() { fields.push(("reportComment", string(comment))) }
+            for (key, value) in ownership(run) { fields.push((key.clone(), value.clone())) }
             if ci_gate(run) { fields.push(("awaitingCi", .Bool { value: true })) }
             // Readers look before the `pr` row for the green stage that holds the PR and its head.
             let opened: Vec<(str, std.json.Value)> = [("status", string("green")), ("reason", .Null), ("pr", found.clone()), ("head", string(run.sha))].to_vec()
@@ -3808,6 +3902,18 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
     Ending { lane: run.lane, reason, pr: run.pr.clone(), head: head.clone() }
 }
 
+/// `spec`, read from `source`, with the form parts it republishes holding their lone surrogates, as a
+/// seat's return does. `std.json` reads one as U+FFFD, which would be published.
+fn holding_parts(spec: std.json.Value, source: str) -> std.json.Value {
+    let finish = at(spec, "finish")
+    let republish = at(finish, "republish")
+    if !crew.seat_value.has(republish, "prForm") { return spec.clone() }
+    let held = crew.show_json.parse(source) catch { crew.show_json.Bad { .. } => std.json.Value.Null }
+    let parts = at(at(at(held, "finish"), "republish"), "prForm")
+    if parts.is_null() { return spec.clone() }
+    crew.published_points.set_member(spec, "finish", crew.published_points.set_member(finish, "republish", crew.published_points.set_member(republish, "prForm", parts)))
+}
+
 /// `crew lean <spec.json>` with the crew checkout at `root`.
 pub fn verb(args: Vec<str>, root: str) -> u8
 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, crew.run_pid.ProbeIo, crew.onboard_record.Publish, std.tasks.Tasks } {
@@ -3820,13 +3926,13 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
         return 2
     }
     try {
-        let read: Option<std.json.Value> = crew.record_json.parse(std.sys.Fs.read_text(args[0])?)
-        let .Some(spec) = read else {
+        let source = std.sys.Fs.read_text(args[0])?
+        let .Some(spec) = crew.record_json.parse(source) else {
             std.sys.Stdio.eprintln("crew lean: cannot read the spec ${args[0]}: not JSON")
             std.sys.Stdio.write_out(unread())?
             return 1
         }
-        let end = boarded(spec, root)?
+        let end = boarded(holding_parts(spec, source), root)?
         ended(mut end.lane, end.reason, end.pr, end.head)?
         } catch {
         std.sys.IoError { path, .. } => {

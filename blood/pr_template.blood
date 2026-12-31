@@ -1,0 +1,251 @@
+/// `crew/pr-template.mjs`: the repository's own pull request form (issue 3044). The template is read from
+/// the commit that is published, the builder's parts are rendered into it, and Proof comes only from the
+/// loop's proof.
+namespace crew.pr_template
+
+pub const TEMPLATE_PATH: str = ".github/pull_request_template.md"
+/// GitHub refuses a longer pull request title.
+const TITLE_MAX: u64 = 256
+
+/// Whether JavaScript's multiline `^` can start right after `c`.
+fn breaks(c: u32) -> bool { c == 10 || c == 13 || c == 8232 || c == 8233 }
+
+fn lines(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    for ch in body.chars() {
+        let c: u32 = ch
+        let next = at + crew.readgate.utf8_len(c)
+        if breaks(c) {
+            out.push(body[from..at].clone())
+            from = next
+        }
+        at = next
+    }
+    out.push(body[from..body.len()].clone())
+    out
+}
+
+/// The table header alone on its line.
+fn header(line: str) -> bool {
+    if !line.starts_with("|") { return false }
+    let cells: Vec<str> = []
+    for cell in line.split("|") { cells.push(cell.clone()) }
+    if cells.len() != 6 { return false }
+    let names = ["Where", "Before", "Now", "Proof"]
+    for i in 0..4 { if crew.readgate.trim_space(cells[i + 1]) != names[i] { return false } }
+    crew.readgate.trim_space(cells[5]).is_empty()
+}
+
+fn word(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' }
+
+/// `rest` with its leading white space gone.
+fn lead(rest: str) -> str {
+    let at: u64 = 0
+    for ch in rest.chars() {
+        let c: u32 = ch
+        if !crew.readgate.is_space(c) { break }
+        at += crew.readgate.utf8_len(c)
+    }
+    rest[at..rest.len()].clone()
+}
+
+/// Whether a line of `all`, from `i` on, opens with `marker`, a quote mark before it where `quoted`.
+/// White space, line ends included, may stand before either.
+priv fn opens(all: Vec<str>, marker: str, quoted: bool, whole_word: bool) -> bool {
+    let body = std.text.join(all, "\n")
+    let starts: u64 = 0
+    for i in 0..all.len() {
+        let rest = lead(body[starts..body.len()].clone())
+        if quoted && rest.starts_with(">") { rest = lead(rest[1..rest.len()].clone()) }
+        if rest.starts_with(marker) && !(whole_word && rest.len() > marker.len() && word(rest.byte(marker.len()))) { return true }
+        starts += all[i].len() + 1
+    }
+    false
+}
+
+fn recognized(body: str) -> bool {
+    let all = lines(body)
+    let headed = false
+    for line in all { if header(line) { headed = true } }
+    headed && opens(all, "**Needs", true, true) && opens(all, "**Not covered:**", false, false)
+}
+
+/// "absent", "recognized", "unrecognized" or "unreadable". The Git object is read, never the worktree.
+pub fn read_template(at: crew.publish.Checkout, commit: str) -> str
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let listed = crew.publish.git(at, ["--no-replace-objects", "ls-tree", "--full-tree", commit.clone(), "--", TEMPLATE_PATH])
+    if listed.status != "green" { return "unreadable" }
+    if listed.stdout.is_empty() { return "absent" }
+    let words: Vec<str> = []
+    for one in listed.stdout.split("\t")[0].split(" ") { words.push(one.clone()) }
+    if words.len() != 3 || (words[0] != "100644" && words[0] != "100755") || words[1] != "blob" { return "unreadable" }
+    let blob = crew.publish.git(at, ["--no-replace-objects", "cat-file", "blob", words[2].clone()])
+    if blob.status != "green" { return "unreadable" }
+    if recognized(blob.stdout) { "recognized" } else { "unrecognized" }
+}
+
+/// NUL cannot be passed to `gh` as an argument, and an unpaired surrogate arrives there as another
+/// character. A parsed one is held as U+FDD0 and its four hex digits.
+fn sendable(v: std.json.Value) -> bool {
+    let .Some(s) = crew.record_json.text(v) else { return false }
+    if s.contains("\0") { return false }
+    let mark = ""
+    std.text.push_scalar(mut mark, 64976)
+    let parts = s.split(mark)
+    for i in 1..parts.len() {
+        if parts[i].len() >= 4 && parts[i].starts_with("d") && !(parts[i].byte(1) >= '0' && parts[i].byte(1) <= '7') { return false }
+    }
+    true
+}
+
+fn get(v: std.json.Value, key: str) -> std.json.Value { crew.seat_value.at(v, key) }
+
+fn words(v: std.json.Value) -> str { crew.record_json.text(v) ?? "" }
+
+fn filled(v: std.json.Value) -> bool { sendable(v) && !crew.readgate.trim_space(words(v)).is_empty() }
+
+fn optional(v: std.json.Value, key: str) -> bool { !crew.seat_value.has(v, key) || sendable(get(v, key)) }
+
+fn clean(v: std.json.Value) -> str {
+    crew.readgate.trim_space(crew.publish.without_issue_tokens(crew.show_json.plain(words(v))))
+}
+
+/// `clean` with each run of white space, line ends included, as one space.
+fn line(v: std.json.Value) -> str {
+    let out = ""
+    let gap = false
+    for ch in clean(v).chars() {
+        let c: u32 = ch
+        if crew.readgate.is_space(c) {
+            gap = true
+        } else {
+            if gap { out.push(" ") }
+            gap = false
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+/// A pipe ends a table cell unless an odd number of backslashes precedes it.
+fn cell(v: std.json.Value) -> str {
+    let text = line(v)
+    let out = ""
+    let from: u64 = 0
+    let slashes: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '|' {
+            out.push(text[from..i])
+            for _ in 0..slashes { out.push("\\") }
+            out.push("\\")
+            from = i
+        }
+        slashes = if b == '\\' { slashes + 1 } else { 0 }
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+fn listed(v: std.json.Value) -> Vec<std.json.Value> { crew.seat_value.items(v) }
+
+fn row_sound(row: std.json.Value) -> bool {
+    if !crew.seat_value.plain_object(row) || !filled(get(row, "where")) || !filled(get(row, "before")) || !filled(get(row, "now")) { return false }
+    if !crew.seat_value.is_list(get(row, "tests")) { return false }
+    for one in listed(get(row, "tests")) {
+        if !crew.seat_value.plain_object(one) || !filled(get(one, "file")) || !filled(get(one, "title")) { return false }
+    }
+    true
+}
+
+fn note_sound(note: std.json.Value) -> bool {
+    crew.seat_value.plain_object(note) && filled(get(note, "touch")) && filled(get(note, "know")) && optional(note, "do") && optional(note, "left_out")
+}
+
+/// The first part of `details.prForm` that is missing or invalid, in the order a defect is named.
+fn defect(parts: std.json.Value) -> Option<str> {
+    let title = get(parts, "title")
+    if !filled(title) || points(line(title)) > TITLE_MAX { return .Some("title") }
+    if !filled(get(parts, "why")) { return .Some("why") }
+    let needs = get(parts, "needs")
+    if needs.as_str() != .Some("nobody") && !(crew.seat_value.plain_object(needs) && filled(get(needs, "name")) && filled(get(needs, "question"))) { return .Some("needs") }
+    let kind = words(get(parts, "kind"))
+    if kind != "Fix" && kind != "Feature" && kind != "Internal" { return .Some("kind") }
+    if !filled(get(parts, "live")) { return .Some("live") }
+    let rows = get(parts, "rows")
+    if !crew.seat_value.is_list(rows) || listed(rows).len() == 0 { return .Some("rows") }
+    for row in listed(rows) { if !row_sound(row) { return .Some("rows") } }
+    if !filled(get(parts, "notCovered")) { return .Some("notCovered") }
+    if !optional(parts, "breakingChanges") { return .Some("breakingChanges") }
+    if !optional(parts, "uiChanges") { return .Some("uiChanges") }
+    let notes = get(parts, "notes")
+    if !crew.seat_value.is_list(notes) { return .Some("notes") }
+    for note in listed(notes) { if !note_sound(note) { return .Some("notes") } }
+    .None
+}
+
+/// Code points of `text`.
+pub fn points(text: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..text.len() { if text.is_char_boundary(i) { count += 1 } }
+    count
+}
+
+/// `proved` holds `file\0title` of every test the loop proved for the published build.
+fn render(parts: std.json.Value, proved: Vec<str>, closes: Vec<u64>) -> str {
+    let needs = get(parts, "needs")
+    let needed = if needs.as_str() == .Some("nobody") { "**Needs:** nobody." } else { "> [!IMPORTANT]\n> **Needs ${line(get(needs, "name"))}:** ${line(get(needs, "question"))}" }
+    let facts: Vec<str> = ["**${words(get(parts, "kind"))}**", "Live: ${line(get(parts, "live"))}"].to_vec()
+    for number in closes { facts.push("Closes: #$number") }
+    let table: Vec<str> = ["| Where | Before | Now | Proof |", "| --- | --- | --- | --- |"].to_vec()
+    for row in listed(get(parts, "rows")) {
+        let tests = listed(get(row, "tests"))
+        let all = tests.len() > 0
+        for one in tests { if !proved.contains("${words(get(one, "file"))}\0${words(get(one, "title"))}") { all = false } }
+        table.push("| ${cell(get(row, "where"))} | ${cell(get(row, "before"))} | ${cell(get(row, "now"))} | ${if all { "test" } else { "**none**" }} |")
+    }
+    let out: Vec<str> = [line(get(parts, "why")), needed.clone(), std.text.join(facts, " · "), std.text.join(table, "\n"), "**Not covered:** ${line(get(parts, "notCovered"))}"].to_vec()
+    for (heading, key) in [("## Breaking changes", "breakingChanges"), ("## UI changes", "uiChanges")] {
+        if filled(get(parts, key)) { out.push("$heading\n\n${clean(get(parts, key))}") }
+    }
+    // JSON strings are YAML double-quoted scalars, so no value can end the block.
+    let yaml: Vec<str> = []
+    let notes = listed(get(parts, "notes"))
+    for note in notes {
+        let first = true
+        for key in ["touch", "know", "do", "left_out"] {
+            if !filled(get(note, key)) { continue }
+            yaml.push("${if first { "- " } else { "  " }}$key: ${std.json.encode(clean(get(note, key)))}")
+            first = false
+        }
+    }
+    let block = if yaml.len() == 0 { "[]" } else { std.text.join(yaml, "\n") }
+    out.push("<details>\n<summary>For agents: ${notes.len()} ${if notes.len() == 1 { "note" } else { "notes" }}</summary>\n\n```yaml\n$block\n```\n\n</details>")
+    std.text.join(out, "\n\n")
+}
+
+/// `prFormFor`, what the publisher is told: null without a template, else the form, or one line that
+/// says why it is not used. `parts` is null where the builder returned none.
+pub fn form_for(lane: str, state: str, returned: Option<std.json.Value>, asked: bool, proved: Vec<str>, closes: Vec<u64>) -> std.json.Value {
+    if state == "absent" { return .Null }
+    let parts: std.json.Value = if returned is .Some(found) { found.clone() } else { .Null }
+    let why = ""
+    if state != "recognized" {
+        why = "`$TEMPLATE_PATH` ${if state == "unreadable" { "could not be read" } else { "is not a form crew recognises" }}"
+    } else if !crew.seat_value.plain_object(parts) {
+        why = if asked { "the builder returned no `prForm`" } else { "the builder was not asked for `prForm`" }
+    } else if defect(parts) is .Some(missing) {
+        why = "`prForm.$missing` is missing or invalid"
+    }
+    let out: Vec<(str, std.json.Value)> = [("lane", std.json.Value.Str { value: lane.clone() })].to_vec()
+    if why.is_empty() {
+        out.push(("title", std.json.Value.Str { value: line(get(parts, "title")) }))
+        out.push(("text", std.json.Value.Str { value: render(parts, proved, closes) }))
+    } else {
+        out.push(("problem", std.json.Value.Str { value: crew.publish.without_issue_tokens("Crew did not use the repository's pull request template: $why.") }))
+    }
+    if returned.is_some() { out.push(("parts", parts.clone())) }
+    crew.record_json.object(out)
+}

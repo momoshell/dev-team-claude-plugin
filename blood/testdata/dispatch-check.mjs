@@ -745,7 +745,9 @@ async function moveGate(built, gate) {
   const child = spawn(gate, ['move', '20000', '10000', 'review', laneTask(world)], { cwd: world.repo, env: { ...world.env, GH_REPO: 'other/repo' }, stdio: 'ignore' })
   const ended = new Promise((done) => child.on('exit', (code, signal) => done(signal)))
   for (const until = Date.now() + 10_000; !calls().includes('updateProjectV2ItemFieldValue') && Date.now() < until;) await new Promise((done) => setTimeout(done, 20))
-  await new Promise((done) => setTimeout(done, 500))
+  // Once that `gh` is gone, only the settle is left before the next one.
+  while (spawnSync('pgrep', ['-P', String(child.pid)]).status === 0) await new Promise((done) => setTimeout(done, 20))
+  await new Promise((done) => setTimeout(done, 300))
   const [before, sent] = [calls(), Date.now()]
   child.kill('SIGTERM')
   assert.equal(await ended, 'SIGTERM', 'stopped during the settle')

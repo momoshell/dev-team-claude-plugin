@@ -852,15 +852,29 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, 
     move_with_limits(event, spec, task_dir, BUDGET_MS, ADDED_CARD_SETTLE_MS)
 }
 
+/// The most bytes one write to `fd` takes whole once `poll` says it is writable: a pipe has room for
+/// 512, while a socket or terminal may take only a part of anything longer than one.
+fn whole_part(fd: i32) -> u64 needs { std.os.Libc } {
+    try {
+        let found = std.sys.zero_stat()
+        let _ = std.os.Libc.fstat(fd, mut found)?
+        let kind = std.sys.stat_mode(found) & 61440u16
+        if kind == 4096u16 || kind == 32768u16 { 512 } else { 1 }
+    } catch {
+        std.os.Errno { .. } => 1,
+    }
+}
+
 /// Writes `text` from byte `from`, without a SIGPIPE. Returns where it got to, or `.None` when nobody
 /// can read it. A pipe that takes no more is waited for, or with `wait` off ends the write there.
-/// `poll` promises room for 512 bytes, so no part is written twice.
+/// Each part goes out whole or not at all, so none is written twice.
 pub fn put_from(text: str, from: u64, err: bool, wait: bool) -> Option<u64> needs { std.sys.Stdio, std.os.Libc } {
     let bytes = std.bytes.of_str(text)
     let all = bytes.view_of()
+    let size = whole_part(if err { 2i32 } else { 1i32 })
     let at = from
     while at < all.len() {
-        let to = if all.len() - at > 512 { at + 512 } else { all.len() }
+        let to = if all.len() - at > size { at + size } else { all.len() }
         let ready = std.os.poll_batch(if err { 2i32 } else { 1i32 }, std.os.POLLOUT)
         let room = try { std.os.Libc.poll(mut ready, std.ffi.CNfds.from_u64(1), if wait { -1i32 } else { 0i32 })? } catch { std.os.Errno { .. } => 0i32 }
         if room == 0i32 && !wait { return .Some(at) }

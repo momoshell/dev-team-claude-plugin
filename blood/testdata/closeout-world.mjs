@@ -114,6 +114,10 @@ const STALLED = `exec perl -MFcntl -e 'pipe R, W; fcntl W, F_SETFL, O_WRONLY | O
   for (1 .. 150) { last if $settled = !system $ENV{SETTLED}; select undef, undef, undef, 0.1 }
   unless ($settled) { system "touch \\"$ENV{TREE}/early\\""; sysread R, $part, 512; sleep 2; $late = !system "touch \\"$ENV{TREE}/late\\"" }
   $out .= $part while sysread R, $part, 65536; waitpid $pid, 0; $code = $? >> 8; $out =~ s/^x+//; print $settled ? "settled " : $late ? "late " : "waited ", $out; exit $code' "$@" 2>/dev/null`
+// One that runs it on a socket that does not block and takes at most 100 bytes at a time, read slowly.
+const SOCKET = `exec perl -MFcntl -MSocket -e 'socketpair R, W, AF_UNIX, SOCK_STREAM, PF_UNSPEC; setsockopt W, SOL_SOCKET, SO_SNDBUF, pack "l", 100;
+  setsockopt R, SOL_SOCKET, SO_RCVBUF, pack "l", 100; fcntl W, F_SETFL, O_RDWR | O_NONBLOCK; unless ($pid = fork) { close R; open STDOUT, ">&W"; close W; exec @ARGV } close W;
+  while (sysread R, $part, 70) { $out .= $part; select undef, undef, undef, 0.02 } waitpid $pid, 0; print $out; exit $? >> 8' "$@"`
 // Runs Blood alone: Node waits in the middle on some systems. No claim is left while the output waits, and every
 // file that was in the worktree is in the last checkpoint.
 function stalled(name, setup, args, when, expect) {
@@ -648,6 +652,7 @@ else console.log(JSON.stringify({ state: '${issue}', assignees: [], node_id: 'I'
     archived(compare('board, discard', then(boarded(), closed), discard, /^0 /), /^(?![^]*"move":"done")/)
     // The lane cannot be closed again, so the move does not wait for a reader either.
     stalled('board, stalled output', boarded(), [lane], `grep -q '"move":"done"' '${archive}/dt-${lane}/${lane}/task/board.jsonl'`, /^0 settled closed out[^]*board: issue #9: column Done/)
+    compare('board, output on a small socket', boarded(), [lane], /^0 closed out[^]*board: issue #9: column Done/, SOCKET)
     compare('board, refused', then(boarded(), () => gh({ state: 'OPEN', headRefOid: head() })), [lane], /^1 /)
   },
 }

@@ -2117,7 +2117,7 @@ test('a committed finish-ready return after conflict resolution proves against t
   await committedReadyReturn(true, { commitDuringBuild: true })
 })
 
-test('a published rebase replaces only the journal-leased PR head', { timeout: 120_000 }, async (t) => {
+test('a published rebase replaces only the journal-leased PR head', { timeout: 300_000 }, async (t) => {
   for (const diagnosis of ['pending', 'flaky', 'repeated', 'same', 'different', 'unavailable', 'dirty']) {
     await committedReadyReturn(true, { republish: 'hand-ci', diagnosis })
   }

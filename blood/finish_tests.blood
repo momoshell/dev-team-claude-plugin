@@ -15,6 +15,8 @@ fn world(group: str) needs { std.sys.Host } fails { std.sys.IoError, std.Malform
     let node = std.sys.command("node")
     for arg in ["testdata/finish-world.mjs", "$root/crew", "$root/worlds", group.clone()] { std.sys.arg(mut node, arg.clone()) }
     let ran = std.sys.Process.run_status(node)?
+    // The runner reports what a failed test printed.
+    if ran.stderr != "" { std.sys.Stdio.eprintln(ran.stderr) }
     assert ran.stderr == ""
     assert ran.status is .Code
     if ran.status is .Code { code } { assert code == 0 }

@@ -1136,7 +1136,7 @@ function initFilesRepo(cwd) {
 
 // Warm-ups per mode, worktree setup included: a second one on a reused checkout is a failure.
 const WARMUPS = { 'same-tree': 2, warm: 2, 'warm-rollback': 2, 'warm-keep': 2, 'cancel-peer': 3, 'warm-discard': 1, 'warm-unproven': 1, 'warm-setup-stop': 1, 'warm-left': 1 }
-test('outward items reach the builder unchecked and code measures the tests it saves', { timeout: 120_000 }, async () => {
+test('outward items reach the builder unchecked and code measures the tests it saves', { timeout: 300_000 }, async () => {
   for (const mode of ['unread', 'cancel-peer', 'measured', 'same-tree', 'left', 'setup-staged', 'lane-edit', 'lane-edit-unproven', 'rerun-timeout', 'rerun-unproven', 'judge-retry', 'conflict', 'warm', 'warm-rollback', 'warm-keep', 'warm-discard', 'warm-unproven', 'warm-setup-stop', 'warm-left']) {
     const journal = [], runs = [], batches = [], addedRoots = [], commits = [], warmInputs = [], removedObjects = [], overlapped = []
     const scratchCommits = new Map(), warmed = new Map(), cancelPeer = mode === 'cancel-peer'

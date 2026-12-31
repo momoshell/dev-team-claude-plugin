@@ -9,7 +9,6 @@ import { createHash } from 'node:crypto'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { projectHash } from '../../crew/onboard.mjs'
-import { withoutPending } from './pending-twins.mjs'
 
 const binary = resolve(process.argv[2])
 const scratch = realpathSync(process.argv[3])
@@ -97,7 +96,7 @@ fs.writeFileSync(at, JSON.stringify(state))
   return git(cwd, 'rev-parse', 'HEAD')
 }
 
-const normalise = (w, text) => (w.secrets ?? []).reduce((out, secret) => out.replaceAll(secret, 'PGID'), w.node ? withoutPending(text) : text)
+const normalise = (w, text) => (w.secrets ?? []).reduce((out, secret) => out.replaceAll(secret, 'PGID'), text)
   .replaceAll(w.root, 'W')
   // V8's parse error text is Node's own; Blood says only that the JSON is invalid.
   .replace(/Expected property name or '\}' in JSON at position \d+ \(line \d+ column \d+\)/g, 'invalid JSON')
@@ -137,16 +136,34 @@ function finish(w, runtime, args, more = {}, input = 'from stdin\n') {
   return { status: out.status, stdout: normalise(w, out.stdout), stderr: normalise(w, out.stderr) }
 }
 
+// Pending issue 3054: the open findings Node prints for a stopped lane and Blood does not yet, taken out of
+// Node's output. Only the last report is, by its exact first line, so that no question is touched.
+const withoutFindings = (text) => {
+  const lines = text.split('\n')
+  const at = lines.findLastIndex((line) => /^(?:Open|Readable open) findings(?:, (?:(?:reviewer|tech-lead) )?not reviewed since the last builder turn \(they may already be fixed\))?: (?:\d+ must-fix, \d+ should-fix, \d+ consider|unread \(.*\))$/.test(line))
+  if (at < 0) return text
+  let to = at + 1
+  while (/^(?:  |Open outward items: \d+$|Outward review: |Unread (?:findings|records): \d+ \()/.test(lines[to] ?? '')) to++
+  return [...lines.slice(0, at), ...lines.slice(to)].join('\n')
+}
+// Pending issue 3053: who owns a pull request in the `pr` row, and the text its `gh pr list` also asks for.
+const withoutForm = (files) => {
+  const out = { ...files }, journal = 'W/home/.crew/dt-lane9/lane9/task/journal.jsonl'
+  out[journal] = out[journal]?.replace(/^(\{"event":"pr",.*),"owned":true,"legacyTitle":"(?:[^"\\]|\\.)*"(?:,"formShown":true)?\}$/gm, '$1}')
+  if (out.gh) out.gh = out.gh.replace(/^(\["pr","list",.*,isCrossRepository),body"\]$/gm, '$1"]')
+  return out
+}
+
 let at = 0
 // Each step is [args, expected status, pattern of the output]; both worlds take them in order.
 function compare(name, options, steps) {
   const dir = join(scratch, `${at++}`)
   const [node, blood] = ['n', 'b'].map((side) => world(join(dir, side), options))
-  node.node = true
   for (const w of [node, blood]) w.secrets = options.setup?.(w)
   if (options.cut) writeFileSync(join(blood.task, 'journal.jsonl'), readFileSync(join(blood.task, 'journal.jsonl'), 'utf8').slice(0, -1))
   for (const [args, status, pattern] of steps) {
     const want = finish(node, 'node', args, {}, options.input)
+    want.stdout = withoutFindings(want.stdout)
     const got = finish(blood, 'blood', args, {}, options.input)
     assert.equal(want.status, status, `${name}: node: ${want.stderr}${want.stdout}`)
     assert.match(want.stdout + want.stderr, pattern, name)
@@ -158,7 +175,7 @@ function compare(name, options, steps) {
         for (let waited = 0; !existsSync(join(w.home, 'ran')) && waited < 5000; waited += 20) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
       }
     }
-    assert.deepEqual(written(blood), written(node), `${name}: files`)
+    assert.deepEqual(written(blood), withoutForm(written(node)), `${name}: files`)
   }
 }
 

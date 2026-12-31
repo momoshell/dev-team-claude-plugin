@@ -5,7 +5,6 @@
 // it builds its checkout's binary and runs the groups that prove a bug fix.
 import { publishedOpenPoints } from '../../crew/finish.mjs'
 import { projectHash } from '../../crew/onboard.mjs'
-import { withoutPending } from './pending-twins.mjs'
 import { execFile, spawn, spawnSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
@@ -15,6 +14,17 @@ import test from 'node:test'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { proveTests } from '../../crew/proof.mjs'
+
+// Pending issue 3054: the open findings Node prints for a stopped lane and Blood does not yet, taken out of
+// Node's output. Only the last report is, by its exact first line, so that no question is touched.
+const withoutFindings = (text) => {
+  const lines = text.split('\n')
+  const at = lines.findLastIndex((line) => /^(?:Open|Readable open) findings(?:, (?:(?:reviewer|tech-lead) )?not reviewed since the last builder turn \(they may already be fixed\))?: (?:\d+ must-fix, \d+ should-fix, \d+ consider|unread \(.*\))$/.test(line))
+  if (at < 0) return text
+  let to = at + 1
+  while (/^(?:  |Open outward items: \d+$|Outward review: |Unread (?:findings|records): \d+ \()/.test(lines[to] ?? '')) to++
+  return [...lines.slice(0, at), ...lines.slice(to)].join('\n')
+}
 
 const [crew, scratch, asked] = process.argv.slice(2)
 const wanted = asked === 'all' ? undefined : asked ?? ''
@@ -455,8 +465,16 @@ exec '${real}' "$@"
     return spawnSync(crew, ['lean', specPath], { cwd: work, env: flag ? { ...env, CREW_BLOOD_LOOP: '1' } : env, encoding: 'utf8', timeout: 90000 })
   }
   const journal = join(task, 'journal.jsonl')
-  let byNode = false
-  const rows = () => existsSync(journal) ? (byNode ? withoutPending : String)(readFileSync(journal, 'utf8')).trim().split('\n').map((line) => JSON.parse(line)) : []
+  // Pending issue 3053: who owns a pull request, which Node writes in its `pr` rows and Blood does not yet.
+  // Only rows a Node run of this world wrote are read without it.
+  const nodeRows = []
+  const lineCount = () => existsSync(journal) ? readFileSync(journal, 'utf8').split('\n').length - 1 : 0
+  const parsed = (line, index) => {
+    const row = JSON.parse(line)
+    if (row.event === 'pr' && nodeRows.some(([from, to]) => index >= from && index < to)) for (const key of ['owned', 'legacyTitle', 'formShown']) delete row[key]
+    return row
+  }
+  const rows = () => existsSync(journal) ? readFileSync(journal, 'utf8').trim().split('\n').map(parsed) : []
   // What each runtime's `lanes`, `show` and `steps` print over this lane.
   const read = (program, args) => {
     const ran = spawnSync(program, args, { cwd: work, env, encoding: 'utf8', timeout: 60000 })
@@ -465,7 +483,7 @@ exec '${real}' "$@"
   const readers = () => {
     for (const args of [['lanes'], ['show', 'lane'], ['steps']]) {
       const node = read(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args])
-      node.stdout = withoutPending(node.stdout)
+      node.stdout = withoutFindings(node.stdout)
       assert.equal(node.status, 0, `${mode}: ${args}: ${node.stderr}`)
       assert.deepEqual(read(crew, args), node, `${mode}: ${args}`)
     }
@@ -488,9 +506,11 @@ exec '${real}' "$@"
   }
 
   const node = (changes = {}, ...how) => {
-    byNode = true
     writeFileSync(specPath, JSON.stringify({ ...spec, ...changes }))
-    return spawnSync(process.execPath, [join(here, 'node-lane.mjs'), specPath, join(bin, 'claude-agent-acp'), ...how], { cwd: work, env, encoding: 'utf8', timeout: 90000 })
+    const from = lineCount()
+    const ran = spawnSync(process.execPath, [join(here, 'node-lane.mjs'), specPath, join(bin, 'claude-agent-acp'), ...how], { cwd: work, env, encoding: 'utf8', timeout: 90000 })
+    nodeRows.push([from, lineCount()])
+    return ran
   }
 
   const prompt = (role, n) => JSON.parse(readFileSync(join(task, `lean/${role}/lane.${role}.${n}.jsonl`), 'utf8').split('\n')[0]).text

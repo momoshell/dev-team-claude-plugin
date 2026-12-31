@@ -1,5 +1,6 @@
 ---
 name: crew-onboard
+user-invocable: false
 description: >-
   Load when installing this plugin somewhere new or calibrating a checkout for
   lean crew lanes.

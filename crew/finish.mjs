@@ -46,7 +46,7 @@ import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { moveBoard } from './board.mjs'
 import { DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, applyWaveLabel, checkRepublish, composeLanePrBody, openPullRequest, proofRetryTimeoutMs, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
-import { HEX_OID, LANE, RUN_OPTIONS, buildHow, describeError, finishFindingRole, isObject, lastReviewedPoints, MAX_OPEN_FINDINGS_TURNS, mergeReviewFindings, openPointLine, orderedFindings, outwardPoints, parseJournalRows, resumesPause, sleepSync, techLeadSeedFindings, trackOpenFindings, validOid, validOpenFindings, within } from './lane-core.mjs'
+import { HEX_OID, LANE, RUN_OPTIONS, buildHow, describeError, finishFindingRole, isObject, lastReviewedPoints, MAX_OPEN_FINDINGS_TURNS, mergeReviewFindings, openPointLine, orderedFindings, outwardLine, outwardPoints, outwardReportNote, parseJournalRows, resumesPause, sleepSync, techLeadSeedFindings, terminalLine, trackOpenFindings, validOid, validOpenFindings, within } from './lane-core.mjs'
 import { checkoutDrift, readContinuation } from './loop-continuation.mjs'
 import { chainGuidance, journalState, overlapDecision, stopDetails } from './lean-source.mjs'
 import { validReviewerSnapshot } from './review-continuity.mjs'
@@ -105,6 +105,9 @@ function readJson(d, path, what) {
   }
 }
 
+// ADR-055 §7: a recorded raise survives a finish run.
+const raisedTier = (recorded, rows) => rows.reduce((tier, row) => row.event === 'tier-raised' && TIERS.includes(row.to) && TIERS.indexOf(row.to) > TIERS.indexOf(tier) ? row.to : tier, recorded)
+
 // The lane's spec and journal rows.
 function loadLane(d, lane, crewRoot) {
   if (typeof lane !== 'string' || !LANE.test(lane)) throw new FinishRefusal('finish-unreadable', `${JSON.stringify(lane)} is not a lane name`)
@@ -119,8 +122,7 @@ function loadLane(d, lane, crewRoot) {
     if (kind === 'malformed') throw new FinishRefusal('finish-unreadable', 'the lane journal has a malformed row')
   })
   const recordedTier = spec.tier
-  // ADR-055 §7: a recorded raise survives a finish run.
-  for (const row of rows) if (row.event === 'tier-raised' && TIERS.includes(row.to) && TIERS.indexOf(row.to) > TIERS.indexOf(spec.tier)) spec.tier = row.to
+  spec.tier = raisedTier(spec.tier, rows)
   return { lane, taskDir, journal, text, spec, rows, recordedTier }
 }
 
@@ -215,7 +217,7 @@ function finishReviewStart(rows, before, recoveredStopAt = before) {
 }
 
 // The blocking feedback imported by a fixed-plan finish, not a history of open points.
-function finishFindings(rows, before, judge, reviewStart, drops) {
+function finishFindings(rows, before, judge, reviewStart, drops, origins) {
   const latest = new Map()
   let imported = false
   for (let index = 0; index < before; index++) {
@@ -238,7 +240,12 @@ function finishFindings(rows, before, judge, reviewStart, drops) {
   if (drops) for (const [role, findings] of open) {
     if (role === 'reviewer' || role === 'tech-lead') drops.retained += findings.filter((finding) => !hasFindingId(finding)).length
   }
-  const findings = open.flatMap(([role, findings]) => findings.map((finding) => open.length > 1 && role === 'tech-lead' ? { ...finding, role } : finding))
+  const findings = open.flatMap(([role, findings]) => findings.map((finding) => {
+    if (open.length < 2 || role !== 'tech-lead') return finding
+    const seated = { ...finding, role }
+    origins?.set(seated, finding)
+    return seated
+  }))
   return { findings, ...(open.length === 1 && open[0][0] === 'tech-lead' ? { findingsRole: 'tech-lead' } : {}) }
 }
 
@@ -450,6 +457,243 @@ function finishCarries(prefix, blocking, drops) {
   return { reviewerShouldFixes, techLeadPass, techLeadShouldFixes }
 }
 
+// The blocking findings and the carries a fixed-plan finish imports from the rows before a stop.
+function importedFindings(rows, before, judge, reviewStart, reason, drops, origins) {
+  const publishedRebase = reason === 'published-rebase'
+  const blocking = finishFindings(rows, before, judge, reviewStart, publishedRebase ? undefined : drops, origins)
+  return { blocking, ...(publishedRebase ? { reviewerShouldFixes: [], techLeadShouldFixes: [] } : finishCarries(rows.slice(0, before), blocking, drops)) }
+}
+
+const REVIEW_ROLES = Object.freeze(['reviewer', 'tech-lead'])
+const readableFinding = (finding) => ['must-fix', 'should-fix'].includes(finding?.severity)
+  && [finding.id, finding.location, finding.summary].every((value) => typeof value === 'string' && terminalLine(value) !== '')
+// One key for a recorded finding, with or without the seat an import adds to it.
+const slotKey = (role, finding) => JSON.stringify([role, { ...finding, role: undefined }])
+
+const firstLine = (text) => text.trim().split(/[\r\n\u2028\u2029]/, 1)[0]
+
+// A non-object finding slot gets its own object, so two equal bad slots are still counted as two.
+const boxSlots = (findings) => Array.isArray(findings) ? findings.map((finding) => isObject(finding) ? finding : { unreadable: finding }) : findings
+function boxRow(row) {
+  const envelope = row.outcome?.envelope, details = envelope?.details
+  return { ...row, findings: boxSlots(row.findings),
+    ...(details?.findings ? { outcome: { ...row.outcome, envelope: { ...envelope, details: { ...details, findings: boxSlots(details.findings) } } } } : {}) }
+}
+
+// An ordinary review return. The removed outward-check rows are marked, or are uncounted and have no `dropped` list.
+const reviewReturn = (row) => REVIEW_ROLES.includes(row.role) && !row.outwardReview && row.outwardCheck !== true
+  && !(row.counted === false && !Object.hasOwn(row, 'dropped'))
+
+// One review of a seat: its turns, the last return of each part (`''` is unsplit) and its stage-end outcome.
+const blankReview = () => ({ turns: new Set(), returned: new Set(), attempts: new Map(), end: undefined })
+const acceptingEnd = (end) => Boolean(end?.envelope) && !end.reused && !end.halt
+// Its own stage-end proves the loop accepted no review, so it owes no verdict.
+const refusedEnd = (end) => Boolean(end) && Boolean(end.halt || end.threw || !end.envelope)
+// An absent count is 0. Any other value that is not a count is unknown (undefined).
+function omittedCount(details) {
+  const count = details?.findings_omitted
+  if (count === undefined) return 0
+  return Number.isSafeInteger(count) && count >= 0 ? count : undefined
+}
+const reviewName = (role, part) => typeof part === 'string' && part ? `${role} part ${terminalLine(part)}` : role
+const turnName = (role, id) => typeof id === 'string' && terminalLine(id) ? `${role} turn ${terminalLine(id)}` : `${role} turn`
+
+// The details of a return the loop accepted. A turn error alone does not refuse one.
+const attemptDetails = (row) => row && Array.isArray(row.defects) && !row.defects.length && row.error === null
+  && row.parsed?.status === 'done' && row.parsed.id === row.id ? row.parsed.details : undefined
+
+// The omitted count of a verdict whose stage-end gives none, from that review's returns. It adds no closure.
+function recordedOmissions(role, { turns, attempts, end }, verdict, findings) {
+  let omitted = 0
+  const unknown = []
+  if (!turns.size && !attempts.size && !acceptingEnd(end)) return { omitted, unknown }
+  const split = [...attempts.keys()].some(Boolean)
+  const seam = attempts.get('seam')?.reviewAssignment
+  const expected = !split ? [''] : Array.isArray(seam?.parts) ? [...seam.parts.map((part) => part?.id), 'seam'] : ['seam']
+  for (const part of expected) {
+    const row = attempts.get(part), details = attemptDetails(row)
+    // Combined IDs are rewritten, so a part is matched by its round and an unsplit return by what it said.
+    const matches = details && (split ? Array.isArray(seam?.parts) && row.reviewAssignment?.roundId === seam.roundId
+      : details.verdict === verdict && isDeepStrictEqual(boxSlots(details.findings), findings))
+    const count = omittedCount(details)
+    if (matches && count !== undefined) omitted += count
+    else unknown.push(reviewName(role, part))
+  }
+  return { omitted, unknown }
+}
+
+// What the rows record about their reviews beyond what a finish pass imports: freshness, and what cannot be read.
+function reviewEvidence(rows) {
+  const latest = new Map(), advisories = new Map(), records = [], pending = new Map()
+  // The reviews of each seat that no verdict covers yet, the newest last.
+  const waiting = new Map(REVIEW_ROLES.map((role) => [role, [blankReview()]]))
+  // The newest review takes a seat's row. One with its stage-end takes no more: the next stage-start was lost.
+  const current = (role) => {
+    const reviews = waiting.get(role)
+    if (reviews.at(-1).end) reviews.push(blankReview())
+    return reviews.at(-1)
+  }
+  // `stale` holds each seat with no verdict since a builder turn ended.
+  const stale = new Set()
+  // The current outward scan, and the newest one that ran and has no envelope row.
+  let scan = {}, lost
+  // A scan with its stage-end takes no more rows, nor does one with another id: the next stage-start was lost.
+  const outwardScan = (id) => {
+    if (scan.ended || id !== undefined && scan.id !== undefined && scan.id !== id) scan = {}
+    scan.id ??= id
+    return scan
+  }
+  let reviewed = false
+  for (const row of rows) {
+    const logical = journalReview(row, pending)
+    // Any of a builder turn's rows shows it ended. A turn before the first review leaves nothing unreviewed.
+    if ((row.role === 'builder' && (row.event === 'seat-turn' || row.event === 'envelope')
+      || row.event === 'stage-end' && (row.outcome?.envelope?.role === 'builder' || skippedFix(row)))
+      && (reviewed || [...waiting.values()].flat().some(({ turns, attempts, end }) => turns.size || attempts.size || end))) for (const role of REVIEW_ROLES) stale.add(role)
+    if (publicationStart(row) || stageStart(row, 'base-paths')) for (const reviews of waiting.values()) reviews.push(blankReview())
+    const seat = row.stage === 'review' ? 'reviewer' : row.stage === 'second-review' ? 'tech-lead' : null
+    if (seat && row.event === 'stage-start') waiting.get(seat).push(blankReview())
+    if (seat && row.event === 'stage-end') current(seat).end = row.outcome ?? {}
+    // A reused pass covers the current tree. Its row and its stage-end each say so.
+    if (row.event === 'review-reused') stale.delete(row.role)
+    if (seat && row.event === 'stage-end' && row.outcome?.reused === true) stale.delete(seat)
+    // Only an envelope row holds an outward report, so only a later one retires a scan that lost its own.
+    if (stageStart(row, 'outward-review')) scan = {}
+    if (row.event === 'seat-turn' && row.role === 'reviewer' && row.stage === 'outward-review') {
+      const own = outwardScan(row.id)
+      if (!own.returned) lost = own
+    }
+    if (row.event === 'envelope' && row.outwardReview === true) {
+      outwardScan(row.id).returned = true
+      lost = undefined
+    }
+    if (row.event === 'stage-end' && row.stage === 'outward-review') {
+      const own = outwardScan()
+      own.ended = true
+      if (!own.returned && ['done', 'unmeasured'].includes(row.outcome?.status)) {
+        own.reason = row.outcome.reason
+        lost = own
+      }
+    }
+    // A run can die between a review turn and its envelope row. Old check turns are uncounted.
+    if (row.event === 'seat-turn' && REVIEW_ROLES.includes(row.role) && row.counted !== false
+      && !(typeof row.stage === 'string' && row.stage.startsWith('outward-'))) current(row.role).turns.add(row.id)
+    // The last attempt of a seat or split part stands for it within its review.
+    if (row.event === 'envelope' && reviewReturn(row)) {
+      const review = current(row.role), part = row.reviewAssignment?.id
+      review.returned.add(row.id)
+      review.attempts.set(typeof part === 'string' ? part : '', row)
+    }
+    if (row.event !== 'verdict' || row.status !== 'reviewed') continue
+    const role = row.role ?? 'reviewer'
+    if (!REVIEW_ROLES.includes(role)) continue
+    reviewed = true
+    stale.delete(role)
+    // A verdict covers the newest review only. An earlier one that may have been accepted stays unread.
+    const reviews = waiting.get(role), own = reviews.at(-1)
+    waiting.set(role, [...reviews.slice(0, -1).filter((review) => !refusedEnd(review.end)), blankReview()])
+    if (!logical || !['pass', 'changes-needed'].includes(row.verdict) || !Array.isArray(row.findings)) {
+      latest.delete(role)
+      records.push(`${role} verdict`)
+      continue
+    }
+    // A stage-end matched without its own review's is an earlier review's, so its count is not this one's.
+    const omitted = logical.review && own.end ? omittedCount(logical.review) : undefined
+    latest.set(role, { ...logical, ...(omitted === undefined
+      ? recordedOmissions(role, own, row.verdict, logical.findings) : { omitted, unknown: [] }) })
+    const settled = new Set([...reviewClosures(logical.review).map((entry) => entry?.id),
+      ...logical.findings.filter((finding) => ['should-fix', 'consider'].includes(finding?.severity)).map((finding) => finding.id)])
+    for (const [finding, seat] of advisories) if (seat === role && hasFindingId(finding) && settled.has(finding.id)) advisories.delete(finding)
+    // The carries hold a should-fix with a valid ID and apply its closures. Any other advisory is kept here.
+    for (const finding of logical.findings) {
+      if (!['must-fix', 'consider'].includes(finding.severity) && !(finding.severity === 'should-fix' && hasFindingId(finding))) advisories.set(finding, role)
+    }
+  }
+  for (const [role, reviews] of waiting) for (const { turns, returned, attempts, end } of reviews) {
+    const names = [...[...attempts.keys()].map((part) => reviewName(role, part)), ...[...turns].filter((id) => !returned.has(id)).map((id) => turnName(role, id))]
+    records.push(...new Set(names.length || !acceptingEnd(end) ? names : [role]))
+  }
+  for (const { unknown } of latest.values()) records.push(...unknown)
+  const why = typeof lost?.reason === 'string' ? terminalLine(lost.reason) : ''
+  const lostOutward = lost && `${turnName('outward review', lost.id)}${why && `, ${why}`}`
+  return { reviewed: reviewed || records.length > 0 || Boolean(lost), stale, latest, advisories, records, lostOutward }
+}
+
+// The lines a stop report adds: the open findings `--return` would import at `stopAt`. Empty before any review.
+export function stoppedFindingsReport(d, { taskDir, rows: recorded, stopAt, reason, skippedLines = [] }) {
+  const rows = recorded.map(boxRow)
+  const { reviewed, stale, latest, advisories, records, lostOutward } = reviewEvidence(rows.slice(0, stopAt))
+  if (!reviewed) return []
+  // With no verdict since the builder turn, no seat is named. Otherwise only a stale seat with findings is.
+  const since = (seats) => {
+    const all = stale.size === REVIEW_ROLES.length
+    const behind = all ? undefined : [...stale].find((role) => seats.has(role))
+    return all || behind ? `, ${behind ? `${behind} ` : ''}not reviewed since the last builder turn (they may already be fixed)` : ''
+  }
+  const origins = new Map()
+  let imported, reviewStart
+  try {
+    const spec = readJson(d, join(taskDir, 'lean.json'), 'the lane spec')
+    const tier = raisedTier(spec?.tier, rows)
+    // The tier decides which seats' findings are imported, so an unknown one leaves the list unknown.
+    if (!TIERS.includes(tier)) throw new FinishRefusal('finish-unreadable', 'the lane spec has no known tier')
+    reviewStart = finishReviewStart(rows, stopAt, previousRecovery(d, taskDir, stopAt))
+    imported = importedFindings(rows, stopAt, tier === 'judge', reviewStart, reason, undefined, origins)
+  } catch (error) {
+    if (!(error instanceof FinishRefusal)) throw error
+    return [`Open findings${since(new Set(latest.keys()))}: unread (${terminalLine(error.message)})`]
+  }
+  if (lostOutward && reason !== 'published-rebase') records.push(lostOutward)
+  // A return also sends a pending outward batch to the builder. After that batch the items go to the PR.
+  let outward = []
+  try {
+    const seed = reason === 'published-rebase' ? undefined : finishOpenHistory(rows.slice(0, stopAt), 'finish-unreadable', reviewStart).outwardSeed
+    const note = seed && outwardReportNote(seed.report)
+    const pending = seed?.batchPending
+      ? outwardPoints(seed.report, new Set(seed.closedDocs)).filter(({ resolved }) => !resolved) : []
+    outward = [
+      ...(pending.length ? [`Open outward items: ${pending.length}`] : []),
+      ...pending.map(({ id, item }) => `  ${terminalLine(id ?? item.id)} ${outwardLine({ item: { ...item, summary: firstLine(item.summary) } })}`),
+      ...(note ? [`Outward review: ${terminalLine(note)}`] : []),
+    ]
+  } catch (error) {
+    if (!(error instanceof FinishRefusal)) throw error
+    records.push(`outward review: ${terminalLine(error.message)}`)
+  }
+  const { blocking, reviewerShouldFixes, techLeadShouldFixes, techLeadPass } = imported
+  const seated = [
+    ...blocking.findings.map((finding) => [finishFindingRole(finding, blocking.findingsRole), finding]),
+    ...reviewerShouldFixes.map((finding) => ['reviewer', finding]),
+    ...[...techLeadShouldFixes, ...(techLeadPass?.findings ?? [])].map((finding) => ['tech-lead', finding]),
+  ]
+  // Equal copies are listed once. The same ID with another severity or text is another finding.
+  const open = new Map(), unread = new Map(advisories), listedSlots = []
+  for (const severity of ['must-fix', 'should-fix']) for (const [role, finding] of seated) {
+    if (finding.severity !== severity || !readableFinding(finding)) continue
+    open.set(slotKey(role, finding), { role, finding })
+    listedSlots.push(origins.get(finding) ?? finding)
+  }
+  for (const [role, finding] of seated) if (finding.severity !== 'consider' && !readableFinding(finding)) unread.set(origins.get(finding) ?? finding, role)
+  for (const slot of listedSlots) unread.delete(slot)
+  const names = [...unread].map(([finding, role]) => `${role} ${typeof finding.id === 'string' && terminalLine(finding.id) ? terminalLine(finding.id) : 'finding without an ID'}`)
+  let unreadCount = names.length, considers = 0
+  for (const [role, { findings, omitted }] of latest) {
+    considers += new Set(findings.filter((finding) => finding.severity === 'consider').map((finding) => finding.id ?? finding)).size
+    if (Number.isSafeInteger(omitted) && omitted > 0) { unreadCount += omitted; names.push(`${omitted} omitted by ${role}`) }
+  }
+  records.push(...skippedLines.map((line) => `journal row ${line}`))
+  const listed = [...open.values()]
+  const count = (severity) => listed.filter(({ finding }) => finding.severity === severity).length
+  return [
+    `${unreadCount || records.length ? 'Readable open findings' : 'Open findings'}${since(new Set(listed.map(({ role }) => role)))}: ${count('must-fix')} must-fix, ${count('should-fix')} should-fix, ${considers} consider`,
+    ...listed.map(({ role, finding: { severity, id, location, summary } }) =>
+      `  ${severity} ${role} ${terminalLine(id)} ${terminalLine(location)} — ${terminalLine(firstLine(summary))}`),
+    ...outward,
+    ...(unreadCount ? [`Unread findings: ${unreadCount} (${names.join('; ')})`] : []),
+    ...(records.length ? [`Unread records: ${records.length} (${records.join('; ')}); their findings are unknown`] : []),
+  ]
+}
+
 // The finish spec for a stop: the stop, the findings still open at that point of the journal, and the turn offset.
 function finishFor(d, taskDir, rows, stopped, before, plan, judge, reviewStart, laneOverlapStop, drops, { carryReviewer = true } = {}) {
   const { subject, plan_path: planPath } = plan
@@ -460,9 +704,7 @@ function finishFor(d, taskDir, rows, stopped, before, plan, judge, reviewStart, 
     && (row.role === undefined || row.role === 'reviewer') && ['pass', 'changes-needed'].includes(row.verdict)
     && Object.hasOwn(row, 'reviewerSnapshot'))?.reviewerSnapshot
   const publishedRebase = stopped.reason === 'published-rebase'
-  const blocking = finishFindings(rows, before, judge, reviewStart, publishedRebase ? undefined : drops)
-  const { reviewerShouldFixes, techLeadPass, techLeadShouldFixes } = publishedRebase
-    ? { reviewerShouldFixes: [], techLeadShouldFixes: [] } : finishCarries(prefix, blocking, drops)
+  const { blocking, reviewerShouldFixes, techLeadPass, techLeadShouldFixes } = importedFindings(rows, before, judge, reviewStart, stopped.reason, drops)
   // The choice for this stop is later than its verdict, unlike the imported findings.
   const overlapAccepted = laneOverlapStop === true ? rows.flatMap((row, index) => (index < before || row.stopAt === before)
     && row.event === 'lane-overlap-decision' && row.choice === 'accept' && Array.isArray(row.pairs) ? row.pairs : []) : []
@@ -665,6 +907,7 @@ function reportLane({ lane, root, deps = {} }) {
     if (chain !== null) d.log(chain)
     else if (typeof last.observation?.question === 'string') d.log(`Question:\n${last.observation.question}`)
   }
+  for (const line of stoppedFindingsReport(d, { taskDir: loaded.taskDir, rows, stopAt: rows.indexOf(last), reason })) d.log(line)
 }
 
 function reapDeadRunSeats(d, taskDir) {
@@ -1001,6 +1244,18 @@ function resumePausedLane(d, crewRoot, loaded, stopAt, notes) {
   }
 }
 
+// The recovery boundary an earlier pass left in finish.json.
+function previousRecovery(d, taskDir, stopAt) {
+  const lane = basename(dirname(taskDir))
+  let previous
+  try { previous = JSON.parse(d.readFileSync(join(taskDir, 'finish.json'), 'utf8'))?.finish } catch (error) {
+    if (error?.code !== 'ENOENT') throw new FinishRefusal('finish-unreadable', `cannot read the previous finish spec: ${error?.code ?? error?.message}`)
+    return undefined
+  }
+  if (!isObject(previous) || (Object.hasOwn(previous, 'recoveredStopAt') && (!Number.isSafeInteger(previous.recoveredStopAt) || previous.recoveredStopAt < 0 || previous.recoveredStopAt > stopAt))) throw new FinishRefusal('finish-unreadable', `lane ${lane} has invalid recovery metadata`)
+  return previous.planning ? undefined : previous.recoveredStopAt
+}
+
 function returnStoppedLane(d, crewRoot, loaded, stopAt, file, { guidance, notesError }) {
   const { lane, taskDir, spec, rows } = loaded
   const choice = 'return'
@@ -1009,14 +1264,7 @@ function returnStoppedLane(d, crewRoot, loaded, stopAt, file, { guidance, notesE
   const notes = guidance ?? readDecisionNotes(d, choice, file)
   if (rows[stopAt].reason === 'paused') return resumePausedLane(d, crewRoot, loaded, stopAt, notes)
   const overlap = overlapResponse(lane, rows, stopAt, notes, spec.laneOverlapStop)
-  let recoveredStopAt, previous, hasPrevious = false
-  try { previous = JSON.parse(d.readFileSync(join(taskDir, 'finish.json'), 'utf8'))?.finish; hasPrevious = true } catch (error) {
-    if (error?.code !== 'ENOENT') throw new FinishRefusal('finish-unreadable', `cannot read the previous finish spec: ${error?.code ?? error?.message}`)
-  }
-  if (hasPrevious) {
-    if (!isObject(previous) || (Object.hasOwn(previous, 'recoveredStopAt') && (!Number.isSafeInteger(previous.recoveredStopAt) || previous.recoveredStopAt < 0 || previous.recoveredStopAt > stopAt))) throw new FinishRefusal('finish-unreadable', `lane ${lane} has invalid recovery metadata`)
-    if (!previous.planning) recoveredStopAt = previous.recoveredStopAt
-  }
+  const recoveredStopAt = previousRecovery(d, taskDir, stopAt)
   const finishRows = rows.slice(finishReviewStart(rows, stopAt, recoveredStopAt), stopAt)
   let priorReviewRounds = reviewCount(finishRows)
   for (let i = 0; i < finishRows.length; i++) {
@@ -1191,18 +1439,21 @@ async function decideLoadedFinish(d, crewRoot, current, choice, file, { chainSto
       const body = notes === null ? ready.body : `${ready.body}\n\n${NOTES_HEADING}\n\n${notes}`
       const prBody = { body, closes: spec.closes ?? [], ...(ready.builderNotes ? { builderNotes: ready.builderNotes } : {}) }
       // The checkout must still be the commit the finish run measured: the body reports that run, not a later commit.
-      // openPullRequest has no expected head, so a HEAD that is unreadable or different publishes nothing.
+      // A HEAD that is unreadable or different here publishes nothing.
       const head = await d.run({ cwd: spec.cwd, command: 'git', args: ['rev-parse', 'HEAD'], timeoutMs: 60_000 })
+      // The form was measured at that head, so openPullRequest refuses a branch that moves after this read.
+      const form = ready.prForm ? { prForm: ready.prForm, head: ready.head } : {}
       if (head?.status !== 'green' || String(head.stdout ?? '').trim() !== ready.head) throw new FinishRefusal('finish-head-moved', `lane ${lane}'s checkout is not measured at the finish run's head ${ready.head}; nothing was published`)
       // crew record-pr takes no decision claim, so it can record a PR while HEAD is read.
       requireUnchanged(d, lane, crewRoot, loaded, 'measuring its head')
       endJournalLine(d, loaded)
-      const published = await d.openPullRequest({ cwd: spec.cwd, branch: spec.branch, base: spec.base, title: ready.subject, ...prBody })
+      const published = await d.openPullRequest({ cwd: spec.cwd, branch: spec.branch, base: spec.base, title: ready.subject, ...prBody, ...form })
       if (published?.status !== 'green' || !isObject(published.pr)) throw new FinishRefusal('finish-publish', `the pull request did not open: ${published?.reason ?? 'unmeasured'}`)
-      // A reused PR has its own text; apply the same issue-token rewriting as openPullRequest.
-      const edited = await d.run({ cwd: spec.cwd, command: 'gh', args: ['pr', 'edit', String(published.pr.number), '--title', withoutIssueTokens(ready.subject), '--body', composeLanePrBody({ ...prBody, refs: [] })], timeoutMs: 60_000 })
+      // A reused PR has its own text; apply the same issue-token rewriting as openPullRequest. With a form, openPullRequest
+      // has already written the title and body of a PR that is crew's.
+      const edited = published.owned && ready.prForm ? { status: 'green' } : await d.run({ cwd: spec.cwd, command: 'gh', args: ['pr', 'edit', String(published.pr.number), '--title', withoutIssueTokens(ready.subject), '--body', composeLanePrBody({ ...prBody, refs: [] })], timeoutMs: 60_000 })
       if (edited?.status !== 'green') throw new FinishRefusal('finish-publish', `the pull request ${published.pr.number} (${published.pr.url ?? 'no url'}) is open but could not be updated with the measured text, and is not recorded: ${edited?.reason ?? 'unmeasured'}`)
-      d.appendFileSync(journal, `${JSON.stringify({ event: 'pr', lane, stage: 'publish', at: d.now(), pr: published.pr })}\n`)
+      d.appendFileSync(journal, `${JSON.stringify({ event: 'pr', lane, stage: 'publish', at: d.now(), pr: published.pr, ...(published.owned ? { owned: true, legacyTitle: ready.subject, ...(ready.prForm ? { body, prForm: ready.prForm } : {}), ...(published.formShown ? { formShown: true } : {}) } : {}), ...(published.reportComment ? { reportComment: published.reportComment } : {}) })}\n`)
       // The PR is recorded, so the card moves even when recording the decision fails; nothing else would move it.
       try { decision() } finally { await finishMove(d, 'review', spec) }
       const failed = await applyWaveLabel({ cwd: spec.cwd, pr: published.pr, wave: spec.wave }, { run: d.run })
@@ -1264,6 +1515,10 @@ function publicationNotes(rows, { rebased }) {
 }
 
 const matchingPublish = (outcome, pr) => outcome?.status === 'green' && outcome.pr?.url === pr.url && outcome.pr.number === pr.number
+
+// The PRs the journal proves crew opened. A hand record or a hand-finished row is no evidence.
+const crewPrUrls = (rows) => rows.filter((row) => row.event === 'pr' && row.actor !== 'operator' && row.handFinished !== true
+  && (row.owned === true || row.prForm !== undefined)).map((row) => row.pr?.url)
 
 // Read lease and build evidence from this publication, not the current remote or an unrelated commit row.
 function publishedBuild(rows, last, prRow, tier) {
@@ -1341,7 +1596,13 @@ function publishedBuild(rows, last, prRow, tier) {
   }
   // A rebased publication records its summary: its build can be a CI repair, which does not describe the change.
   const builderSummary = (explicit && prRow.builderSummary) || prose.reduce((prior, row) => buildHow(row.parsed, prior), '')
-  return { expectedHead: head, onto, reviewed, buildId: build.id, tests: build.parsed.details.tests ?? [], builderSummary }
+  // A republish with no builder turn renders the form again from the parts of the build in force.
+  const { prForm } = build.parsed.details
+  const asked = build.formAsked === true ? { formAsked: true } : {}
+  const owned = crewPrUrls(rows).includes(prRow.pr.url)
+  return { expectedHead: head, onto, reviewed, buildId: build.id, tests: build.parsed.details.tests ?? [], builderSummary, ...(prForm === undefined ? {} : { prForm }), ...asked,
+    // The title the PR was first published under, which a later build's subject must not replace.
+    ...(owned ? { owned: true, ...(prRow.legacyTitle ? { legacyTitle: prRow.legacyTitle } : {}), ...(rows.some((row) => row.formShown === true || typeof row.prForm?.text === 'string') ? { formShown: true } : {}) } : {}) }
 }
 
 function legacyClosureKeys(openEntries, techImports, body) {

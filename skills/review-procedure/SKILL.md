@@ -1,5 +1,6 @@
 ---
 name: review-procedure
+user-invocable: false
 description: Use when running a /review session on a pull request or the local branch — conformance, correctness, then shape — loading the do-not-flag guidelines before writing findings.
 ---
 

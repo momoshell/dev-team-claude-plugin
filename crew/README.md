@@ -14,7 +14,7 @@ crew inbox snooze <id> <duration> | unsnooze <id>    # hide an item on this mach
 crew wait <lane> [<lane>…]                           # block until the first named lane is no longer running
 crew leftovers [--since YYYY-MM-DD]                 # list open points from archived merged lanes
 crew steps [--since <ISO date>] [--json]             # report lane steps, stops and conflict paths
-crew show <lane> [<role>] [--json]                   # a lane's current stop, checkpoint and recorded seat sessions
+crew show <lane> [<role>] [--json]                   # a lane's current stop, open review findings, checkpoint and seat sessions
 crew pause <lane>                                    # stop a running lane after its current stage
 crew finish <lane>                                   # report a stopped or ready lane; record a proven dead run
 crew finish <lane> --accept [--notes <file>] | --return <file|-> | --abandon | --rebase
@@ -31,7 +31,8 @@ crew update [--force]                                # fast-forward the crew hom
 operator, done, unknown or has an unreadable journal, and a Claude session that
 is waiting or a background session that is blocked. A done lane stays listed
 until closeout, because the journal does not record a merge. Running lanes, busy
-and idle sessions and snoozed items are counts, and `--all` lists them. A session
+and idle sessions and snoozed items are counts, and `--all` lists them, except
+that a running lane with the size line below is listed. A session
 in a live lane's worktree is a lane's seat, as is a busy or idle one in a crew
 scratch checkout, which `--all` still lists.
 The text listing cuts a need after 240 characters. Sessions come from
@@ -39,6 +40,16 @@ The text listing cuts a need after 240 characters. Sessions come from
 that cannot be read is named with its reason and its counts are `null` (`unknown`
 in text). It calls no model and changes no lane. `--json` prints one object with
 `items`, `counts` and `sources`.
+
+When the first review round of a lane holds 9 or more must-fixes, from the
+reviewer and the tech-lead together, `crew lanes`, `crew show <lane>` and
+`crew inbox` add `first review: N must-fixes; this lane may be too big, consider
+splitting it`. The inbox shows it while the lane runs or is stopped, and that
+item can be snoozed; a running lane's snooze also ends at a new stop or PR.
+`--json` of `crew inbox` carries the count as `first_review_must_fixes`. The line
+is a hint: it stops nothing and no seat sees it. It is read from the journal, so
+older lanes show it too. No line does not mean the lane is small: a first round
+with an unreadable or unrecorded review shows none.
 
 The listing also shows this machine's pending CI-check suggestions (see
 [CI checks learned from failures](#ci-checks-learned-from-failures)) and those
@@ -238,6 +249,30 @@ closeout can delete the checkpoint ref. The archive records the SHA but does
 not keep its commit alive. Run `git branch <name> <sha>` in the owning repository
 before Git collects it.
 
+### Open review findings at a stop
+
+When the current stop came after a review, `crew show <lane>` and `crew finish
+<lane>` list the open findings that a finish pass from that stop would import
+from both seats: must-fixes, then should-fixes, each with seat, severity, ID,
+location and the first line of its summary. Considers are only counted. A split
+review shows the findings of all its parts. A paused lane gets the same list,
+but `--return` resumes its own record. A lane with a recorded PR gets it too,
+but `--return` refuses that lane.
+
+The heading says `not reviewed since the last builder turn` when a builder turn
+ended after the last review: the findings may be fixed, and no review has
+checked it. When only one seat with listed findings has not reviewed since, the
+heading names that seat. Findings that cannot be read, including omitted ones,
+are listed as unread. A review or split part with no recorded verdict is named
+as an unread record, because its findings are unknown.
+
+While the outward review's batch is still owed to the builder, its open items
+follow under `Open outward items`. After the batch they are not listed; those
+still open go to the PR. An unmeasured or partly unreadable outward report is
+named. An outward review whose report was not recorded is named as an unread
+record. A lane that stopped before any review has no list. `--json` output is
+unchanged.
+
 ## The model
 
 **Agents do the work; code keeps it correct.** A lane starts from one P1 brief
@@ -263,6 +298,10 @@ Authors write bare `issue N` pointers in `## Context`, not a `## Referenced issu
 Ordinary reviewer and tech-lead prompts include a `## Do-not-flag list`: the reviewed repository's own copy when it has one, otherwise the plugin's `skills/review-procedure/references/do-not-flag.md`, which names the override path.
 
 A done ordinary reviewer or tech-lead return includes `quality`, even when empty. It holds up to three report-only items under the [reviewer charter](agents/reviewer.md). Items do not affect findings, verdicts or builder feedback. The PR body shows distinct items from all review rounds in `## Quality`, after `## Open points` if present. For the same class and location, the latest item and reporting role win. Reuse items show both locations. The body has no cap of its own and omits the section if no review reported an item. An empty list or reused pass does not erase earlier items. A finish-ready body includes only quality reported in that finish pass. A mechanical lane has no quality list.
+
+When the published commit holds `<repo>/.github/pull_request_template.md` with the `| Where | Before | Now | Proof |` header, a `**Needs` line and a `**Not covered:**` line, the PR takes that form ([`pr-template.mjs`](pr-template.mjs)). The builder returns the parts in `details.prForm` on every builder turn (the parts belong to the build in force, and a build without them falls back); a row says `test` only when the loop proved every test it names, otherwise `**none**`. The body described in this file then goes, unchanged, into one marked PR comment that later writes edit. If the comment cannot be written or confirmed, the same text stays in a folded `Crew report` block in the body. The `publish` or `pr-body` check row, and a `pr` row written after it, then record `reportComment: "unconfirmed"`, or `"unexplained"` when the edit that adds the line saying why there is no form failed too. That includes an earlier comment crew could not list or edit. A template crew cannot read or recognise, or missing or invalid parts (a NUL, an unpaired surrogate, or a title over 256 characters), leaves today's body with one line that says why. If crew had no recognised template when the builder of the build in force ran, the line says that the builder was not asked.
+
+Crew does this only on a PR it can show it opened: its `gh pr create` came back green, or the body carries this lane's hidden stamp. The body is read together with the PR list, and another lane's stamp is no evidence. A CI repair uses what its own run found when it published. A republish relies only on a `pr` row marked `owned`: a row written before this change has no mark, and such a PR keeps today's body. `crew finish --accept` has no `pr` row. A `crew record-pr` row or a hand-finished row is no evidence, and such a PR gets the writes it gets without a template. An open PR listed without a readable body stops the publication before any write. A stamped PR found after a failed create is updated like a reused one. The form's title is on the PR only with the form body. Any other body crew writes over a form goes with the subject the PR was first published under, which the `pr` row keeps as `legacyTitle`; with the template gone, this lane's stamp is enough. The `pr` row also keeps `formShown` when a form was written or a PR of crew's was reused, so a later CI repair or republish still updates its title and comment. When the form and the folded report are too long for one body together (65,536 characters, or 131,072 bytes as one argument), the report is written first, then the comment, then the form, and a failed or dropped last edit is `pr-unmeasured`. When either one is too long on its own, the body stays today's with one line that says so. The journal's `body` stays crew's own text, with `prForm` beside it.
 
 On judge lanes, review rounds start the reviewer and tech-lead independently on the same checked tree after a green suite (after proof in `ci` mode), including raised lanes and full moved-head rechecks. A lock-file recheck starts both seats after proof and fast checks instead. A proof-only publishing rebase starts neither seat. The tech-lead stage remains `second-review`. The loop waits for both returns before giving the builder both seats' findings and omission notices in one feedback list, or publishing after both pass. A halt from either seat drains and journals its sibling before the loop returns stopped. Ordinary publishing rechecks are free. Build and mechanical lanes do not seat the tech-lead by default.
 
@@ -389,7 +428,9 @@ the tier's reviews (reusing passes on the same tree), then pushes a new commit
 without rebasing. After pushing a reviewed repair, the loop updates and confirms
 `## Open points`, `## Quality` and the existing `## Outward review` report, including check results, in the same PR body before waiting again.
 The same display rules apply as on initial publication.
-A reviewless mechanical repair leaves the body alone. The builder's CI repair
+A reviewless mechanical repair leaves the body alone. With the repository's
+template form, those sections are in the crew comment, and a repair updates the
+form and that comment, on a mechanical lane too. The builder's CI repair
 turn is free, as is any fresh review on an ordinary CI repair. A fresh review
 on republish counts against that pass's three-round review budget.
 A non-done repair return stops the lane. There are

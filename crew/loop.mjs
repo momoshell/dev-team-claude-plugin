@@ -47,6 +47,7 @@ import { readLaneOverlap } from './lane-overlap.mjs'
 import { ONBOARD_REASONS, OnboardRefusal, requireLaneProject, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
 import { prepareBaseProof, PROOF_TIMEOUT_DEFAULT_MS, proofMisses, proveTests, splitCommand, withBaseWorktree } from './proof.mjs'
 import { foldOutwardChecks, freezeCandidate, outwardCheckTree, outwardRunner } from './outward-check.mjs'
+import { prFormFor, readTemplate } from './pr-template.mjs'
 import { measureReviewContinuity, reviewNumstat, validReviewerSnapshot } from './review-continuity.mjs'
 import { TIERS, AGENT_ROLES, FINDING_ID, FINDING_SEVERITIES, MAX_OUTWARD_CHECKS, markdownSection, mergeQuality, runOverrideDefects, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
 
@@ -802,6 +803,11 @@ async function runStages(spec, deps, boardMove) {
   if (!Object.values(seats).every(bounded)) return refuse('invalid-input')
 
   const { cwd } = spec
+  // A read of one commit's tree, so it stays out of the pause record.
+  const templateAt = (commit) => readTemplate({ cwd, commit }, runUnrecorded)
+  // The builder turns that were asked for the form's parts. A replayed turn takes this from the pause record,
+  // because a rebase may since have changed the template at HEAD.
+  const formAsked = new Set(record?.formAsked)
   const fingerprint = async () => { try { const s = await d.repoState(cwd); return typeof s === 'string' ? s : null } catch { return null } }
   const { journal } = d
   const rounds = { planner: 0, builder: 0, reviewer: 0, 'tech-lead': 0, lead: 0 }
@@ -1065,7 +1071,7 @@ async function runStages(spec, deps, boardMove) {
     const moved = effects.replaying ? record.jumps.includes(at) : name === 'publish' && !published && upstream !== undefined && upstream !== publishOnto
     // A recorded PR leaves only the CI wait, so a request no longer applies.
     if (!moved && !effects.replaying && pausable()) {
-      pause = { pausedStage: name, lastStage, ...effects.snapshot(), jumps: [...jumps] }
+      pause = { pausedStage: name, lastStage, ...effects.snapshot(), jumps: [...jumps], formAsked: [...formAsked] }
       throw PAUSED
     }
     effects.entered(name)
@@ -1352,8 +1358,11 @@ async function runStages(spec, deps, boardMove) {
         const id = `${spec.id}.${role}.${number}`
         const returnFile = `${role}-${number}.json`
         const returnPath = join(spec.taskDir, returnFile)
+        const formWanted = role === 'builder' && !handFinished && (effects.replaying ? formAsked.has(id) : await templateAt('HEAD') === 'recognized')
+        if (formWanted) formAsked.add(id)
         const request = {
           partialReturnEligible: role === 'builder' && !hold && !singleTurn && (isFinish || tier !== 'mechanical'),
+          ...(formWanted ? { prForm: true } : {}),
           ...(outwardReview ? { outwardReview } : {}),
           // Each attempt gets its own candidate paths for the builder's tests.
           ...(outwardBatch?.length ? { outwardBatch: { runner: outwardRunner(proofPolicy), items: outwardBatch.map(({ id, item }, at) => ({ id, item, candidate: join(spec.taskDir, `outward-candidate-${outwardSlot(number, at)}`) })) } } : {}),
@@ -1375,7 +1384,7 @@ async function runStages(spec, deps, boardMove) {
         prepareProof: () => proofBase && !preparedBase && ![...proofCache.values()].some(({ commit }) => commit === proofBase) && startBaseProof(proofBase),
         parkScratchTermination, terminating: () => scratchTerminating,
       })
-      const observe = (a, extra) => emit('envelope', { role, id, returnPath, parsed: a.parsed, dropped: a.checked.dropped ?? [], defects: a.checked.defects, error: a.failure?.error ?? null, turnError: a.turnError, ...(uncounted ? { counted: false } : {}), ...(reviewAssignment ? { reviewAssignment } : {}),
+      const observe = (a, extra) => emit('envelope', { role, id, returnPath, ...(formWanted ? { formAsked: true } : {}), parsed: a.parsed, dropped: a.checked.dropped ?? [], defects: a.checked.defects, error: a.failure?.error ?? null, turnError: a.turnError, ...(uncounted ? { counted: false } : {}), ...(reviewAssignment ? { reviewAssignment } : {}),
           ...(reviewContinuity ? { reviewContinuity: { scope: reviewContinuity.scope, ...(reviewContinuity.reason ? { reason: reviewContinuity.reason } : {}) } } : {}),
           ...extra,
           ...(conflictFollowUp && !a.failure && a.checked.defects.length === 0 && a.checked.envelope?.id === id && a.checked.envelope.status === 'done' ? { conflictFollowUp: true } : {}),
@@ -1978,11 +1987,15 @@ async function runStages(spec, deps, boardMove) {
       : [reviewed ? suiteLine.replace('- Suite:', `- Suite on pre-rebase commit ${reviewed}:`) : suiteLine, ...earlierSuiteReruns]
     const checkMeasurements = () => [...proofLines, ...suiteMeasurements(), ...(!isFinish && tier === 'mechanical' && namedTests.length ? ['- Review: none, mechanical lane, not reviewed.'] : [])]
     let builderSummary = republish?.builderSummary ?? ''
+    let prParts = republish?.prForm, prAsked = republish?.formAsked === true
     const adoptBuild = ({ id, summary, details }, openFindingsFix = false) => {
       if (!fixedPlan && tier === 'mechanical') subject = details.subject
       buildId = id
       // An ordinary CI repair changes the evidence, not the published prose.
       if (!published) builderSummary = buildHow({ summary, details }, openFindingsFix ? builderSummary : undefined)
+      // The parts belong to this build; an earlier build's never stand in for them.
+      prParts = details.prForm
+      prAsked = formAsked.has(id)
       // Every return names its own tests; an earlier turn's names never stand in for this build.
       namedTests = Array.isArray(details.tests) ? details.tests : []
       lastProved.clear()
@@ -2312,6 +2325,16 @@ async function runStages(spec, deps, boardMove) {
         suiteLines: suiteMeasurements(republish ? null : recheckSkip?.reviewed), planSections, head, ci,
       })
     }
+    const formAt = async (head) => prFormFor({ lane: spec.id, state: await templateAt(head), parts: prParts, asked: prAsked, proved: lastProved, closes: spec.closes ?? [] })
+    // Only a PR with evidence that crew opened it takes the form, its problem line or its comment (issue 3044).
+    let owned = republish?.owned === true
+    // Whether a form was ever published there, and whether the last write was one.
+    let formShown = republish?.formShown === true, formLive = false
+    // The subject the PR was first published under; a later repair can replace `subject`.
+    let legacyTitle = republish && (republish.legacyTitle ?? subject)
+    // The report keeps its own field; the form is recorded beside it.
+    const formRecord = (body, prForm) => owned && prForm ? { body, prForm } : {}
+    const commentRecord = ({ reportComment }) => reportComment ? { reportComment } : {}
     for (;;) {
     try {
     for (;;) {
@@ -3068,19 +3091,29 @@ async function runStages(spec, deps, boardMove) {
       // The fused report the deciding session reads instead of the journal; a run that cannot write it is not ready.
       const reviewRounds = (fin.priorReviewRounds ?? 0) + rounds.reviewer
       const body = renderBody(planSections, await bodyTree(rebased.head))
-      const report = { schema: 'finish-report/1', lane: spec.id, stop: { reason: fin.stop.reason, observation: fin.stop.observation ?? null }, subject, body, head: rebased.head, reviewRounds, reviews: finishReviews, measurements: checkMeasurements() }
+      const prForm = await formAt(rebased.head)
+      const report = { schema: 'finish-report/1', lane: spec.id, stop: { reason: fin.stop.reason, observation: fin.stop.observation ?? null }, subject, body, ...(prForm ? { prForm } : {}), head: rebased.head, reviewRounds, reviews: finishReviews, measurements: checkMeasurements() }
       await d.writeFile(join(spec.taskDir, 'finish-report.json'), `${JSON.stringify(report, null, 2)}\n`)
       invocation?.close()
-      await emit('finish-ready', { status: 'ready-for-operator', head: rebased.head, subject, body, reviewRounds, ...(Object.hasOwn(spec, 'onboarded') ? { proofChecked: namedTests.length > 0 } : {}), ...(builderNotes ? { builderNotes } : {}) })
+      await emit('finish-ready', { status: 'ready-for-operator', head: rebased.head, subject, body, ...(prForm ? { prForm } : {}), reviewRounds, ...(Object.hasOwn(spec, 'onboarded') ? { proofChecked: namedTests.length > 0 } : {}), ...(builderNotes ? { builderNotes } : {}) })
       return { status: 'done', reason: null, pr: null }
     }
 
     const branch = spec.branch
-    const updateBody = async (head, ci) => {
+    let formRow = {}
+    const updateBody = async (head, prForm, ci) => {
       const tree = await bodyTree(head)
-      return stage('publish', () => callCheck('pr-body', (input) => updateRepublishedBody(input, { run: d.run }), {
-        cwd, pr: published.pr, body: renderBody(planSections, tree, head, ci), closes: spec.closes ?? [], builderNotes,
-      }))
+      const body = renderBody(planSections, tree, head, ci)
+      // With the template gone, an earlier form's comment still takes the new report.
+      const sent = owned ? prForm ?? (formShown ? { lane: spec.id } : undefined) : undefined
+      formRow = formRecord(body, prForm)
+      const edited = await stage('publish', () => callCheck('pr-body', (input) => updateRepublishedBody(input, { run: d.run }), {
+        cwd, pr: published.pr, body, closes: spec.closes ?? [], builderNotes, ...(sent ? { prForm: sent } : {}), ...(formShown ? { title: legacyTitle } : {}),
+      }, { row: formRow }))
+      formRow = { ...formRow, ...commentRecord(edited) }
+      formLive = owned && Boolean(prForm?.text)
+      formShown ||= formLive
+      return edited
     }
     const publicationEvidence = () => republish ? { head: pushed.head, onto: currentBase,
       ...(handFinished ? { handFinished: true } : { buildId, builderSummary, reviewed: reviewMeasured === true }),
@@ -3102,19 +3135,31 @@ async function runStages(spec, deps, boardMove) {
       }))
     } else {
       const tree = await bodyTree(rebased.head)
+      const prForm = await formAt(rebased.head)
+      const body = renderBody(planSections, tree)
+      legacyTitle = subject
       pushed = published = await stage('publish', () => callCheck('publish', d.openPullRequest, {
-        cwd, branch, base: spec.base, title: subject, body: renderBody(planSections, tree), closes: spec.closes ?? [], ...(builderNotes ? { builderNotes } : {}),
-        ...(ciGate ? { suiteGate: 'ci', head: rebased.head } : {}),
+        cwd, branch, base: spec.base, title: subject, body, closes: spec.closes ?? [], ...(builderNotes ? { builderNotes } : {}), ...(prForm ? { prForm } : {}),
+        // The form was measured at this head, so a branch that has moved is refused under either suite gate.
+        ...(ciGate ? { suiteGate: 'ci' } : {}), ...(ciGate || prForm ? { head: rebased.head } : {}),
       }))
+      owned = published.owned === true
+      formRow = { ...formRecord(body, prForm), ...commentRecord(published) }
+      formLive = owned && Boolean(prForm?.text)
+      formShown = published.formShown === true
     }
     if (pushed.status !== 'green' || !object(published.pr)) return stop(pushed.reason ?? 'runner-threw', pushed)
-    if (!handFinished && (republish || !firstPush && tier !== 'mechanical')) {
-      const edited = await updateBody(pushed.head)
-      if (edited.status !== 'green') return stop(edited.reason, edited)
+    if (!handFinished && (republish || !firstPush)) {
+      const prForm = await formAt(pushed.head)
+      // A mechanical repair edits the PR only for a form, the new one or the one it replaces.
+      if (republish || tier !== 'mechanical' || owned && (prForm?.text || formLive)) {
+        const edited = await updateBody(pushed.head, prForm)
+        if (edited.status !== 'green') return stop(edited.reason, edited)
+      }
     }
     // Only the CI wait is left once the PR is recorded, so a pending request is dropped with it.
     if (firstPush) invocation?.close()
-    const prRecorded = firstPush && await emit('pr', { pr: published.pr, ...(republish ? { rebased: true, ...publicationEvidence() } : {}), ...(ciGate ? { awaitingCi: true } : {}) })
+    const prRecorded = firstPush && await emit('pr', { pr: published.pr, ...formRow, ...(owned ? { owned: true, legacyTitle } : {}), ...(formShown ? { formShown: true } : {}), ...(republish ? { rebased: true, ...publicationEvidence() } : {}), ...(ciGate ? { awaitingCi: true } : {}) })
     if (prRecorded && !republish) boardMove('review')
     // Runs beside the CI wait and is drained on the way out; its time and outcome reach neither.
     if (firstPush && !republish && spec.wave !== undefined) {
@@ -3149,7 +3194,7 @@ async function runStages(spec, deps, boardMove) {
     if (!ci.repair) {
       if (ci.status !== 'green') return stop(ci.reason, ci)
       if (republish && !handFinished) {
-        const edited = await updateBody(head, ci)
+        const edited = await updateBody(head, await formAt(head), ci)
         if (edited.status !== 'green') return stop(edited.reason, edited)
       }
       await emit('verdict', { status: 'done', reason: null, ...publicationEvidence() })

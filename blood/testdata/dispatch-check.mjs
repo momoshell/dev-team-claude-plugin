@@ -2,7 +2,8 @@
 //
 //   blood build crew.main -o /tmp/crew-blood && node testdata/dispatch-check.mjs /tmp/crew-blood
 //
-// `node --test testdata/dispatch-check.mjs` runs only the board install, record-pr and file error checks, on binaries it builds.
+// `node --test testdata/dispatch-check.mjs` runs only the board install, record-pr, file error and abandon-order
+// checks, on binaries it builds.
 //
 // Everything runs in a temporary folder with fake crew homes. It reads no
 // journal, starts no lane and leaves nothing behind.
@@ -850,12 +851,29 @@ function recordProof() {
   assert.match(shown.stdout, /Warning: board: warning: issue #7 review: column: wanted In review, GitHub shows In progress/)
 }
 
-function buildCrew(name) {
+function buildCrew(name, entry = 'crew.main') {
   const built = join(scratch, name)
   // The proof also runs a Blood found under `~/.blood/bin`, which need not be on PATH.
-  const out = spawnSync('sh', ['-c', 'PATH="$PATH:$HOME/.blood/bin" exec "${BLOOD_BIN:-blood}" build crew.main -o "$0"', built], { cwd: join(checkout, 'blood') })
+  const out = spawnSync('sh', ['-c', 'PATH="$PATH:$HOME/.blood/bin" exec "${BLOOD_BIN:-blood}" build "$1" -o "$0"', built, entry], { cwd: join(checkout, 'blood') })
   assert.equal(out.status, 0, `${out.error ?? ''}${out.stdout}${out.stderr}`)
   return built
+}
+
+// A ready row that was decided and then overtaken by a new stage is not finish-ready, in either runtime.
+function laterStageProof() {
+  const built = buildCrew('later-stage')
+  const rows = [{ event: 'run-start' }, { event: 'finish-ready', lane: 'lane9' }, { event: 'finish-decision', choice: 'abandon' }, { event: 'stage-start', stage: 'build' }]
+  const journal = rows.map((row) => `${JSON.stringify(row)}\n`).join('')
+  for (const [name, command] of [['blood', [built]], ['node', [process.execPath, join(checkout, 'bin/crew.mjs')]]]) {
+    const home = dir('later-stage-home', name)
+    const task = dir('later-stage-home', name, '.crew/dt-lane9/lane9/task')
+    file(join(task, 'lean.json'), JSON.stringify({ id: 'lane9', cwd, taskDir: task, tier: 'build', branch: 'lane9', base: 'main' }))
+    file(join(task, 'journal.jsonl'), journal)
+    const out = run(command[0], [...command.slice(1), 'finish', 'lane9', '--abandon'], { env: { HOME: home, CREW_HOME: checkout, CREW_NO_NODE: '1' } })
+    assert.equal(out.status, 1, `${name}: ${out.stdout}${out.stderr}`)
+    assert.equal(String(out.stderr), "crew finish: finish-not-ready: lane lane9's last run did not end finish-ready\n", name)
+    assert.equal(readFileSync(join(task, 'journal.jsonl'), 'utf8'), journal, name)
+  }
 }
 
 // Under `node --test`: builds this tree's `crew` and proves what an install may write.
@@ -919,9 +937,7 @@ function fileCauses() {
 if (process.argv[2]) {
   try {
     await main()
-    const gate = join(scratch, 'board-gate')
-    const out = spawnSync('blood', ['build', 'crew.board_gate.main', '-o', gate], { cwd: join(checkout, 'blood') })
-    assert.equal(out.status, 0, `${out.error ?? ''}${out.stdout}${out.stderr}`)
+    const gate = buildCrew('board-gate', 'crew.board_gate.main')
     setupGate(binary, gate)
     recordGate(binary)
     showGate(binary)
@@ -937,4 +953,5 @@ if (process.argv[2]) {
   test('Blood onboard validates before replacing board.json', () => installProof())
   test('Blood record-pr writes a board attempt Node show can read', () => recordProof())
   test('Blood seat-turn reports paths and distinct file error causes', () => fileCauses())
+  test('Blood finish abandon checks for a later stage before a decision', () => laterStageProof())
 }

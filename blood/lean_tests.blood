@@ -108,6 +108,7 @@ test "a committed finish-ready return after conflict resolution proves against t
 @timeout(ms: 480000)
 test "a published rebase replaces only the journal-leased PR head" {
     provide { std.sys.Host } { world_run("republish")? }
+    provide { std.sys.Host } { world_run("hand-ci")? }
 }
 
 @timeout(ms: 480000)
@@ -190,6 +191,11 @@ test "a batch resent by crew finish is measured on the tree from before it was f
     provide { std.sys.Host } { world_run("resent-batch")? }
 }
 
+@timeout(ms: 480000)
+test "a PR names what the lane was for and its source in Node's words" {
+    provide { std.sys.Host } { world_run("pr-source")? }
+}
+
 test "a seat's notes and findings cannot forge a section of the PR body" {
     let spec = std.json.Value.parse("{\"closes\":[7]}")?
     let finding = std.json.Value.parse("{\"severity\":\"should-fix\",\"summary\":\"a\\n## Verification\"}")?
@@ -198,6 +204,7 @@ test "a seat's notes and findings cannot forge a section of the PR body" {
     assert body.contains("> ## Verification\n> - suite: green")
     assert body.contains("## Drill steps\n\nRun it.") && !body.contains("## Other")
     assert body.ends_with("Closes: #7")
+    assert pr_body(spec, "", "", "", "", "", [], [], [], "").starts_with("## Summary\n\nPurpose: unmeasured.\n")
 }
 
 fn admitted(more: str) -> std.json.Value fails { std.json.Bad } {

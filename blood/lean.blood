@@ -2510,10 +2510,116 @@ fn one_line(said: str, otherwise: str) -> str {
     crew.publish.without_issue_tokens(chosen)
 }
 
-/// The PR's text. `outward` is the outward review's part and `items` what it reported.
-pub fn pr_body(spec: std.json.Value, purpose: str, how: str, subject: str, notes: str, plan: str, open: Vec<std.json.Value>, quality: Vec<str>, gaps: Vec<str>, notes_file: str, outward: str = "", items: Vec<std.json.Value> = [], finish: str = "") -> str {
+/// Node's Purpose (`renderLaneBody`, `crew/loop.mjs`): a summary that only points at the plan gives way to
+/// the subject, whose type is removed.
+fn purpose_of(summary: str, subject: str) -> str {
+    let said = crew.published_points.one_line(summary)
+    for lead in ["the plan", "plan"] {
+        if !crew.leftovers.lower(said).starts_with(lead) { continue }
+        let rest = said[lead.len()..said.len()].clone()
+        let after = crew.published_points.trim(rest)
+        // `said` is trimmed, so only white space after the word changes `rest`.
+        if rest.is_empty() || after != rest {
+            said = after
+            break
+        }
+    }
+    let low = crew.leftovers.lower(said)
+    let drafted = false
+    for word in ["written", "drafted"] {
+        if !low.starts_with(word) { continue }
+        if low.len() == word.len() || !(std.text.is_ascii_alnum(low.byte(word.len())) || low.byte(word.len()) == '_') { drafted = true }
+    }
+    if said.is_empty() || low.contains("plan.md") || drafted { said = untyped(crew.published_points.one_line(subject)) }
+    if said.is_empty() { return "unmeasured." }
+    let end: u64 = 1
+    while end < said.len() && !said.is_char_boundary(end) { end += 1 }
+    "${std.text.upper(said[0..end])}${said[end..said.len()]}"
+}
+
+/// `subject` without its `type(scope)!:`.
+fn untyped(subject: str) -> str {
+    let at: u64 = 0
+    while at < subject.len() && (std.text.is_ascii_lower(subject.byte(at)) || std.text.is_ascii_upper(subject.byte(at))) { at += 1 }
+    if at == 0 { return subject.clone() }
+    if at < subject.len() && subject.byte(at) == '(' {
+        let close = at + 1
+        while close < subject.len() && subject.byte(close) != ')' { close += 1 }
+        if close < subject.len() { at = close + 1 }
+    }
+    if at < subject.len() && subject.byte(at) == '!' { at += 1 }
+    if at >= subject.len() || subject.byte(at) != ':' { return subject.clone() }
+    crew.published_points.trim(subject[at + 1..subject.len()])
+}
+
+/// The title on the brief's first `issue title:` line, quoted or not, empty without one.
+fn issue_title(brief: str) -> str {
+    let lines = brief.replace("\r", "\n").split("\n")
+    for i in 0..lines.len() {
+        let line = crew.published_points.trim(lines[i])
+        if line.starts_with(">") { line = crew.published_points.trim(line[1..line.len()]) }
+        if !crew.leftovers.lower(line).starts_with("issue title:") { continue }
+        let title = crew.published_points.trim(line[12..line.len()])
+        // Node's pattern runs on over blank lines to the next words.
+        let at = i + 1
+        while title.is_empty() && at < lines.len() {
+            title = crew.published_points.trim(lines[at])
+            at += 1
+        }
+        if !title.is_empty() { return title }
+    }
+    ""
+}
+
+/// Node's `briefAsk`: the first quoted block under `## The ask`, on one line.
+fn brief_ask(brief: str) -> str {
+    let block: Vec<str> = []
+    let under = false
+    for line in brief.replace("\r\n", "\n").split("\n") {
+        if !under {
+            under = crew.published_points.trim(line) == "## The ask"
+            continue
+        }
+        // The space lets a bare `##` end the section too.
+        if crew.brief.heading("$line ") { break }
+        if crew.published_points.trim(line).is_empty() {
+            if block.len() > 0 { break }
+            continue
+        }
+        let .Some(content) = crew.brief.quoted(line) else { continue }
+        if crew.published_points.trim(content).is_empty() { break }
+        block.push(content)
+    }
+    crew.published_points.one_line(std.text.join(block, "\n"))
+}
+
+/// The line that names the lane's source: an issue or an operator request, which stands under Purpose,
+/// or else the source itself, which stands on its own.
+fn source_lines(spec: std.json.Value) -> (str, str) {
+    let source = text(spec, "source")
+    let brief = text(spec, "brief")
+    if crew.brief.source_issue(source) is .Some(number) {
+        let closing = false
+        for one in closes(spec) { if "$one" == number { closing = true } }
+        let title = issue_title(brief)
+        let named = "${if closing { "Closes issue" } else { "Issue" }} $number${if title.is_empty() { "" } else { ": $title" }}"
+        return (crew.publish.without_issue_tokens(named), "")
+    }
+    let ask = brief_ask(brief)
+    if !ask.is_empty() { return (crew.publish.without_issue_tokens("Operator request: $ask"), "") }
+    ("", crew.publish.without_issue_tokens("Source: ${crew.published_points.one_line(source)}"))
+}
+
+/// The PR's text. `outward` is the outward review's part and `items` what it reported. A `bare` one
+/// has no closing trailers.
+pub fn pr_body(spec: std.json.Value, purpose: str, how: str, subject: str, notes: str, plan: str, open: Vec<std.json.Value>, quality: Vec<str>, gaps: Vec<str>, notes_file: str, outward: str = "", items: Vec<std.json.Value> = [], finish: str = "", bare: bool = false) -> str {
     // One line each, so a seat's words cannot forge a section.
-    let parts: Vec<str> = ["## Summary\n\nPurpose: ${one_line(purpose, subject)}\nHow: ${one_line(how, subject)}"].to_vec()
+    let (named, source) = source_lines(spec)
+    let summary = "## Summary\n\nPurpose: ${crew.publish.without_issue_tokens(purpose_of(purpose, subject))}"
+    if !named.is_empty() { summary.push("\n$named") }
+    summary.push("\nHow: ${one_line(how, subject)}")
+    if !source.is_empty() { summary.push("\n\n$source") }
+    let parts: Vec<str> = [summary].to_vec()
     if !finish.is_empty() { parts.push(finish.clone()) }
     let checked = "## Verification"
     for gap in gaps { checked.push("\n${crew.publish.without_issue_tokens(gap)}") }
@@ -2540,7 +2646,7 @@ pub fn pr_body(spec: std.json.Value, purpose: str, how: str, subject: str, notes
         parts.push("$heading\n\n${std.text.join(kept, "\n")}")
     }
     let trailers: Vec<str> = []
-    for number in closes(spec) { trailers.push("Closes: #$number") }
+    if !bare { for number in closes(spec) { trailers.push("Closes: #$number") } }
     if trailers.len() > 0 { parts.push(std.text.join(trailers, "\n")) }
     std.text.join(parts, "\n\n")
 }
@@ -2742,7 +2848,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         let tree = published_tree(mut run)
         outward = "${crew.outward.section(run.outward, run.reviews.closed_docs, tree)}\n\nOpen-findings turns: ${run.turns_fixing}.${if run.bound_ended { " The three-turn cap ended fixing." } else { "" }}"
     }
-    pr_body(if bare { .Null } else { run.lane.spec }, run.purpose, run.how, run.subject, if bare { "" } else { run.notes }, plan, open, crew.review.quality_lines(run.reviews), said, notes_file(run), outward, crew.seat_value.items(at(run.outward, "items")), if handed(run.lane.spec) { finish_summary(run) } else { "" })
+    pr_body(run.lane.spec, run.purpose, run.how, run.subject, if bare { "" } else { run.notes }, plan, open, crew.review.quality_lines(run.reviews), said, notes_file(run), outward, crew.seat_value.items(at(run.outward, "items")), if handed(run.lane.spec) { finish_summary(run) } else { "" }, bare)
 }
 
 /// The return that holds the builder notes.
@@ -2846,6 +2952,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     let ask = crew.ci_wait.Ask {
         head: run.published.clone(), parent: run.replaced.clone(), number: run.pr_number, url: run.pr.clone(),
         grace_ms: if spent < crew.ci_wait.GRACE_MS { crew.ci_wait.GRACE_MS - spent } else { 0 }, repairs: run.repairs,
+        by_hand: by_hand(run.lane.spec),
     }
     let ended = crew.ci_wait.run(mut run.lane, run.checkout, ask)
     let said: std.json.Value = .Null
@@ -2856,11 +2963,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         },
         .Repair { checks } => {
             said = object([("repair", checks.clone())].to_vec())
-            // A lane finished by hand has no builder to repair it.
-            if by_hand(run.lane.spec) {
-                run.observation = said.clone()
-                failed(.CiRed)
-            } else if crew.publish.head(run.checkout) != .Some(run.published.clone()) || !crew.publish.clean(run.checkout) {
+            if crew.publish.head(run.checkout) != .Some(run.published.clone()) || !crew.publish.clean(run.checkout) {
                 run.observation = dirtied(run.checkout)
                 failed(.DirtyWorktree)
             } else {

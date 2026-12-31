@@ -1,13 +1,16 @@
 // The world of Blood lanes: a bare origin, a `gh` double and an ACP agent that does each seat's
 // work from the prompt it is sent, over the replayed claude recording. A lane's mode says what its seats do. Argv: CREW_BINARY SCRATCH CASE.
 // CASE `all` runs every scenario but the finish ones. Each finish scenario runs only when CASE names
-// the Node test it re-expresses, and a CASE that runs nothing fails.
+// the Node test it re-expresses, and a CASE that runs nothing fails. With no argv, under `node --test`,
+// it builds its checkout's binary and runs the groups that prove a bug fix.
 import { publishedOpenPoints } from '../../crew/finish.mjs'
 import { projectHash } from '../../crew/onboard.mjs'
 import { execFile, spawn, spawnSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import test from 'node:test'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { proveTests } from '../../crew/proof.mjs'
@@ -41,7 +44,9 @@ function act(prompt) {
   }
   appendFileSync(task + '/heard-' + role, prompt + '\\n')
   appendFileSync(task + '/warned-' + role, (process.env.CREW_CLAUDE_TURN_WARN ?? '-') + '\\n')
-  const envelope = (details, status = 'done') => writeFileSync(task + '/' + role + '-' + n + '.json', JSON.stringify({ role, id: 'lane.' + role + '.' + n, status, summary: 'ok', details }))
+  // What a scenario has its planner say.
+  const said = role === 'planner' && existsSync(task + '/said.json') ? JSON.parse(readFileSync(task + '/said.json', 'utf8')) : {}
+  const envelope = (details, status = 'done') => writeFileSync(task + '/' + role + '-' + n + '.json', JSON.stringify({ role, id: 'lane.' + role + '.' + n, status, summary: said.summary ?? 'ok', details }))
   if (role === 'lead') {
     if (mode === 'proof-held-lead') { writeFileSync(task + '/stop.ready', ''); return 'hold' }
     envelope(mode === 'finish-bad-target' ? { decision: 'bounce', target: 'nobody', instructions: 'ask them' } : mode === 'plan-accept' ? { decision: 'accept', instructions: 'build the held plan' } : ['plan-lead', 'finish-planner'].includes(mode) ? { decision: 'bounce', target: 'planner', instructions: 'plan the greeting' } : (mode === 'outward-accept' && nth === 1) || (mode === 'outward-owing' && nth === 2) || (mode === 'republish-refused' && nth === 1) ? { decision: 'accept', instructions: 'leave it' } : ['replan', 'proof-replan', 'proof-beside-replan'].includes(mode) ? { decision: 'bounce', target: 'planner', instructions: 'plan the greeting' } : ['lead-bounce', 'lead-again', 'continue', 'outward-lead', 'outward-accept', 'finish-gap', 'finish-conflict-gap'].includes(mode) || (mode === 'finish-tech-thrice' && existsSync(task + '/finish.json')) || (mode === 'outward-owing' && nth > 2) ? { decision: 'bounce', target: 'builder', instructions: 'say hello properly' } : { decision: 'escalate', question: 'which way?' })
@@ -49,7 +54,7 @@ function act(prompt) {
     writeFileSync(task + '/planned-on', spawnSync('git', ['status', '--porcelain'], { cwd: work, encoding: 'utf8' }).stdout)
     writeFileSync(task + '/plan.md', '# Plan\\n\\n## Drill steps\\n\\nRun it.\\n')
     if (['plan-question', 'plan-lead', 'plan-accept'].includes(mode) && nth === 1) return void envelope({ summary: 'stuck', question: 'which greeting?' }, 'escalate')
-    const subject = (mode === 'repair' && !repaired) ? 'no type' : 'feat(greet): add a greeting'
+    const subject = (mode === 'repair' && !repaired) ? 'no type' : said.subject ?? 'feat(greet): add a greeting'
     if (mode === 'repair') writeFileSync(task + '/asked', '')
     const proof = mode.startsWith('proof')
     envelope({ subject, plan_path: task + '/plan.md', tests: proof && mode !== 'proof-dropped' ? [{ file: 'a.test.mjs', title: 'greets' }] : [], files_in_scope: proof ? ['a.txt', 'a.test.mjs'] : ['a.txt'] })
@@ -361,9 +366,12 @@ if (${JSON.stringify(/(^|-)ci-/.test(mode))}) {
     const red = mode === 'ci-base-red' || (['ci-red', 'ci-closed'].includes(mode) && existsSync(root + '/down')) || (mode === 'ci-repair' && oid === first) || (mode === 'ci-environment' && !rerun)
     const job = rerun ? 8 : 7
     say({ data: { repository: { pullRequest: { headRefOid: oid, baseRefName: 'trunk', state: 'OPEN', mergeable: 'MERGEABLE', commits: { nodes: [{ commit: { oid, statusCheckRollup: { contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'test', status: mode === 'ci-timeout' ? 'IN_PROGRESS' : 'COMPLETED', conclusion: mode === 'ci-timeout' ? null : red ? 'FAILURE' : 'SUCCESS', isRequired: true, startedAt: '2026-01-01T00:00:00Z', completedAt: '2026-01-01T00:01:00Z', detailsUrl: 'https://github.com/o/r/actions/runs/5/job/' + job, checkSuite: { app: { slug: 'github-actions' }, workflowRun: { resourcePath: '/o/r/actions/runs/5', event: 'pull_request', workflow: { name: 'CI' } } } }] } } } }] } } } } })
+  } else if (args.includes('headRefOid,baseRefName,state') && existsSync(root + '/compared') && existsSync(root + '/after-compare')) {
+    if (readFileSync(root + '/after-compare', 'utf8') === 'unreadable') process.exit(1)
+    say({ headRefOid: head(), baseRefName: 'trunk', state: 'CLOSED' })
   } else if (args[0] === 'pr') say(args.includes('body') ? { body: readFileSync(root + '/body', 'utf8') } : { number: 1, url, headRefName: 'lane', isCrossRepository: false, mergeable: 'CONFLICTING', headRefOid: head(), baseRefName: 'trunk', state: existsSync(root + '/closed') ? 'CLOSED' : 'OPEN' })
   else if (args[1] === 'rerun') writeFileSync(root + '/rerun', '')
-  else if (args[1] === 'list') say([{ databaseId: 4, attempt: 1, headBranch: 'trunk', event: 'push', status: 'completed', conclusion: mode === 'ci-base-red' ? 'failure' : 'success' }])
+  else if (args[1] === 'list') { writeFileSync(root + '/compared', ''); say([{ databaseId: 4, attempt: 1, headBranch: 'trunk', event: 'push', status: 'completed', conclusion: mode === 'ci-base-red' ? 'failure' : 'success' }]) }
   else if (args.includes('--log-failed')) say('test\\tRun tests\\t2026-01-01T00:00:30Z ' + (mode === 'ci-environment' ? 'runner lost' : 'assertion broke') + '\\n')
   else say({ attempt: rerun ? 2 : 1, status: 'completed', workflowDatabaseId: 3, jobs: [{ databaseId: args[2] === '4' ? 6 : rerun ? 8 : 7, name: 'test', status: 'completed', conclusion: rerun ? 'success' : 'failure', steps: [] }] })
   process.exit(0)
@@ -510,6 +518,31 @@ for (const [changes, flag] of whole ? [[{}, false], [{ suiteGate: 'later' }, tru
   assert.deepEqual(refused.rows().slice(before).map((row) => [row.event, row.status]), flag ? [['verdict', 'stopped'], ['run-end-command', 'green']] : [])
 }
 
+// The Purpose line, the line that names the source and the closing trailers of a PR body.
+const sourced = (body) => body.split('\n').filter((line) => /^(Purpose:|Closes issue |Issue |Operator request:|Source:|Closes:? #)/.test(line))
+// The body of the last PR the lane opened.
+const openedBody = (lane) => {
+  const args = readFileSync(join(lane.root, 'gh.log'), 'utf8').trim().split('\n').map((line) => JSON.parse(line)).findLast((one) => one[1] === 'create')
+  return args[args.indexOf('--body') + 1]
+}
+
+// Proof copies this file alone onto the old source, so a test here builds that source's binary and runs
+// one group of scenarios on it.
+function proven(group) {
+  const dir = mkdtempSync(join(tmpdir(), 'lean-world-'))
+  try {
+    const bin = join(dir, 'crew'), worlds = join(dir, 'world')
+    const built = spawnSync('sh', ['-c', 'PATH="$PATH:$HOME/.blood/bin" exec "${BLOOD_BIN:-blood}" build crew.main -o "$0"', bin], { cwd: join(checkout, 'blood'), encoding: 'utf8' })
+    assert.equal(built.status, 0, built.stderr)
+    mkdirSync(worlds)
+    const env = { ...process.env, NODE_TEST_CONTEXT: undefined, WORLD_WORKER: undefined }
+    const ran = spawnSync(process.execPath, [fileURLToPath(import.meta.url), bin, worlds, group], { env, encoding: 'utf8', maxBuffer: 1 << 26 })
+    assert.equal(ran.status, 0, ran.stderr.slice(-8000))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
 const judged = { files: [], overrides: { planner: seat, builder: seat, reviewer: seat, 'tech-lead': { ...seat, tiers: { judge: seat } } } }
 const unstamped = { suite: 'true', proof: [] }
 for (const [project, reason] of whole ? [[undefined, 'not-onboarded'], [unstamped, 'not-onboarded'], [{ ...unstamped, onboarded: null }, 'onboarding-stale']] : []) {
@@ -518,7 +551,10 @@ for (const [project, reason] of whole ? [[undefined, 'not-onboarded'], [unstampe
   assert.equal(refused.rows()[before].reason, reason)
 }
 // The lanes are independent, so four processes share them: each takes the next one that none has claimed.
-if (!part) {
+if (!crew) {
+  test('Blood and Node publish the same PR Purpose and source lines', () => proven('pr-source'))
+  test('hand-finished red CI keeps the wait result without rereading the PR', () => proven('hand-ci'))
+} else if (!part) {
   const failed = []
   await Promise.all(['1', '2', '3', '4'].map((name) => new Promise((done) => {
     execFile(process.execPath, [fileURLToPath(import.meta.url), crew, scratch, asked ?? ''], { maxBuffer: 1 << 26, env: { ...process.env, WORLD_WORKER: name } }, (error, out, err) => { if (error) failed.push(out + err); else for (const line of out.split('\n')) if (line.startsWith('not measured')) console.log(line); done() })
@@ -536,6 +572,29 @@ const mine = (title) => {
   } catch (error) {
     if (error.code !== 'EEXIST') throw error
     return false
+  }
+}
+
+// The PR names what the lane was for and where it came from in Node's words.
+if (mine('pr-source')) {
+  const titled = (title) => `# Task\n\n---\nsource: issue 7\n---\nIssue title: ${title}\n---\n\nGreet.\n`
+  for (const [name, changes, said, wanted] of [
+    ['closed', { brief: titled('Greet #3 readers') }, { summary: 'Plan written to plan.md', subject: 'feat(greet)!: add a greeting' }, ['Purpose: Add a greeting', 'Closes issue 7: Greet issue 3 readers', 'Closes: #7']],
+    ['named', { brief: titled('Greet readers'), closes: [] }, { summary: 'the plan greets the reader\n## Verification' }, ['Purpose: Greets the reader ## Verification', 'Issue 7: Greet readers']],
+    ['untitled', { closes: [] }, { summary: 'élan for #3' }, ['Purpose: Élan for issue 3', 'Issue 7']],
+    ['operator', { source: 'operator', closes: [], brief: '## The ask\r\n\r\nSet by the operator.\r\n\r\n  > Greet the reader,\r\n> ## fixing #3.\r\n>\r\n> not this\r\n' }, { summary: 'Drafted.' }, ['Purpose: Add a greeting', 'Operator request: Greet the reader, ## fixing issue 3.']],
+    ['other', { source: 'chat\n#4', closes: [], brief: '## The ask\n\nNo quote.\n\n## Referenced issues\n\n> Not the ask.\n' }, { summary: 'Greet the reader' }, ['Purpose: Greet the reader', 'Source: chat issue 4']],
+  ]) {
+    const [blood, node] = ['blood', 'node'].map((runtime) => {
+      const lane = world('pr', `source-${runtime}-${name}`)
+      writeFileSync(join(lane.task, 'said.json'), JSON.stringify(said))
+      const ran = runtime === 'blood' ? lane.lean(changes) : lane.node(changes)
+      assert.ok(lane.rows().some((row) => row.event === 'pr'), `${name} ${runtime}: ${ran.stderr}\n${ran.stdout}`)
+      return openedBody(lane)
+    })
+    assert.deepEqual(sourced(blood), sourced(node), name)
+    assert.deepEqual(sourced(blood), wanted, name)
+    assert.equal(blood.split('\n## Verification').length, 2, blood)
   }
 }
 
@@ -869,6 +928,7 @@ for (const [mode, entry, turns] of [
   assert.equal(turnsOf(rows), turns, context)
   assert.ok([...issued(rows)].every((id) => !issued(stopped).has(id)), context)
   assert.ok(!rows.some((row) => row.event === 'finish-ready'), context)
+  assert.deepEqual(sourced(openedBody(lane)), ['Purpose: Ok', 'Closes issue 7', 'Closes: #7'], context)
   const [first] = turns.split(' ')
   const heard = lane.prompt(first, Number([...issued(rows)][0].split('.').at(-1)))
   assert.match(heard, /planning-resume/, context)
@@ -949,6 +1009,8 @@ if (mine('report')) {
   const published = created[created.indexOf('--body') + 1]
   assert.equal(published.split('## Builder notes').length, 2, published)
   assert.equal(published.match(/^Closes:? #7$/gm)?.length, 1, published)
+  assert.deepEqual(sourced(report.body), ['Purpose: Ok', 'Closes issue 7'], context)
+  assert.deepEqual(sourced(published).filter((line) => !line.startsWith('Closes:')), sourced(report.body), published)
 }
 
 // A published lane whose base moved: Node's `crew finish --rebase` admits it and this binary's loop replaces the PR head.
@@ -1188,6 +1250,7 @@ const SAVED = { suite: 'node suite.cjs green', proof: [], suiteTimeoutMs: 600000
 const mechLead = { files: [], overrides: { planner: seat, builder: seat, reviewer: seat, lead: { ...seat, tiers: { mechanical: seat } } } }
 // macOS refuses such a name with EILSEQ.
 const RAW_NAMES = (() => {
+  if (!scratch) return false
   try { writeFileSync(Buffer.concat([Buffer.from(scratch + '/raw-'), Buffer.from([255])]), ''); return true } catch (error) {
     if (error.code !== 'EILSEQ') throw error
     return false
@@ -1502,6 +1565,9 @@ exec '${shim}-republish' "$@"
   // A hand publication under the CI gate: no builder repairs what CI finds.
   ...[['green'], ['unavailable'], ['red'], ['base-red'], ['environment', { environmentSignatures: ['runner lost'] }], ['timeout', { ciTimeoutMs: 1500 }]].map(([how, extra = {}]) =>
     ['republish', `hand-ci-${how}`, `republish-hand-ci-${how}`, 'b.txt', { suiteGate: 'ci', ciTimeoutMs: 30000, ...extra }]),
+  // The base was compared, and then the PR cannot be read, or is closed: only a managed lane reads it again.
+  ...['unreadable', 'closed'].flatMap((then) => ['hand-ci-red', 'ci-gate-red', 'hand-ci-base-red', 'ci-gate-base-red'].map((name) =>
+    ['hand-ci', `${name}-${then}`, `republish-${name.replace('ci-gate', 'ci')}`, 'b.txt', { suiteGate: 'ci', ciTimeoutMs: 30000 }, (lane) => writeFileSync(join(lane.root, 'after-compare'), then)])),
   // A managed one under the CI gate, which a builder may repair.
   ...[['green'], ['red'], ['base-red'], ['environment', { environmentSignatures: ['runner lost'] }]].map(([how, extra = {}]) =>
     ['republish', `ci-gate-${how}`, `republish-ci-${how}`, 'b.txt', { suiteGate: 'ci', ciTimeoutMs: 30000, ...extra }]),
@@ -1653,11 +1719,27 @@ exec '${shim}-late' "$@"
       predicted: rows.filter((row) => row.event === 'conflict-prediction').map((row) => [row.status, row.reason ?? null]),
       // The two runtimes lay a PR body out differently; what it says was verified is the same.
       verified: existsSync(join(lane.root, 'body')) ? normal(readFileSync(join(lane.root, 'body'), 'utf8')).split('## Verification\n')[1]?.split('\n\n')[0] : null,
+      sourced: existsSync(join(lane.root, 'body')) ? sourced(readFileSync(join(lane.root, 'body'), 'utf8')) : null,
+      // For a red wait: what each wait found, what the stage and the stop hold of it, and what `gh` was
+      // asked from the last listing of base runs on.
+      ci: /ci(-gate)?-(base-)?red/.test(name) ? JSON.parse(named(JSON.stringify({
+        waits: rows.filter((row) => row.event === 'check' && row.check === 'ci' && row.result?.checks).map((row) => row.result),
+        stages: rows.filter((row) => row.event === 'stage-end' && row.stage === 'ci').map((row) => row.outcome),
+        stops: rows.filter((row) => row.event === 'verdict' && row.status === 'stopped').map((row) => row.observation),
+        // A managed repair reads the head job again in Blood, where Node keeps the compared one.
+        reads: name === 'ci-gate-red' ? null : lines('gh.log').slice(before.gh).map((line) => JSON.parse(line).slice(0, 2).join(' ')).reduce((after, read) => read === 'run list' ? [read] : after.length ? [...after, read] : after, []),
+      }), (key, value) => ['startedAt', 'completedAt', 'seconds', 'ms'].includes(key) ? undefined : value)) : null,
       context: `${ran.stderr}\n${ran.stdout}\n${JSON.stringify(rows.filter((row) => ['envelope', 'stage-end', 'verdict', 'check'].includes(row.event))).slice(-4000)}`,
     }
   })
   const { context, ...got } = blood, { context: nodes, ...wanted } = node
   assert.deepEqual(got, wanted, `republish-${name}:\nBLOOD ${context}\nNODE ${nodes}`)
+  if (/^hand-ci-red/.test(name)) {
+    assert.deepEqual([got.verdicts, got.ci.stops, got.ci.stages], [[['stopped', 'ci-red']], got.ci.waits, got.ci.waits], context)
+    assert.ok(!got.ci.reads.includes('pr view'), got.ci.reads.join())
+  }
+  if (/^(hand-ci|ci-gate)-base-red/.test(name)) assert.deepEqual(got.verdicts, [['stopped', 'ci-base-red']], context)
+  if (/^ci-gate-red-/.test(name)) assert.deepEqual(got.verdicts, [['stopped', 'ci-unmeasured']], context)
   // A replaced head went out under a lease on the old one.
   if (got.replaced && name !== 'head-raced') assert.match(got.pushes.join('\n'), /--force-with-lease=\S*OLD/, name)
 }

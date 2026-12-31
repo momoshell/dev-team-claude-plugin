@@ -11,6 +11,8 @@ Models were not trained on Blood; do not write or judge it from memory. Paths he
 
 Read `~/.blood/toolchains/v0.0.26/share/skill/SKILL.md` first: syntax, "write this, not that" and everyday signatures.
 
+Before writing or reviewing, read [`TRAPS.md`](TRAPS.md) beside this file: traps that have already cost a round.
+
 Open one topic when you need it: `~/.blood/toolchains/v0.0.26/share/guide/<topic>.md`. `blood guide <topic>` prints the same card; `topics.tsv` there lists the rest.
 
 | Topic | When |

@@ -26,6 +26,8 @@ pub struct Run {
     pub chained: bool
     /// Whether `crew wait` still counts the lane as at work.
     pub active: bool
+    /// Read only by a `Source` with `size_hint`.
+    pub first_review_must_fixes: Option<u64>
     /// What follows is read by `crew inbox` alone. `worktree` is only compared, never opened.
     pub running: bool
     pub earlier: Option<str>
@@ -33,6 +35,8 @@ pub struct Run {
     pub worktree: Option<str>
     /// Tells two stops or publications with the same text apart.
     pub generation: Vec<std.json.Value>
+    /// The line of the last stopped verdict.
+    pub stopped_line: Option<u64>
 }
 
 /// The two lane roots, and the probes already made. A proof of death holds for one reading of the
@@ -41,27 +45,30 @@ pub struct Source {
     root: str
     archive: str
     inbox: bool
+    /// Asks for `Run.first_review_must_fixes`.
+    pub size_hint: bool
     probes: Map<str, Option<bool>>
 }
 
 /// `inbox` asks for what `crew wait` and `crew inbox` decide on.
 pub fn Source.new(home: str, inbox: bool) -> Source {
-    Source { root: std.path.join(home, ".crew"), archive: std.path.join(home, ".crew-journal-archive"), inbox, probes: Map.new() }
+    Source { root: std.path.join(home, ".crew"), archive: std.path.join(home, ".crew-journal-archive"), inbox, size_hint: false, probes: Map.new() }
 }
 
 /// The live lanes under a crew root that is named, not derived from a home.
 pub fn Source.at(crew_root: str) -> Source {
-    Source { root: crew_root.clone(), archive: "$crew_root-journal-archive", inbox: false, probes: Map.new() }
+    Source { root: crew_root.clone(), archive: "$crew_root-journal-archive", inbox: false, size_hint: false, probes: Map.new() }
 }
 
 /// A reading of the lanes under a crew root and archive the caller names.
 pub fn Source.over(root: str, archive: str) -> Source {
-    Source { root: root.clone(), archive: archive.clone(), inbox: false, probes: Map.new() }
+    Source { root: root.clone(), archive: archive.clone(), inbox: false, size_hint: false, probes: Map.new() }
 }
 
-/// `Source.new(home, true)` for a crew root the caller names.
+/// `Source.new(home, true)` for a crew root the caller names, with the size hint, which `crew wait`
+/// does not ask for.
 pub fn Source.for_inbox(root: str) -> Source {
-    Source { root: root.clone(), archive: "", inbox: true, probes: Map.new() }
+    Source { root: root.clone(), archive: "", inbox: true, size_hint: true, probes: Map.new() }
 }
 
 /// The copy of a lane that answers for it.
@@ -426,7 +433,7 @@ fn blank(lane: str) -> Run {
         stop_question: .None, pr_url: .Null, archived: false, journal_error: .None, skipped: 0, base_ci: .Null,
         base_repository: .None, base_branch: .None, base_red_links: [], timed_out: false, pause_requested: false,
         merge_orders: [], chained: false, active: false, running: false, earlier: .None, unlaunched: false,
-        worktree: .None, generation: [],
+        worktree: .None, generation: [], stopped_line: .None, first_review_must_fixes: .None,
     }
 }
 
@@ -484,6 +491,7 @@ fn unread(mut s: Source, lane: str, dir: str) -> Run needs { std.sys.Fs, crew.ru
     run.worktree = locator_worktree(journal.rows, lane)
     let last = journal_state(journal.rows).last
     run.generation = generation(journal, last, .None)
+    run.stopped_line = stopped_line(journal)
     run
 }
 
@@ -495,6 +503,14 @@ fn locator_worktree(rows: Vec<std.json.Value>, lane: str) -> Option<str> {
     if !start_locator(rows, lane) { return .None }
     let .Some(path) = crew.lane_core.text(rows[0], "worktree") else { return .None }
     if std.path.is_abs(path) { .Some(path) } else { .None }
+}
+
+fn stopped_line(journal: crew.journal.Read) -> Option<u64> {
+    let out: Option<u64> = .None
+    for i in 0..journal.rows.len() {
+        if stopped_row(journal.rows[i]) { out = .Some(journal.lines[i]) }
+    }
+    out
 }
 
 /// The raw generation tuple of `crew/lean-source.mjs`.
@@ -931,7 +947,9 @@ fn summarize(mut s: Source, found: Found) -> Run needs { std.sys.Fs, crew.run_pi
             run.worktree = locator_worktree(journal.rows, found.lane)
         }
         run.generation = generation(journal, state.last, launched)
+        run.stopped_line = stopped_line(journal)
     }
+    if s.size_hint { run.first_review_must_fixes = crew.review_size.first_review(journal.rows, journal.lines, journal.skipped_lines) }
     annotate(mut run, journal.rows)
     run.latest_stage = latest_stage(journal.rows)
     if state.last is .Some(at) {

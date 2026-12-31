@@ -72,6 +72,7 @@ pub fn line(run: crew.lane_source.Run) -> str {
         out = "$out | merge order: ${order_text(order)}"
     }
     if run.chained { out = "$out | ${run.stop_summary ?? ""}" }
+    if run.first_review_must_fixes is .Some(count) { out = "$out | ${crew.review_size.line(count)}" }
     out
 }
 
@@ -165,6 +166,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs,
     }
     try {
         let source = crew.lane_source.Source.new(home, false)
+        source.size_hint = true
         let runs = crew.lane_source.list(mut source, all)?
         let out = std.bytes.Bytes.new()
         if json {

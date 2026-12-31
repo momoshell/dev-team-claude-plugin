@@ -852,13 +852,14 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, 
     move_with_limits(event, spec, task_dir, BUDGET_MS, ADDED_CARD_SETTLE_MS)
 }
 
-fn is_socket(fd: i32) -> bool needs { std.os.Libc } {
+/// The file type bits of `fd`, or 0 when they cannot be read.
+fn file_type(fd: i32) -> u16 needs { std.os.Libc } {
     try {
         let found = std.sys.zero_stat()
         let _ = std.os.Libc.fstat(fd, mut found)?
-        (std.sys.stat_mode(found) & 61440u16) == 49152u16
+        std.sys.stat_mode(found) & 61440u16
     } catch {
-        std.os.Errno { .. } => false,
+        std.os.Errno { .. } => 0u16,
     }
 }
 
@@ -871,7 +872,16 @@ fn send_some(raw: i32, bytes: [u8]) -> Option<u64> needs { std.os.Libc } {
     }
     let fd = std.os.from_raw(raw)
     let sent: Option<u64> = try { .Some(std.os.send(fd, bytes)?) } catch {
-        std.os.Errno { code } => if code == std.os.EAGAIN { .Some(0) } else { .None },
+        std.os.Errno { code } => match std.os.Errno.name(std.os.Errno { code }) {
+            "EAGAIN" => .Some(0),
+            // A macOS datagram socket whose reader is behind. `poll` calls it writable, so wait a little here.
+            "ENOBUFS" => {
+                let none = std.os.poll_batch(raw, 0)
+                let _ = try std.os.Libc.poll(mut none, std.ffi.CNfds.from_u64(0), 10)
+                .Some(0)
+            },
+            _ => .None,
+        },
     }
     // The descriptor stays open: it is only borrowed here.
     let _ = std.os.into_raw(move fd)
@@ -880,25 +890,27 @@ fn send_some(raw: i32, bytes: [u8]) -> Option<u64> needs { std.os.Libc } {
 
 /// Writes `text` from byte `from`, without a SIGPIPE. Returns where it got to, or `.None` when nobody
 /// can read it. Output that takes no more is waited for, or with `wait` off ends the write there.
-/// `poll` promises a pipe room for 512 bytes, so no part is written twice. A socket gets no such
-/// promise: it is left alone with `wait` off, and else goes on from what it took.
+/// `poll` promises a pipe room for 512 bytes and a terminal room for one, so no part is written twice.
+/// A socket gets no such promise: it is left alone with `wait` off, and else goes on from what it took.
 pub fn put_from(text: str, from: u64, err: bool, wait: bool) -> Option<u64> needs { std.sys.Stdio, std.os.Libc } {
     let bytes = std.bytes.of_str(text)
     let all = bytes.view_of()
     let fd = if err { 2i32 } else { 1i32 }
-    let socket = is_socket(fd)
+    let kind = file_type(fd)
+    let socket = kind == 49152u16
+    let size = if socket || kind == 4096u16 || kind == 32768u16 { 512 } else { 1 }
     if socket && !wait { return .Some(from) }
     let at = from
     while at < all.len() {
         let ready = std.os.poll_batch(fd, std.os.POLLOUT)
         let room = try { std.os.Libc.poll(mut ready, std.ffi.CNfds.from_u64(1), if wait { -1i32 } else { 0i32 })? } catch { std.os.Errno { .. } => 0i32 }
         if room == 0i32 && !wait { return .Some(at) }
+        let to = if all.len() - at > size { at + size } else { all.len() }
         if socket {
-            let .Some(took) = send_some(fd, all[at..all.len()]) else { return .None }
+            let .Some(took) = send_some(fd, all[at..to]) else { return .None }
             at += took
             continue
         }
-        let to = if all.len() - at > 512 { at + 512 } else { all.len() }
         try {
             if err { std.sys.Stdio.write_err_bytes_no_sigpipe(all[at..to])? } else { std.sys.Stdio.write_out_no_sigpipe(all[at..to])? }
             at = to

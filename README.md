@@ -44,6 +44,7 @@ crew record-pr <lane> --pr <url>         # record a hand-opened PR or repair a m
 crew closeout <lane>                    # remove a quiet merged lane's worktree, branch and checkpoint ref
 crew viz                                # serve the visualizer
 crew where | crew update                # the crew home; fast-forward it
+crew help                               # list the commands (Blood only)
 ```
 
 If the journal shows a successful publish but has no PR row, `crew finish`

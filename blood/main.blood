@@ -1,21 +1,82 @@
 /// The Blood crew. Ported verbs run here; the others are passed to the Node crew.
 namespace crew
 
-/// Every verb of the Node crew, in the order its refusal names them. A ported verb gets its own
-/// branch in `main`, ahead of the `refuse` call: `refuse` turns every verb here away under
-/// `CREW_NO_NODE=1`.
-const VERBS: [str; 16] = [
-    "onboard", "start", "show", "record-pr", "closeout", "finish", "pause", "lanes", "inbox",
-    "ci-checks", "wait", "leftovers", "steps", "viz", "where", "update",
+/// Where a verb goes in `main`.
+@derive(Copy)
+enum Route { Onboard, Start, Show, RecordPr, Closeout, Finish, Pause, Lanes, Inbox, CiChecks, Wait, Leftovers, Steps, Viz, Where, Update, Help, Hook, Lean, SeatTurn, PiTurn, SuiteGate, Serve }
+
+/// One spelling of a verb. `help` is what `crew help` prints for it; `.None` for a verb that only
+/// programs call and for another spelling of `help`.
+struct Verb { name: str, route: Route, help: Option<str> }
+
+/// Every verb `crew` knows, in the order help and the refusal name them. The listed rows other than
+/// `help` are the verbs of the Node crew.
+const VERBS: [Verb; 25] = [
+    Verb { name: "onboard", route: .Onboard, help: .Some("  crew onboard [--check <draft.json> | --seats] [--checkout <dir>]  set up a checkout for the crew\n  crew onboard --boards [--checkout <dir>]        list the linked project boards and propose a board.json\n  crew onboard --board <draft.json> [--checkout <dir>]  check a board.json against GitHub, then write it") },
+    Verb { name: "start", route: .Start, help: .Some("  crew start <brief.md> [--checkout <dir>] [--allow-red-base]  start a lane from a brief") },
+    Verb { name: "show", route: .Show, help: .Some("  crew show <lane> [<role>] [--json]              read a lane's recorded sessions") },
+    Verb { name: "record-pr", route: .RecordPr, help: .Some("  crew record-pr <lane> --pr <url>                record a hand-opened PR or repair a missing PR row") },
+    Verb { name: "closeout", route: .Closeout, help: .Some("  crew closeout <lane>                            remove a merged lane's worktree and branch, and archive it\n  crew closeout <lane> --discard                  archive a stopped lane with no open or merged PR; delete its local branch") },
+    Verb { name: "finish", route: .Finish, help: .Some("  crew finish <lane>                              report a stopped or ready lane; record a proven dead run\n  crew finish <lane> --return <file|->            resume it with guidance from a file or stdin\n  crew finish <lane> --accept [--notes <file>]    publish a ready finish run\n  crew finish <lane> --rebase                     rebase a done lane's conflicting PR\n  crew finish <lane> --abandon                    end a stopped or ready lane unpublished") },
+    Verb { name: "pause", route: .Pause, help: .Some("  crew pause <lane>                               ask a running lane to stop after its current stage") },
+    Verb { name: "lanes", route: .Lanes, help: .Some("  crew lanes [--all] [--json]                     list lanes") },
+    Verb { name: "inbox", route: .Inbox, help: .Some("  crew inbox [--all] [--json]                     list what needs you, here and on peers\n  crew inbox snooze <id> <duration>               hide an item for 30m, 2h or 1d, or until it changes\n  crew inbox unsnooze <id>                        show a snoozed item again") },
+    Verb { name: "ci-checks", route: .CiChecks, help: .Some("  crew ci-checks list | dismiss <id> | accept <id> [--command <text>] [--checkout <dir>]  manage a project's recorded CI steps") },
+    Verb { name: "wait", route: .Wait, help: .Some("  crew wait <lane> [<lane>...]                    block until the first named lane stops running") },
+    Verb { name: "leftovers", route: .Leftovers, help: .Some("  crew leftovers [--since YYYY-MM-DD]             list open points from archived merged lanes") },
+    Verb { name: "steps", route: .Steps, help: .Some("  crew steps [--since <ISO date>] [--json]        count lane steps and repeat builder triggers") },
+    Verb { name: "viz", route: .Viz, help: .Some("  crew viz                                        serve the visualizer") },
+    Verb { name: "where", route: .Where, help: .Some("  crew where                                      print the crew home, its branch and its commit") },
+    Verb { name: "update", route: .Update, help: .Some("  crew update [--force]                           update the crew home and rebuild what changed") },
+    Verb { name: "help", route: .Help, help: .Some("  crew help | --help | -h                         list the commands") },
+    Verb { name: "--help", route: .Help, help: .None },
+    Verb { name: "-h", route: .Help, help: .None },
+    Verb { name: "hook", route: .Hook, help: .None },
+    Verb { name: "lean", route: .Lean, help: .None },
+    Verb { name: "seat-turn", route: .SeatTurn, help: .None },
+    Verb { name: "pi-turn", route: .PiTurn, help: .None },
+    Verb { name: "suite-gate", route: .SuiteGate, help: .None },
+    Verb { name: "serve", route: .Serve, help: .None },
 ]
+
+fn route_of(verb: str) -> Option<Route> {
+    for i in 0..VERBS.len() {
+        if VERBS[i].name == verb { return .Some(VERBS[i].route) }
+    }
+    .None
+}
+
+/// What `crew help` prints, without the last newline.
+fn help_text() -> str {
+    let lines = ["usage: crew <verb> [arguments]", ""].to_vec()
+    for i in 0..VERBS.len() {
+        if VERBS[i].help is .Some(line) { lines.push(line.clone()) }
+    }
+    std.text.join(lines, "\n")
+}
+
+fn help() -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("${help_text()}\n")?
+        0
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("crew help: io error at '$path'")
+            1
+        },
+    }
+}
 
 /// The exit code of a verb that is refused without starting anything, after printing why.
 /// `.None` when `verb` goes to the Node crew.
 pub fn refuse(verb: str, no_node: bool) -> Option<u8> needs { std.sys.Stdio } {
-    let names = Vec.from_fn(VERBS.len()) { i => VERBS[i] }
+    let names: Vec<str> = []
+    for i in 0..VERBS.len() {
+        if VERBS[i].help is .Some(_) && VERBS[i].name != "help" { names.push(VERBS[i].name.clone()) }
+    }
     if !names.contains(verb) {
         let first = std.text.join(names.slice(0, names.len() - 1), ", ")
-        std.sys.Stdio.eprintln("crew: unknown verb ${std.json.encode(verb)}; expected $first or ${names[names.len() - 1]}")
+        std.sys.Stdio.eprintln("crew: unknown verb ${std.json.encode(verb)}; expected $first or ${names[names.len() - 1]}; run `crew help`")
         return .Some(2)
     }
     if no_node {
@@ -114,6 +175,14 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
     crew.onboard.verb(argv, no_node, crew.calibration.Budgets.new()) ?? pass_through("onboard")
 }
 
+fn no_node() -> bool needs { std.sys.Env } { std.sys.Env.var("CREW_NO_NODE") is .Some(value) && value == "1" }
+
+/// Refuses `verb`, or passes it to the Node crew.
+fn to_node(verb: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys } {
+    if refuse(verb, no_node()) is .Some(code) { return code }
+    pass_through(verb)
+}
+
 const USAGE: str = "usage: crew seat-turn REQUEST.json\n       crew pi-turn MESSAGE PROGRAM [ARG...]\n       crew hook readonly|turn|scout|gates|readgate|fff|session-start\n       crew lean <spec.json>"
 
 /// Where the seat's launch is built from: the runtime checkout, this folder and this environment.
@@ -201,105 +270,66 @@ fails { std.sys.IoError } {
 /// forwarder loaded, and prints what the turn collected as one JSON line.
 /// `crew hook NAME` runs one Claude Code hook in place of its Node script; `readgate` and `fff` are
 /// the hooks of the read gate.
+/// `crew help` lists the verbs a person uses; a bare `crew` lists them on standard error and exits 2.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc, crew.readgate.Inspect, crew.run_pid.ProbeIo, crew.wait.PollSleep, crew.run_died.WriteIo, crew.onboard_record.Publish } {
     let raw = std.os.args_bytes()
-    let verb = if raw.len() > 0 { std.sys.decode_utf8_lossy(raw[0].view_of().to_vec()) } else { "" }
-    if verb == "hook" {
-        let name = if raw.len() == 2 { std.sys.decode_utf8_lossy(raw[1].view_of().to_vec()) } else { "" }
-        if name == "readgate" || name == "fff" {
-            let hook: crew.claude_readgate.Hook = if name == "fff" { .Fff } else { .Readgate }
-            return crew.claude_readgate.run(hook, crew.claude_readgate.environment())
-        }
-        // `readonly seat` is how a seat asks: it answers an allow as well as a refusal.
-        if raw.len() == 3 && std.sys.decode_utf8_lossy(raw[1].view_of().to_vec()) == "readonly" && std.sys.decode_utf8_lossy(raw[2].view_of().to_vec()) == "seat" {
-            return crew.seat_hooks.readonly()
-        }
-        if raw.len() > 2 && std.sys.decode_utf8_lossy(raw[1].view_of().to_vec()) == "shell" {
-            let rest: Vec<str> = []
-            for i in 2..raw.len() {
-                rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
+    if raw.len() == 0 {
+        std.sys.Stdio.eprintln(help_text())
+        return 2
+    }
+    let verb = std.sys.decode_utf8_lossy(raw[0].view_of().to_vec())
+    let .Some(route) = route_of(verb) else { return provide { std.sys.ProcSys } { to_node(verb) } }
+    let rest: Vec<str> = []
+    for i in 1..raw.len() {
+        rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
+    }
+    match route {
+        .Help => return help(),
+        .Hook => {
+            let name = if raw.len() == 2 { rest[0].clone() } else { "" }
+            if name == "readgate" || name == "fff" {
+                let hook: crew.claude_readgate.Hook = if name == "fff" { .Fff } else { .Readgate }
+                return crew.claude_readgate.run(hook, crew.claude_readgate.environment())
             }
-            return crew.seat_hooks.shell(rest)
-        }
-        return provide { std.sys.ProcSys } { crew.bridges.claude.hook.run(name) }
-    }
-    if verb == "suite-gate" && raw.len() > 2 {
-        let rest: Vec<str> = []
-        for i in 2..raw.len() {
-            rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
-        }
-        return provide { std.sys.ProcSys } { crew.suite_lock.gate(std.sys.decode_utf8_lossy(raw[1].view_of().to_vec()), rest) }
-    }
-    if verb == "serve" {
-        let rest: Vec<str> = []
-        for i in 1..raw.len() {
-            rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
-        }
-        return provide { std.tasks.PoolTasks, std.sys.ProcSys } { crew.serve.run(rest) }
-    }
-    if verb == "where" || verb == "update" {
-        let rest: Vec<str> = []
-        for i in 1..raw.len() {
-            rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
-        }
-        return crew.update.verb(verb, rest)
-    }
-    if verb == "lanes" || verb == "wait" || verb == "pause" || verb == "steps" || verb == "record-pr" || verb == "leftovers" || verb == "inbox" || verb == "show" || verb == "ci-checks" || verb == "closeout" {
-        let rest: Vec<str> = []
-        for i in 1..raw.len() {
-            rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
-        }
-        if verb == "steps" { return crew.steps.run(rest) }
-        if verb == "closeout" {
-            return provide { std.sys.ProcSys } { crew.closeout.run(rest) }
-        }
-        if verb == "pause" { return crew.pause.run(rest) }
-        if verb == "record-pr" {
-            return provide { std.sys.ProcSys } { crew.record_pr.run(rest) }
-        }
-        if verb == "leftovers" { return crew.leftovers.run(rest) }
-        if verb == "ci-checks" {
-            return provide { std.sys.ProcSys } { crew.ci_checks.run(rest, crew.ci_checks.Budgets.new()) }
-        }
-        if verb == "inbox" {
-            return provide { std.sys.Net.Live, std.sys.Poll.Live } { crew.inbox.run(rest) }
-        }
-        return native(verb, rest)
-    }
-    if verb != "seat-turn" && verb != "pi-turn" {
-        let no_node = std.sys.Env.var("CREW_NO_NODE") is .Some(value) && value == "1"
-        if verb == "onboard" {
-            return provide { std.sys.ProcSys } { onboard(no_node) }
-        }
-        if verb == "start" {
-            let rest: Vec<str> = []
-            for i in 1..raw.len() {
-                rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
+            // `readonly seat` is how a seat asks: it answers an allow as well as a refusal.
+            if raw.len() == 3 && rest[0] == "readonly" && rest[1] == "seat" {
+                return crew.seat_hooks.readonly()
             }
-            return provide { std.sys.ProcSys } { crew.start.verb(rest) }
-        }
-        if verb == "lean" {
-            let rest: Vec<str> = []
-            for i in 1..raw.len() {
-                rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
+            if raw.len() > 2 && rest[0] == "shell" {
+                return crew.seat_hooks.shell(rest.slice(1, rest.len()))
             }
-            return provide { std.tasks.PoolTasks, std.sys.ProcSys } { lean(rest) }
-        }
-        if verb == "finish" {
-            let rest: Vec<str> = []
-            for i in 1..raw.len() {
-                rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
-            }
+            return provide { std.sys.ProcSys } { crew.bridges.claude.hook.run(name) }
+        },
+        .SuiteGate => {
+            if raw.len() <= 2 { return provide { std.sys.ProcSys } { to_node(verb) } }
+            return provide { std.sys.ProcSys } { crew.suite_lock.gate(rest[0].clone(), rest.slice(1, rest.len())) }
+        },
+        .Serve => return provide { std.tasks.PoolTasks, std.sys.ProcSys } { crew.serve.run(rest) },
+        .Where => return crew.update.verb(verb, rest),
+        .Update => return crew.update.verb(verb, rest),
+        .Steps => return crew.steps.run(rest),
+        .Closeout => return provide { std.sys.ProcSys } { crew.closeout.run(rest) },
+        .Pause => return crew.pause.run(rest),
+        .RecordPr => return provide { std.sys.ProcSys } { crew.record_pr.run(rest) },
+        .Leftovers => return crew.leftovers.run(rest),
+        .CiChecks => return provide { std.sys.ProcSys } { crew.ci_checks.run(rest, crew.ci_checks.Budgets.new()) },
+        .Inbox => return provide { std.sys.Net.Live, std.sys.Poll.Live } { crew.inbox.run(rest) },
+        .Lanes => return native(verb, rest),
+        .Wait => return native(verb, rest),
+        .Show => return native(verb, rest),
+        .Onboard => return provide { std.sys.ProcSys } { onboard(no_node()) },
+        .Start => return provide { std.sys.ProcSys } { crew.start.verb(rest) },
+        .Lean => return provide { std.tasks.PoolTasks, std.sys.ProcSys } { lean(rest) },
+        .Finish => {
             if crew.finish.parse_args(rest) is .Some(command) {
                 return provide { std.sys.ProcSys } { crew.finish.run(command) }
             }
             std.sys.Stdio.eprintln(crew.finish.usage())
             return 2
-        }
-        if refuse(verb, no_node) is .Some(code) {
-            return code
-        }
-        return provide { std.sys.ProcSys } { pass_through(verb) }
+        },
+        .Viz => return provide { std.sys.ProcSys } { to_node(verb) },
+        .SeatTurn => {},
+        .PiTurn => {},
     }
     let args = std.os.args()
     if (verb == "seat-turn" && args.len() != 2) || (verb == "pi-turn" && args.len() <= 2) {

@@ -25,6 +25,7 @@ crew ci-checks list | dismiss <id> | accept <id> [--command <text>]  # failed CI
 crew viz                                             # serve the visualizer from the crew home
 crew where                                           # the crew home, its branch and its commit; Blood adds the built binary
 crew update [--force]                                # fast-forward the crew home to origin/main and rebuild what changed; Blood also builds and links the binary
+crew help | --help | -h                              # list the commands; Blood only
 ```
 
 `crew inbox` (`crew/inbox.mjs`) lists a lane that is stopped, ready for the

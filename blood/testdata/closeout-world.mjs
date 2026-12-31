@@ -646,6 +646,8 @@ else console.log(JSON.stringify({ state: '${issue}', assignees: [], node_id: 'I'
     archived(compare('board done', boarded(), [lane], /board: issue #9: column Done/), /"move":"review"[^]*"move":"done"/)
     archived(compare('board, issue still open', boarded('open'), [lane], /board: issue #9: column not changed \(issue-open\)/), /issue-open/)
     archived(compare('board, discard', then(boarded(), closed), discard, /^0 /), /^(?![^]*"move":"done")/)
+    // The lane cannot be closed again, so the move does not wait for a reader either.
+    stalled('board, stalled output', boarded(), [lane], `grep -q '"move":"done"' '${archive}/dt-${lane}/${lane}/task/board.jsonl'`, /^0 settled closed out[^]*board: issue #9: column Done/)
     compare('board, refused', then(boarded(), () => gh({ state: 'OPEN', headRefOid: head() })), [lane], /^1 /)
   },
 }

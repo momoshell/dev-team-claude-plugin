@@ -512,8 +512,7 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process
         end_line(loaded)?
         append_decision(loaded, "abandon", .None)?
     }
-    say("crew finish: lane=$lane abandoned")
-    move_card("stopped", loaded)
+    let _ = crew.board.report_move("crew finish: lane=$lane abandoned\n", "finish", "stopped", loaded.spec, loaded.task)
 }
 
 /// The lane's board move, printed as `crew finish` prints. It never changes the decision or exit.

@@ -10,24 +10,9 @@ fn refuse(message: str) -> crew.run_died.Refused {
     crew.run_died.Refused { message: message.clone() }
 }
 
-/// Writes a line. False when nobody can read it: that does not stop a removal that is under way. A pipe that
-/// takes no more is waited for. `poll` promises room for 512 bytes, so no part is written twice.
+/// Writes a line. False when nobody can read it: that does not stop a removal that is under way.
 fn put(line: str, err: bool) -> bool needs { std.sys.Stdio, std.os.Libc } {
-    let text = std.bytes.of_str("$line\n")
-    let all = text.view_of()
-    let from: u64 = 0
-    while from < all.len() {
-        let to = if all.len() - from > 512 { from + 512 } else { all.len() }
-        let ready = std.os.poll_batch(if err { 2i32 } else { 1i32 }, std.os.POLLOUT)
-        let _ = try { std.os.Libc.poll(mut ready, std.ffi.CNfds.from_u64(1), -1)? } catch { std.os.Errno { .. } => 0i32 }
-        try {
-            if err { std.sys.Stdio.write_err_bytes_no_sigpipe(all[from..to])? } else { std.sys.Stdio.write_out_no_sigpipe(all[from..to])? }
-            from = to
-        } catch {
-            std.sys.IoError { kind, .. } => if !(kind is .WouldBlock) { return false },
-        }
-    }
-    true
+    crew.board.put_from("$line\n", 0, err, true).is_some()
 }
 
 fn complain(line: str) -> bool needs { std.sys.Stdio, std.os.Libc } { put(line, true) }
@@ -1234,17 +1219,12 @@ needs { crew.run_pid.ProbeIo, crew.run_died.WriteIo, std.os.Libc, std.sys.Env, s
         crew.run_died.Refused { message } => crew.record_pr.flat(message),
     }
     if !held.claim.is_empty() { crew.run_died.remove_quiet(held.claim) }
-    for line in held.lines {
-        if !put(line, false) {
-            if trouble.is_empty() { trouble = "the lane is closed, but its output could not be written" }
-            break
-        }
-    }
+    let said = ""
+    for line in held.lines { said.push("$line\n") }
     let task = held.merged_task.clone()
-    // An archived lane cannot be closed out again, so lost output does not skip the move.
-    if !task.is_empty() && crew.board.move_board("done", crew.board.lane_spec(task) ?? std.json.Value.Null, task) is .Some(line) {
-        let _ = put("crew closeout: $line", false)
-    }
+    let whole = if task.is_empty() { crew.board.put_from(said, 0, false, true).is_some() }
+        else { crew.board.report_move(said, "closeout", "done", crew.board.lane_spec(task) ?? std.json.Value.Null, task) }
+    if !whole && trouble.is_empty() { trouble = "the lane is closed, but its output could not be written" }
     if trouble.is_empty() { return 0 }
     let _ = complain("crew closeout: $trouble")
     1

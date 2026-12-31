@@ -158,12 +158,23 @@ struct Gh {
     me: str
 }
 
+/// Waits `ns` for a stop signal, and marks `gh` when one came.
+fn await_stop(mut gh: Gh, ns: u64, watcher: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    try {
+        if std.sys.Signals.wait(watcher, .Some(ns))? is .Some(_) { gh.stopped = true }
+    } catch {
+        // A watcher that cannot be read took no signal.
+        std.sys.IoError { kind, .. } => { let _ = kind },
+    }
+}
+
 /// `gh api --hostname github.com <args>`. Nothing starts after the deadline, and a late answer is dropped.
 fn run(mut gh: Gh, args: Vec<str>, watcher: std.sys.SignalWatcher) -> crew.checks.Run
 needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
 fails { Fault } {
     let now = std.sys.Clock.now()
     if now >= gh.until_ns { fail Fault { reason: "timeout" } }
+    await_stop(mut gh, 0, watcher)
     if gh.stopped { fail Fault { reason: "gh-failed" } }
     let full = ["api", "--hostname", "github.com"].to_vec()
     for arg in args { full.push(arg.clone()) }
@@ -549,7 +560,7 @@ fails { Fault } {
         let now = std.sys.Clock.now()
         let left = if now >= gh.until_ns { 0 } else { gh.until_ns - now }
         let settle = settle_ms * 1000000
-        std.sys.Clock.sleep(std.time.nanos(if settle < left { settle } else { left }))
+        await_stop(mut gh, if settle < left { settle } else { left }, watcher)
         if std.sys.Clock.now() >= gh.until_ns { fail Fault { reason: "timeout" } }
     }
     let (seen_state, seen) = read_card(mut gh, found.id, id, field, watcher)?
@@ -839,6 +850,44 @@ needs { std.os.Libc } {
 pub fn move_board(event: str, spec: std.json.Value, task_dir: str) -> Option<str>
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     move_with_limits(event, spec, task_dir, BUDGET_MS, ADDED_CARD_SETTLE_MS)
+}
+
+/// Writes `text` from byte `from`, without a SIGPIPE. Returns where it got to, or `.None` when nobody
+/// can read it. A pipe that takes no more is waited for, or with `wait` off ends the write there.
+/// `poll` promises room for 512 bytes, so no part is written twice.
+pub fn put_from(text: str, from: u64, err: bool, wait: bool) -> Option<u64> needs { std.sys.Stdio, std.os.Libc } {
+    let bytes = std.bytes.of_str(text)
+    let all = bytes.view_of()
+    let at = from
+    while at < all.len() {
+        let to = if all.len() - at > 512 { at + 512 } else { all.len() }
+        let ready = std.os.poll_batch(if err { 2i32 } else { 1i32 }, std.os.POLLOUT)
+        let room = try { std.os.Libc.poll(mut ready, std.ffi.CNfds.from_u64(1), if wait { -1i32 } else { 0i32 })? } catch { std.os.Errno { .. } => 0i32 }
+        if room == 0i32 && !wait { return .Some(at) }
+        try {
+            if err { std.sys.Stdio.write_err_bytes_no_sigpipe(all[at..to])? } else { std.sys.Stdio.write_out_no_sigpipe(all[at..to])? }
+            at = to
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { return .None }
+                if !wait { return .Some(at) }
+            },
+        }
+    }
+    .Some(at)
+}
+
+/// Prints `said`, which reports what a verb has already done, and makes the lane's move. A reader who
+/// is not reading does not hold up the move: a verb that is done cannot be run again for it. Returns
+/// whether all of `said` was written.
+pub fn report_move(said: str, verb: str, event: str, spec: std.json.Value, task_dir: str) -> bool
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let sent = put_from(said, 0, false, false)
+    let line = move_board(event, spec, task_dir)
+    let whole = false
+    if sent is .Some(from) { whole = put_from(said, from, false, true).is_some() }
+    if line is .Some(found) { let _ = put_from("crew $verb: $found\n", 0, false, true) }
+    whole
 }
 
 // --- Setup ---

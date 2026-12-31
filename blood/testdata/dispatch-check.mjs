@@ -650,7 +650,7 @@ function untimed(seen) {
 }
 const rowsOf = (seen) => Object.entries(seen.files).filter(([path]) => path.endsWith('/board.jsonl')).flatMap(([, [, text]]) => String(text ?? '').split('\n').filter(Boolean))
 
-function moveGate(built, gate) {
+async function moveGate(built, gate) {
   const world = boardWorld(dir('moves'))
   const nodeMove = [process.execPath, '-e', `import(${JSON.stringify(join(checkout, 'crew/board.mjs'))}).then(async (m) => { const [limit, settle, event, task] = process.argv.slice(2); await m.moveBoard(event, m.laneSpec(task), { deps: { moveBudgetMs: Number(limit), addedCardSettleMs: Number(settle) }, log: (line) => console.log(line) }) })`, '.']
   let count = 0
@@ -738,6 +738,21 @@ function moveGate(built, gate) {
   timed('gh hangs late', { issue: { ...issue(), delay: 2000 }, board: hang })
   timed('one budget for all calls', { issue: { ...issue(), delay: 1600 }, board: { ...boardAnswer(COLUMNS), delay: 1600 } })
   timed('timeout during the settle', { card: [noCard(), card('Todo'), card('In review')] }, { settle: 10_000 })
+
+  // A stop during the settle ends the wait, starts no further `gh` and still leaves the row. Node has no such row.
+  boardSide(world, [process.execPath, '-e', ''], { args: [], scenario: { ...moved('In review'), card: [noCard(), card('Todo'), card('In review')] }, before: () => seedLane(world) })
+  const calls = () => existsSync(world.at('trace.jsonl')) ? readFileSync(world.at('trace.jsonl'), 'utf8') : ''
+  const child = spawn(gate, ['move', '20000', '10000', 'review', laneTask(world)], { cwd: world.repo, env: { ...world.env, GH_REPO: 'other/repo' }, stdio: 'ignore' })
+  const ended = new Promise((done) => child.on('exit', (code, signal) => done(signal)))
+  for (const until = Date.now() + 10_000; !calls().includes('updateProjectV2ItemFieldValue') && Date.now() < until;) await new Promise((done) => setTimeout(done, 20))
+  await new Promise((done) => setTimeout(done, 500))
+  const [before, sent] = [calls(), Date.now()]
+  child.kill('SIGTERM')
+  assert.equal(await ended, 'SIGTERM', 'stopped during the settle')
+  assert.ok(Date.now() - sent < 3000, `the settle went on for ${Date.now() - sent}ms`)
+  assert.equal(calls(), before, 'gh ran after the stop')
+  assert.match(readFileSync(join(laneTask(world), 'board.jsonl'), 'utf8'), /"reason":"gh-failed"/)
+  count++
 
   // The log: a row is appended to what is there, and nothing unsafe is written to.
   const prior = '{"at":1}\n'
@@ -860,7 +875,7 @@ if (process.argv[2]) {
     setupGate(binary, gate)
     recordGate(binary)
     showGate(binary)
-    console.log(`board moves: ${moveGate(binary, gate)} rows`)
+    console.log(`board moves: ${await moveGate(binary, gate)} rows`)
     const undecided = spawnSync(process.execPath, [join(checkout, 'blood/testdata/finish-world.mjs'), binary, dir('undecided'), 'undecided', gate], { timeout: 60_000 })
     assert.equal(undecided.status, 0, `${undecided.stdout}${undecided.stderr}`)
     console.log('dispatch check: ok')

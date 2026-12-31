@@ -221,15 +221,13 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
         let (archived, written, task) = record(found_home, lane, url)?
         let number = if parse_url(url) is .Some(pr) { pr.number } else { 0 }
         let where_from = if archived { " (archived lane)" } else { "" }
-        let said = say("recorded operator-written pr #$number for $lane$where_from") && written
+        // The PR is recorded, so the card moves whoever reads the output; the board never changes the exit.
+        let told = crew.board.report_move("recorded operator-written pr #$number for $lane$where_from\n", "record-pr", "review", crew.board.lane_spec(task) ?? std.json.Value.Null, task)
+        let said = told && written
         if !said {
-            // A closed reader of standard error must not end the verb before the move.
+            // A closed reader of standard error must not change the exit.
             let why = "crew record-pr: recorded pr #$number for $lane, but the output could not be written\n"
             let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(why)
-        }
-        // The PR is recorded either way, so the card moves; the board never changes the exit.
-        if crew.board.move_board("review", crew.board.lane_spec(task) ?? std.json.Value.Null, task) is .Some(line) {
-            let _ = say("crew record-pr: $line")
         }
         if said { 0 } else { 1 }
     } catch {

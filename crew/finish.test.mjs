@@ -1811,3 +1811,125 @@ test('a paused return reads and launches its own repository, whatever Git settin
   const added = spawnSync('git', ['--literal-pathspecs', 'add', '--', 'dep'], { cwd, env, encoding: 'utf8' })
   assert.equal(added.status, 0, added.stderr)
 })
+
+test('stopped lane reports the open findings a finish return imports', async () => {
+  const finding = (id, severity, extra) => ({ id, severity, location: `${id}.mjs:1`, summary: `${id} summary`, ...extra })
+  const verdict = (findings, extra) => ({ event: 'verdict', status: 'reviewed', verdict: 'changes-needed', findings, ...extra })
+  const line = (role, severity, id) => `  ${severity} ${role} ${id} ${id}.mjs:1 — ${id} summary`
+  const attempt = (part, defects = []) => ({ event: 'envelope', role: 'reviewer', id: `lane9.reviewer.${part}`, reviewAssignment: { id: part }, parsed: { status: 'done' }, defects, error: null })
+  const bound = { event: 'verdict', stage: 'review', status: 'stopped', reason: 'round-bound', observation: { role: 'reviewer', reason: 'round-bound', envelope: null } }
+  const seats = [builderRow, { event: 'tier-raised', to: 'judge' },
+    verdict([finding('R1', 'must-fix'), finding('R2', 'should-fix'), finding('R3', 'consider')]),
+    verdict([finding('T1', 'must-fix'), finding('T2', 'should-fix'), finding('T3', 'consider')], { role: 'tech-lead' }),
+    verdict([finding('R4', 'must-fix', { summary: 'R4 summary\nsecond line' }), finding('R5', 'consider')])]
+  const listed = [line('reviewer', 'must-fix', 'R4'), line('tech-lead', 'must-fix', 'T1'), line('tech-lead', 'should-fix', 'T2'), line('reviewer', 'should-fix', 'R2')]
+  const split = [finding('a-1', 'must-fix'), finding('seam-1', 'should-fix')]
+  const bad = [finding('R1', 'must-fix'), null, { id: 'R9', severity: 'should-fix' }]
+  const returned = (details, extra) => ({ event: 'envelope', role: 'reviewer', id: 'lane9.reviewer.3', parsed: { id: 'lane9.reviewer.3', status: 'done', details }, defects: [], error: null, ...extra })
+  const passed = verdict([], { verdict: 'pass' })
+  const omitting = (findings_omitted, extra) => returned({ verdict: 'pass', findings: [], findings_omitted }, extra)
+  const part = (id, findings_omitted, parts) => omitting(findings_omitted, { reviewAssignment: { id, parts, roundId: 'lane9.reviewer.1' } })
+  const omitted = (count) => ['Readable open findings: 0 must-fix, 0 should-fix, 0 consider', `Unread findings: ${count} (${count} omitted by reviewer)`]
+  const unknown = (name) => ['Readable open findings: 0 must-fix, 0 should-fix, 0 consider', `Unread records: 1 (${name}); their findings are unknown`]
+  const turn = { event: 'seat-turn', stage: 'review', role: 'reviewer', id: 'lane9.reviewer.3' }
+  const review = (findings, findings_omitted) => [{ event: 'stage-end', stage: 'review', outcome: { envelope: { role: 'reviewer', status: 'done', details: { verdict: 'changes-needed', findings, findings_omitted } } } }, verdict(findings)]
+  const start = { event: 'stage-start', stage: 'review' }
+  const second = { event: 'stage-start', stage: 'second-review' }
+  // One review whose verdict append failed: M1 and S1 are returned and accepted, but never recorded as reviewed.
+  const lost = [start, turn, returned({ verdict: 'changes-needed', findings: [] }), review([finding('M1', 'must-fix'), finding('S1', 'should-fix')], 0)[0]]
+  const later = [{ event: 'seat-turn', role: 'builder' }, start, ...review([finding('M1', 'must-fix')], 0)]
+  const carried = (heading, ...tail) => [`${heading}: 1 must-fix, 0 should-fix, 0 consider`, line('reviewer', 'must-fix', 'M1'), ...tail]
+  const lostRecords = (count, names) => carried('Readable open findings', `Unread records: ${count} (${names}); their findings are unknown`)
+  const halted = { event: 'stage-end', stage: 'review', outcome: { halt: { reason: 'envelope-refused' } } }
+  const advised = verdict([finding('S1', 'should-fix')], { verdict: 'pass' })
+  const building = { event: 'stage-start', stage: 'build' }
+  const scanning = { event: 'stage-start', stage: 'outward-review' }
+  const scanned = { ...turn, stage: 'outward-review', id: 'lane9.reviewer.4', counted: false }
+  const scanEnd = (status, reason) => ({ event: 'stage-end', stage: 'outward-review', outcome: { status, reason } })
+  const unscanned = unknown('outward review turn lane9.reviewer.4')
+  const built = { event: 'seat-turn', role: 'builder' }
+  const reused = (role) => ({ event: 'review-reused', role, tree: 'a'.repeat(40), verdict: 'pass' })
+  const reusedEnd = (stage) => ({ event: 'stage-end', stage, outcome: { reused: true } })
+  const bothBuilt = [builderRow, { event: 'tier-raised', to: 'judge' }, advised, verdict([finding('T1', 'should-fix')], { verdict: 'pass', role: 'tech-lead' }), built]
+  const bothAdvised = ['Open findings: 0 must-fix, 2 should-fix, 0 consider', line('reviewer', 'should-fix', 'S1'), line('tech-lead', 'should-fix', 'T1')]
+
+  for (const [name, rows, expected] of [
+    ['both seats', seats, ['Open findings: 2 must-fix, 2 should-fix, 2 consider', ...listed]],
+    ['built since', [...seats, { event: 'seat-turn', role: 'builder' }],
+      ['Open findings, not reviewed since the last builder turn (they may already be fixed): 2 must-fix, 2 should-fix, 2 consider', ...listed]],
+    ['never reviewed', [builderRow], []],
+    ['split', [builderRow, attempt('a'), attempt('seam'), ...review(split, 0)],
+      ['Open findings: 1 must-fix, 1 should-fix, 0 consider', line('reviewer', 'must-fix', 'a-1'), line('reviewer', 'should-fix', 'seam-1')]],
+    ['unreadable', [builderRow, ...review(bad, 2)],
+      ['Readable open findings: 1 must-fix, 0 should-fix, 0 consider', line('reviewer', 'must-fix', 'R1'), 'Unread findings: 4 (reviewer finding without an ID; reviewer R9; 2 omitted by reviewer)']],
+    ['refused part', [builderRow, attempt('a'), attempt('b', ['bad'])],
+      ['Readable open findings: 0 must-fix, 0 should-fix, 0 consider', 'Unread records: 2 (reviewer part a; reviewer part b); their findings are unknown']],
+    ['one ID at two severities', [builderRow, verdict([finding('X', 'should-fix')]), verdict([finding('X', 'must-fix', { location: 'b:2' })])],
+      ['Open findings: 1 must-fix, 1 should-fix, 0 consider', '  must-fix reviewer X b:2 — X summary', line('reviewer', 'should-fix', 'X')]],
+    ['bad slots', [builderRow, verdict([finding('R1', 'must-fix'), { ...finding('R6', 'must-fix'), id: { toString: null } }, null, null])],
+      ['Readable open findings: 1 must-fix, 0 should-fix, 0 consider', line('reviewer', 'must-fix', 'R1'), 'Unread findings: 3 (reviewer finding without an ID; reviewer finding without an ID; reviewer finding without an ID)']],
+    ['bad tech-lead slot', [builderRow, { event: 'tier-raised', to: 'judge' }, verdict([finding('R1', 'must-fix')]), verdict([null], { role: 'tech-lead' })],
+      ['Readable open findings: 1 must-fix, 0 should-fix, 0 consider', line('reviewer', 'must-fix', 'R1'), 'Unread findings: 1 (tech-lead finding without an ID)']],
+    ['closed bad advisory', [builderRow, verdict([{ id: 'S1', severity: 'should-fix' }]), ...review([], 0).map((row) => row.event === 'verdict' ? row : { ...row, outcome: { envelope: { role: 'reviewer', status: 'done', details: { verdict: 'changes-needed', findings: [], closed: [{ id: 'S1', evidence: 'gone' }] } } } })],
+      ['Open findings: 0 must-fix, 0 should-fix, 0 consider']],
+    ['no findings list', [builderRow, attempt('a'), verdict(null)],
+      ['Readable open findings: 0 must-fix, 0 should-fix, 0 consider', 'Unread records: 1 (reviewer verdict); their findings are unknown']],
+    ['died before the envelope', [builderRow, { event: 'seat-turn', stage: 'review', role: 'reviewer', id: 'lane9.reviewer.3' }],
+      ['Readable open findings: 0 must-fix, 0 should-fix, 0 consider', 'Unread records: 1 (reviewer turn lane9.reviewer.3); their findings are unknown']],
+    ['old outward check', [builderRow, verdict([]), { event: 'seat-turn', stage: 'outward-check', role: 'reviewer', id: 'lane9.reviewer.4', counted: false },
+      { event: 'envelope', role: 'reviewer', id: 'lane9.reviewer.4', counted: false, outwardCheck: true }, { event: 'envelope', role: 'reviewer', id: 'lane9.reviewer.5', counted: false }],
+      ['Open findings: 0 must-fix, 0 should-fix, 0 consider']],
+    ['lost stage-end', [builderRow, turn, omitting(2), passed], omitted(2)],
+    ['refused then accepted', [builderRow, omitting(7, { defects: ['bad'] }), omitting(2, { turnError: 'late' }), passed], omitted(2)],
+    ['split, lost stage-end', [builderRow, part('a', 1), part('seam', 2, [{ id: 'a' }]), passed], omitted(3)],
+    ['split, lost part', [builderRow, part('seam', 0, [{ id: 'a' }]), passed], unknown('reviewer part a')],
+    ['lost stage-end and envelope', [builderRow, turn, passed], unknown('reviewer')],
+    ['only the stage-end', [builderRow, review([], 0)[0]], unknown('reviewer')],
+    ['damaged turn', [builderRow, { ...turn, stage: { toString: null }, id: { toString: null } }], unknown('reviewer turn')],
+    ['lost verdict, then a review', [builderRow, ...lost, ...later], lostRecords(1, 'reviewer')],
+    ['lost split verdict', [builderRow, start, attempt('a'), attempt('seam'), review(split, 0)[0], ...later], lostRecords(2, 'reviewer part a; reviewer part seam')],
+    ['two lost verdicts', [builderRow, ...lost, ...lost, ...later], lostRecords(2, 'reviewer; reviewer')],
+    ['lost verdict and next stage-start', [builderRow, ...lost, turn, returned({ verdict: 'changes-needed', findings: [finding('M1', 'must-fix')] }), verdict([finding('M1', 'must-fix')])], lostRecords(1, 'reviewer')],
+    ['halted, then a review', [builderRow, start, attempt('a', ['bad']), halted, ...later], carried('Open findings')],
+    ['lost tech-lead verdict', [builderRow, { event: 'tier-raised', to: 'judge' }, start, ...review([finding('M1', 'must-fix')], 0),
+      second, { ...turn, stage: 'second-review', role: 'tech-lead', id: 'lane9.tech-lead.1' }, second, verdict([], { verdict: 'pass', role: 'tech-lead' })],
+      lostRecords(1, 'tech-lead turn lane9.tech-lead.1')],
+    ['unknown stage-end count', [builderRow, start, turn, omitting(2), { event: 'stage-end', stage: 'review', outcome: { envelope: { role: 'reviewer', status: 'done', details: { verdict: 'pass', findings: [], findings_omitted: '2' } } } }, passed], omitted(2)],
+    ['builder envelope after a pass', [builderRow, advised, building, { ...builderRow, parsed: { ...BUILDER, status: 'insufficient' } }],
+      ['Open findings, not reviewed since the last builder turn (they may already be fixed): 0 must-fix, 1 should-fix, 0 consider', line('reviewer', 'should-fix', 'S1')]],
+    ['build only started', [builderRow, advised, building],
+      ['Open findings: 0 must-fix, 1 should-fix, 0 consider', line('reviewer', 'should-fix', 'S1')]],
+    ['first verdict lost, then built', [builderRow, ...lost, building, builderRow],
+      ['Readable open findings, not reviewed since the last builder turn (they may already be fixed): 0 must-fix, 0 should-fix, 0 consider', 'Unread records: 1 (reviewer); their findings are unknown']],
+    ['outward envelope lost', [builderRow, passed, scanning, scanned, scanEnd('done')], unscanned],
+    ['outward run died after the turn', [builderRow, passed, scanning, scanned], unscanned],
+    ['only the outward stage-end', [builderRow, passed, scanning, scanEnd('done')], unknown('outward review turn')],
+    ['unmeasured outward report lost', [builderRow, passed, scanning, scanned, scanEnd('unmeasured', 'turn-timeout')], unknown('outward review turn lane9.reviewer.4, turn-timeout')],
+    ['outward report lost, then reviewed', [builderRow, passed, scanning, scanned, scanEnd('done'), built, passed], unscanned],
+    ['outward report lost with open findings', [builderRow, verdict([finding('M1', 'must-fix')]), scanning, scanned, scanEnd('done')],
+      carried('Readable open findings', 'Unread records: 1 (outward review turn lane9.reviewer.4); their findings are unknown')],
+    ['tech-lead reuse row lost', [...bothBuilt, reused('reviewer'), reusedEnd('review'), reusedEnd('second-review')], bothAdvised],
+    ['reviewer reuse row lost', [...bothBuilt, reusedEnd('review'), reused('tech-lead'), reusedEnd('second-review')],
+      ['Open findings: 0 must-fix, 1 should-fix, 0 consider', line('reviewer', 'should-fix', 'S1')]],
+  ]) {
+    const f = fixture({ rows: [...rows, bound] })
+    try {
+      writeFileSync(join(f.taskDir, '..', 'crew.json'), JSON.stringify({ members: { builder: { agent: 'pi' } } }))
+      const logs = []
+      assert.equal(await main(['lane9'], { crewRoot: f.root, log: (text) => logs.push(text) }), 0, name)
+      assert.deepEqual(logs, ['crew finish: lane=lane9 stop=round-bound', ...expected], name)
+      const row = rowsOf(join(f.taskDir, 'journal.jsonl')).length
+      assert.equal(showLane({ lane: 'lane9', deps: { crewRoot: f.root } }), [
+        'Stop reason: round-bound', `see the observation in journal row ${row}`, ...expected, '',
+        'builder  pi  unknown  unknown', '  no session file: transport unknown records none this reads', '',
+      ].join('\n'), name)
+      if (name !== 'both seats') continue
+      const file = join(f.base, 'guidance')
+      writeFileSync(file, 'answer')
+      assert.equal(await main(['lane9', '--return', file], { crewRoot: f.root, platform: 'linux', alive: () => true, spawnDetached: () => 4242, log: () => {} }), 0)
+      const { finish } = JSON.parse(readFileSync(join(f.taskDir, 'finish.json'), 'utf8'))
+      assert.deepEqual(logs.filter((text) => text.startsWith('  must-fix ')).map((text) => text.split(' ').slice(3, 5).join(' ')),
+        finish.findings.filter(({ severity }) => severity === 'must-fix').map(({ id, role }) => `${role ?? finish.findingsRole ?? 'reviewer'} ${id}`))
+    } finally { cleanup(f) }
+  }
+})

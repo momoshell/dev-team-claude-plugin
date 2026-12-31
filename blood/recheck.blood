@@ -273,25 +273,17 @@ pub struct Ends {
     pub rebased: str
 }
 
-/// Disjoint only when the lane still changes the same paths and the base changed none of them.
-pub fn scope(at: crew.publish.Checkout, ends: Ends) -> Scope
-needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    let first = paths(at, ends.old_base, ends.committed)
-    let second = paths(at, ends.onto, ends.rebased)
-    let third = paths(at, ends.old_base, ends.onto)
-    let .Some(before) = first else { return .Unmeasured }
-    let .Some(after) = second else { return .Unmeasured }
-    let .Some(base) = third else { return .Unmeasured }
-    if before.len() != after.len() { return .Shared }
-    for path in before { if !after.contains(path) || base.contains(path) { return .Shared } }
-    .Disjoint
+/// The three lists a recheck compares.
+pub struct Comparison {
+    /// What the lane changed on the old base, and on the new one.
+    pub before: Vec<str>
+    pub after: Vec<str>
+    /// What the base changed.
+    pub base: Vec<str>
 }
 
-const LOCK_FILES: [str; 12] = ["Cargo.lock", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", "go.sum", "poetry.lock", "uv.lock", "Gemfile.lock", "composer.lock"]
-
-/// The paths a shared scope shares, when the lane changes the same paths and they are all lock
-/// files; else `.None`.
-pub fn lock_shared(at: crew.publish.Checkout, ends: Ends) -> Option<(Vec<str>, Vec<str>)>
+/// Reads the three lists once, `.None` when any of them cannot be trusted.
+pub fn compare(at: crew.publish.Checkout, ends: Ends) -> Option<Comparison>
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let first = paths(at, ends.old_base, ends.committed)
     let second = paths(at, ends.onto, ends.rebased)
@@ -299,11 +291,28 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
     let .Some(before) = first else { return .None }
     let .Some(after) = second else { return .None }
     let .Some(base) = third else { return .None }
-    if before.len() != after.len() { return .None }
+    .Some(Comparison { before, after, base })
+}
+
+/// Disjoint only when the lane still changes the same paths and the base changed none of them.
+pub fn scope(read: Option<Comparison>) -> Scope {
+    let .Some(lists) = read else { return .Unmeasured }
+    if lists.before.len() != lists.after.len() { return .Shared }
+    for path in lists.before { if !lists.after.contains(path) || lists.base.contains(path) { return .Shared } }
+    .Disjoint
+}
+
+const LOCK_FILES: [str; 12] = ["Cargo.lock", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", "go.sum", "poetry.lock", "uv.lock", "Gemfile.lock", "composer.lock"]
+
+/// The paths a shared scope shares, when the lane changes the same paths and they are all lock
+/// files; else `.None`. With them, every path of the rebased lane.
+pub fn shared_locks(read: Option<Comparison>) -> Option<(Vec<str>, Vec<str>)> {
+    let .Some(lists) = read else { return .None }
+    if lists.before.len() != lists.after.len() { return .None }
     let shared: Vec<str> = []
-    for path in before {
-        if !after.contains(path) { return .None }
-        if !base.contains(path) { continue }
+    for path in lists.before {
+        if !lists.after.contains(path) { return .None }
+        if !lists.base.contains(path) { continue }
         let name = ""
         for part in path.split("/") { name = part.clone() }
         let lock = false
@@ -311,7 +320,13 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
         if !lock { return .None }
         shared.push(path.clone())
     }
-    if shared.len() == 0 { .None } else { .Some((shared, after.clone())) }
+    if shared.len() == 0 { .None } else { .Some((shared, lists.after.clone())) }
+}
+
+/// `shared_locks` of a fresh comparison, for a review that reads after the recheck.
+pub fn lock_shared(at: crew.publish.Checkout, ends: Ends) -> Option<(Vec<str>, Vec<str>)>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    shared_locks(compare(at, ends))
 }
 
 /// What a rebased lane must do before it may publish.

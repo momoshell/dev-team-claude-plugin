@@ -1740,8 +1740,10 @@ fails { std.sys.IoError } {
         return checked_again(mut run, .Null)
     }
     let old_base = crew.recheck.parent(run.checkout, run.committed)
-    let found = crew.recheck.scope(run.checkout, ends_of(run, old_base))
-    let shared: Option<(Vec<str>, Vec<str>)> = if crew.seat_value.items(at(run.lane.spec, "fastChecks")).len() > 0 { crew.recheck.lock_shared(run.checkout, ends_of(run, old_base)) } else { .None }
+    // A mechanical lane's route looks at no path, so it reads none.
+    let read: Option<crew.recheck.Comparison> = if run.lane.tier == "mechanical" { .None } else { crew.recheck.compare(run.checkout, ends_of(run, old_base)) }
+    let found = crew.recheck.scope(read)
+    let shared: Option<(Vec<str>, Vec<str>)> = if crew.seat_value.items(at(run.lane.spec, "fastChecks")).len() > 0 { crew.recheck.shared_locks(read) } else { .None }
     let route = crew.recheck.route(crew.recheck.Facts {
         mechanical: run.lane.tier == "mechanical", ci: ci_gate(run), scope: found, head_changed: true,
         rechecks: run.rechecks, resolved: run.resolved, lock_only: shared.is_some(),

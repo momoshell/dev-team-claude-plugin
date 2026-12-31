@@ -48,7 +48,7 @@ fn node(script: str, env: Env, input: str) -> str needs { std.sys.Env, std.sys.P
 }
 
 /// What `run` prints for `input`.
-fn blood(hook: Hook, env: Env, input: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, crew.readgate.Inspect } fails { std.Malformed } {
+fn blood(hook: Hook, env: Env, input: str) -> str needs { std.sys.Fs, std.sys.Random, std.os.Libc, crew.readgate.Inspect } fails { std.Malformed } {
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text(input)
         assert run(hook, env) == 0

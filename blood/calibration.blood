@@ -420,7 +420,7 @@ fn report(path: str) -> Option<Vec<crew.junit.Case>> needs { std.sys.Fs } {
 
 /// Returns why the entry is not proven, or "" when it is.
 fn calibrate(entry: Entry, i: u64, mut tree: Tree, probe: Probe, r: Runner, watcher: std.sys.SignalWatcher) -> str
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
 fails { std.sys.IoError, crew.onboard_record.Failed } {
     if tree.keep { return "command cleanup unproven" }
     write_probe(tree.root, probe)?

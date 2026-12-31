@@ -35,7 +35,7 @@ pub fn environment() -> Env needs { std.sys.Env } {
 }
 
 /// Runs one hook over standard input. It prints one JSON line or nothing, and always exits 0.
-pub fn run(hook: Hook, env: Env) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, crew.readgate.Inspect } {
+pub fn run(hook: Hook, env: Env) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.os.Libc, crew.readgate.Inspect } {
     let wanted = if hook is .Readgate { (env.state.clone() ?? "") != "" } else { (env.fff.clone() ?? "") == "1" }
     if !wanted { return 0 }
     let input = read_input()
@@ -63,7 +63,7 @@ fn read_input() -> Option<str> needs { std.sys.Stdio } {
 }
 
 /// The line a wanted hook prints for `input`.
-pub fn decide(hook: Hook, env: Env, input: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, crew.readgate.Inspect } {
+pub fn decide(hook: Hook, env: Env, input: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.os.Libc, crew.readgate.Inspect } {
     match hook {
         .Fff => fff(input),
         .Readgate => readgate(env, input),

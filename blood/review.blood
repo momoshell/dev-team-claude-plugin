@@ -1007,7 +1007,7 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, 
 /// call is it: the process ends only once every turn is over.
 fn send(mut lane: crew.lean_turn.Lane, move ready: Vec<Pending>, stop: std.sync.Shared<std.sync.Atomic<bool>>, listening: bool, after: u64, ends: bool) -> Vec<Seen>
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
-fails { std.sys.IoError, crew.lean_turn.Unseated } {
+fails { std.sys.IoError } {
     let count = 0u64
     for one in ready { count += one.requests.len() }
     let results: Vec<Took> = []
@@ -1095,7 +1095,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
 /// needs the lead waits until the other's first turn is in, and is not asked about once that one stopped.
 pub fn pair(mut lane: crew.lean_turn.Lane, mut ledger: crew.lead.Ledger, mut s: Reviews, checkout: crew.publish.Checkout, move first: Input, move second: Input, stop: std.sync.Shared<std.sync.Atomic<bool>>, listening: bool) -> (Seen, Seen)
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
-fails { std.sys.IoError, crew.lean_turn.Unseated } {
+fails { std.sys.IoError } {
     let late_first = !first.free && (s.reviewer.passed != s.checked || builder_answered(first.answers)) && ledger.bound("reviewer").spent()
     let late_second = !first.free && (s.tech.passed != s.checked || builder_answered(first.answers)) && ledger.bound("tech-lead").spent()
     let ready: Vec<Pending> = []

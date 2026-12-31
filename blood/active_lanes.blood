@@ -102,7 +102,7 @@ fn prelaunch(rows: Vec<std.json.Value>) -> bool {
 
 /// The registered worktrees of the repository, or nothing when Git cannot list them whole.
 fn worktrees(common_dir: str, git: crew.start_host.Git) -> Vec<str>
-needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } fails { Refused } {
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { Refused } {
     let run = crew.start_host.git(git, ["--git-dir=$common_dir", "worktree", "list", "--porcelain", "-z"].to_vec())
     let text = if run.status == 0 { run.stdout.clone() } else { "" }
     let end = "\u{0}\u{0}"
@@ -157,7 +157,7 @@ fn own_journal(dir: str) -> bool needs { std.sys.Fs } fails { Refused } {
 }
 
 fn count(crew_root: str, common_dir: str, exclude: str, git: crew.start_host.Git) -> u64
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo }
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, crew.run_pid.ProbeIo }
 fails { Refused } {
     let count: u64 = 0
     let registered: Option<Vec<str>> = .None
@@ -251,7 +251,7 @@ fails { Refused } {
 /// Takes the project's lock and counts. `.None` when the project has no cap; otherwise the lock,
 /// which the caller gives to `unlock` once its slot is reserved.
 pub fn admit(crew_root: str, common_dir: str, limit: Option<u64>, budgets: Budgets, git: crew.start_host.Git, exclude: str = "") -> Option<i32>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.os.Libc, crew.run_pid.ProbeIo }
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.os.Libc, crew.run_pid.ProbeIo }
 fails { Refused } {
     let .Some(cap) = limit else { return .None }
     let deadline = std.sys.Clock.now() + budgets.admit_ns

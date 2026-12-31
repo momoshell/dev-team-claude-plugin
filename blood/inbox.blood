@@ -1136,7 +1136,7 @@ fn local_env(env: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Stdio, std.
 }
 
 /// The environment `crew inbox` gives its `claude`.
-fn claude_env() -> Vec<str> needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn claude_env() -> Vec<str> needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     let env: Vec<str> = []
     for (key, value) in std.sys.Env.vars() {
         env.push("$key=$value")

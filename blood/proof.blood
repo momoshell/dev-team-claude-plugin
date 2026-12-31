@@ -1416,7 +1416,7 @@ pub fn measured_on(cache: Vec<Evidence>, base: str) -> bool {
 /// The entries with a `build` that claim a test of `input` with no reusable result in `cache`: every
 /// entry with a `build` when that cannot be told.
 pub fn missing_builds(input: Input, timeout_ms: u64, cache: Vec<Evidence>) -> Vec<u64>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let out: Vec<u64> = []
     try {
         let found = config(input.spec)?

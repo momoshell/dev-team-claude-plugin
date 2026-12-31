@@ -23,7 +23,7 @@ printf '<testsuite><testcase name="t"><failure/></testcase></testsuite>' > "$1"
 exit 1
 "#
 
-fn git(repo: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, std.sys.Nonzero } {
+fn git(repo: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let command = std.sys.command("git")
     for arg in ["-c", "user.name=t", "-c", "user.email=t@example.invalid"] { std.sys.arg(mut command, arg.clone()) }
     for arg in args { std.sys.arg(mut command, arg.clone()) }
@@ -33,7 +33,7 @@ fn git(repo: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.s
 }
 
 /// A repository of one commit whose `setup.sh` is `setup`; its head and tree.
-fn repository(repo: str, setup: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.sys.Nonzero } {
+fn repository(repo: str, setup: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     std.sys.Fs.make_dir_all(repo)?
     let _ = git(repo, ["init", "-q"].to_vec())?
     std.sys.Fs.write("$repo/.gitignore", std.bytes.of_str("/cache/\n"))?

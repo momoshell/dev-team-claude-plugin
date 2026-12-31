@@ -1,7 +1,7 @@
 namespace crew.finish
 
 /// Builds `crew` and runs one group of `testdata/finish-world.mjs`.
-fn world(group: str) needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+fn world(group: str) needs { std.sys.Host } fails { std.sys.IoError } {
     let dir = std.test.TempDir.new()?
     defer std.test.TempDir.close(move dir) ?? ()
     let root = std.test.TempDir.path(dir).clone()

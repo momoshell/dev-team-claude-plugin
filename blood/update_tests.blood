@@ -54,7 +54,7 @@ fn host_of(root: str, budgets: Budgets) -> Host needs { std.sys.Env } {
 }
 
 fn crew_run(root: str, verb: str, args: Vec<str>) -> Out
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, crew.run_died.WriteIo } fails { std.sys.IoError, std.Malformed } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, crew.run_died.WriteIo } fails { std.Malformed } {
     ran_as(host_of(root, Budgets {}), verb, args)?
 }
 

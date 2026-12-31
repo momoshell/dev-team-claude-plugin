@@ -189,7 +189,7 @@ fn holds(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
 
 /// Writes the saved test into `tree` and runs it by the first proof entry that matches its file.
 fn one(mut tree: crew.calibration.Tree, repro: std.json.Value, task_dir: str, retained: bool, project: std.json.Value, report: str, script: str, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher, mut rows: Vec<std.json.Value>) -> std.json.Value
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
 fails { std.sys.IoError } {
     let file = text(repro, "file")
     let title = text(repro, "title")
@@ -513,7 +513,7 @@ struct Worked {
 
 /// Runs the checks at `which` that this checkout claims, until none is left or it is lost.
 fn batch(mut scratch: Scratch, checks: Vec<std.json.Value>, which: Vec<u64>, side: str, tree_id: str, project: std.json.Value, task_dir: str, script: str, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher, queue: std.sync.Shared<std.sync.Mutex<Queue>>, drained: std.sync.Shared<std.sync.Atomic<bool>>, last: bool, mut rows: Vec<std.json.Value>) -> Worked
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let out = Worked {}
     loop {
         if scratch.trees.len() == 0 || scratch.trees[0].stopped || !untouched(queue, r, watcher) { break }

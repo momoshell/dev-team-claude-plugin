@@ -102,7 +102,7 @@ fn node(env: Vec<str>, args: Vec<str>) -> std.sys.Output needs { std.sys.Process
     std.sys.Process.run_status(cmd)?
 }
 
-fn setup(env: Vec<str>) -> crew.inbox.Setup needs { std.sys.Clock } {
+fn setup(env: Vec<str>) -> crew.inbox.Setup {
     let home = ""
     for pair in env {
         if pair.starts_with("HOME=") { home = pair[5..pair.len()].clone() }

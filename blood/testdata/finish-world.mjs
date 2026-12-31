@@ -10,11 +10,13 @@ import { createHash } from 'node:crypto'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { projectHash } from '../../crew/onboard.mjs'
+import { auditScratch, owned, tidy } from './world-processes.mjs'
 
 const binary = resolve(process.argv[2])
 const scratch = realpathSync(process.argv[3])
 const group = process.argv[4]
 const gate = process.argv[5] && resolve(process.argv[5])
+process.on('exit', () => auditScratch(scratch))
 // Node's `finish --accept` whose decision row cannot be appended, as the gate's `accept-undecided` is.
 const UNDECIDED = `import(${JSON.stringify(new URL('../../crew/finish.mjs', import.meta.url).href)}).then(async (m) => { const fs = require('node:fs'); process.exitCode = await m.main(process.argv.slice(2), { appendFileSync: (path, text, options) => { if (String(text).includes('"event":"finish-decision"')) throw Object.assign(new Error('EIO'), { code: 'EIO' }); fs.appendFileSync(path, text, options) } }) })`
 const repo = fileURLToPath(new URL('../../', import.meta.url))
@@ -779,7 +781,7 @@ if (group === 'report') {
     mkdirSync(join(dir, 'planner'), { recursive: true })
     mkdirSync(join(dir, 'reviewer'), { recursive: true })
     // Started through a parent that exits, so the group is gone as soon as it is signalled.
-    const spawned = spawnSync(process.execPath, ['-e', `const child = require('node:child_process').spawn('sh', ['-c', 'sleep 60; true', 'pgid=' + process.argv[1]], { detached: true, stdio: 'ignore' }); console.log(child.pid); child.unref()`, file], { encoding: 'utf8' })
+    const spawned = spawnSync(process.execPath, ['-e', `const child = require('node:child_process').spawn('sh', ['-c', 'sleep 60; true', 'pgid=' + process.argv[1]], { detached: true, stdio: 'ignore' }); console.log(child.pid); child.unref()`, file], { cwd: w.root, encoding: 'utf8' })
     const pgid = Number(spawned.stdout)
     assert.ok(pgid > 1, spawned.stderr)
     seats.push(pgid)
@@ -796,7 +798,11 @@ if (group === 'report') {
     compare('stopped seats', { rows: [started, stop()], setup: orphan }, abandon(0, /abandoned/))
     for (const pgid of seats.slice(before)) process.kill(-pgid, 0)
   } finally {
-    for (const pgid of seats) try { process.kill(-pgid, 'SIGKILL') } catch {}
+    // A group is signalled only while its leader is still a process of this scratch folder.
+    tidy(() => {
+      const live = owned(scratch).map((one) => one.pid)
+      for (const pgid of seats.filter((pid) => live.includes(pid))) try { process.kill(-pgid, 'SIGKILL') } catch {}
+    })
   }
   compare('hash only', { rows: [stop()], spec: { onboarded: 'hash' } }, abandon(0, /abandoned/))
   compare('after return', { rows: [started, ready, { event: 'finish-decision', choice: 'return' }, { event: 'stage-start', stage: 'triage' }, stop('lead-escalated')] }, [...abandon(0, /abandoned/), ...abandon(1, /finish-decided/)])

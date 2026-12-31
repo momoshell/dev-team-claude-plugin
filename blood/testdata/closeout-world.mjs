@@ -11,6 +11,7 @@ import { availableParallelism, tmpdir } from 'node:os'
 import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { auditScratch, exitOnStop, signalOwned, tidy } from './world-processes.mjs'
 
 let [binary, scratchArg, only] = process.argv.slice(2)
 // One build serves every case of one source tree.
@@ -27,6 +28,7 @@ if (binary === '-') {
 }
 mkdirSync(scratchArg, { recursive: true })
 const scratch = realpathSync(scratchArg)
+process.on('exit', () => auditScratch(scratch))
 const crew = resolve(dirname(fileURLToPath(import.meta.url)), '../../bin/crew.mjs')
 const home = join(scratch, 'home'), lane = 'one'
 const checkout = join(home, 'checkout'), tree = join(home, `dt-${lane}`)
@@ -217,7 +219,7 @@ const refused = () => chmodSync(join(home, '.crew'), 0o555)
 
 // Seats and processes this script starts, each reparented so that its exit is seen.
 const alive = (pid) => /^[^Z]/.test((spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout ?? '').trim())
-const end = (pid) => { const was = alive(pid); if (was) process.kill(pid, 'SIGKILL'); return was }
+const end = (pid) => { const was = alive(pid); if (was) signalOwned(scratch, [pid]); return was }
 const SPAWN = 'const c = require("node:child_process").spawn(process.argv[1], process.argv.slice(2), { detached: true, stdio: "ignore" }); console.log(c.pid); c.unref()'
 // A copy of Homebrew's Node finds its library only through this name, which other systems ignore.
 const LIBS = { ...env, DYLD_LIBRARY_PATH: resolve(dirname(process.execPath), '../lib') }
@@ -618,7 +620,7 @@ const cases = {
       mkdirSync(dirname(beside)); linkSync(program, beside)
       // One that ends, one that ignores TERM, one in a folder whose name only starts like the worktree's, one that
       // only stands in the worktree, and one that becomes a program outside it on TERM: KILL is not for that one.
-      const pids = [startNode(program, ''), startNode(program, DEAF), startNode(beside, ''), start('/bin/sleep', ['30'], tree),
+      const pids = [startNode(program, ''), startNode(program, DEAF), startNode(beside, ''), start(process.execPath, ['-e', 'setInterval(() => {}, 1000)', scratch], tree),
         startNode(program, 'process.on("SIGTERM", () => process.execve("/bin/sleep", ["sleep", "30"], process.env))')]
       return () => pids.map(end)
     }
@@ -710,10 +712,12 @@ async function all() {
   if (failed.length) { console.error(failed.join('\n')); process.exitCode = 1 }
 }
 
-if (!only) await all()
-else try {
+if (!only) {
+  exitOnStop()
+  await all()
+} else try {
   cases[only]()
 } finally {
-  for (const pid of owned) { try { process.kill(pid, 'SIGKILL') } catch {} }
+  tidy(() => signalOwned(scratch, owned))
   if (existsSync(join(home, '.crew'))) chmodSync(join(home, '.crew'), 0o755)
 }

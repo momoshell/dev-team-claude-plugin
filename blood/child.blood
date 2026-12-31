@@ -29,15 +29,32 @@ needs { std.sys.Signals, std.sys.Process } fails { std.sys.IoError } {
     if stopped || pending { end_now() }
 }
 
-/// Ends this process as a stop signal would have, and never goes on. Call it with no watcher open.
-pub fn end_now() needs { std.sys.Process } {
+/// Ends this process as a stop signal would have, and never goes on. Call it with no watcher open
+/// but those of a bound lane's owner: `Signals.Lane` then lets TERM through.
+pub fn end_now() needs { std.sys.Process, std.sys.Signals } {
+    try {
+        let probe = std.sys.Signals.open([std.sys.Signal.Quit].to_vec())?
+        ask_to_end(probe)
+        std.sys.Signals.close(move probe)?
+    } catch { std.sys.IoError { kind, .. } => { let _ = kind } }
+    kill_self("TERM")
+    // Still here: TERM is ignored.
+    std.sys.Process.exit(143)
+}
+
+fn ask_to_end(probe: view std.sys.SignalWatcher) needs { std.sys.Signals } {
+    try {
+        let _ = std.sys.Signals.wait(probe, .Some(END_PROBE_NS))?
+    } catch { std.sys.IoError { kind, .. } => { let _ = kind } }
+}
+
+/// Sends this process the signal `name`. Returns only if it was ignored.
+fn kill_self(name: str) needs { std.sys.Process } {
     let kill = std.sys.command("sh")
-    for arg in ["-c", "kill -TERM $$PPID"] { std.sys.arg(mut kill, arg.clone()) }
+    for arg in ["-c", "kill -$name $$PPID"] { std.sys.arg(mut kill, arg.clone()) }
     try {
         let _ = std.sys.Process.run_status(kill)?
     } catch { std.sys.IoError { .. } => std.sys.Process.exit(143) }
-    // Still here: TERM is ignored.
-    std.sys.Process.exit(143)
 }
 
 /// Waits for `child` to exit or for a signal on `watcher`, whichever comes first.
@@ -54,6 +71,9 @@ fails { std.sys.IoError } {
 /// The timeout no real wait asks for: `Signals.Piece` answers it with a signal no real wait of it
 /// could, so the code can tell that an owner holds the signals.
 const OWNER_PROBE_NS: u64 = 1
+
+/// As `OWNER_PROBE_NS`, for `end_now`: `Signals.Lane` answers it once the process may end.
+const END_PROBE_NS: u64 = 2
 
 /// Whether this code runs in a piece of an overlap, and if so whether it was told to end.
 @derive(Copy, std.Eq, std.Show)
@@ -84,6 +104,11 @@ pub fn ending() -> bool needs { std.sys.Signals } {
 /// Raises a flag of an overlap, which its pieces read through `Signals.Piece`.
 pub fn raise(flag: std.sync.Shared<std.sync.Atomic<bool>>) {
     std.sync.Shared.with<std.sync.Atomic<bool>, ()>(flag, |cell: std.sync.Atomic<bool>| { cell.store(true, .SeqCst) })
+}
+
+/// Lowers one that says whether something is under way.
+pub fn lower(flag: std.sync.Shared<std.sync.Atomic<bool>>) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(flag, |cell: std.sync.Atomic<bool>| { cell.store(false, .SeqCst) })
 }
 
 pub fn told(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
@@ -157,4 +182,163 @@ needs { std.sys.Signals } {
         }
     }
     heard
+}
+
+/// What the stop watchers of a bound lane share with the thread that hears for them.
+pub struct Held {
+    watchers: u64 = 0
+    /// Heard, and not yet taken by any watcher.
+    pending: Option<std.sys.Signal> = .None
+}
+
+/// The signals of a lane beside its board moves. To the lane they are what they are with no owner:
+/// each signal is taken by one watcher, and one that no open watcher is there to take ends the
+/// process. The one difference is that the process ends only after the board's `gh` is gone:
+/// `stop` tells the board to end it and `busy` says a move is under way.
+pub layer std.sys.Signals.Lane(held: std.sync.Shared<std.sync.Mutex<Held>>, stop: std.sync.Shared<std.sync.Atomic<bool>>, busy: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Signals needs { std.sys.Signals, std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
+    fn open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } {
+        let watcher = std.sys.Signals.open(signals)?
+        std.sync.Shared.with_mutex<Held, ()>(held, |mut h: Held| {
+            // A signal that came before this watcher ends the process before anything is started under it.
+            if h.watchers == 0 {
+                let _ = hear_one(mut h, watcher, stop)
+                end_untaken(mut h, stop, busy)
+            }
+            h.watchers += 1
+        })
+        watcher
+    }
+    fn close(move watcher: std.sys.SignalWatcher) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Held, ()>(held, |mut h: Held| {
+            if h.watchers == 1 { let _ = hear_one(mut h, watcher, stop) }
+        })
+        // A watcher that will not close is spent all the same: left counted, it would keep a signal
+        // already read from ever ending the process.
+        defer std.sync.Shared.with_mutex<Held, ()>(held, |mut h: Held| {
+            h.watchers -= 1
+            end_untaken(mut h, stop, busy)
+        })
+        std.sys.Signals.close(move watcher)?
+    }
+    fn poll_fd(watcher: view std.sys.SignalWatcher) -> Option<std.os.BorrowedFd> {
+        std.sys.Signals.poll_fd(watcher)
+    }
+    fn try_recv(watcher: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let (read, taken) = take(held, watcher, stop)
+        if !read { fail std.sys.io(std.sys.IoKind.Invalid, "signal watcher") }
+        taken
+    }
+    fn wait(watcher: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        // `piece` asks: the lane's thread has no owner.
+        if timeout_ns == .Some(OWNER_PROBE_NS) { return .None }
+        if timeout_ns == .Some(END_PROBE_NS) {
+            quiet(stop, busy)
+            unblock(.Term)
+            return .None
+        }
+        let left = timeout_ns ?? 18446744073709551615
+        loop {
+            let (read, taken) = take(held, watcher, stop)
+            if !read { fail std.sys.io(std.sys.IoKind.Invalid, "signal watcher") }
+            if taken.is_some() || left == 0 { return taken }
+            let step = if left < 25000000 { left } else { 25000000u64 }
+            std.sys.Clock.sleep(std.time.nanos(step))
+            left -= step
+        }
+        .None
+    }
+}
+
+/// Reads the real signal, unless one is already waiting to be taken. `false` when the watcher cannot
+/// be read, which takes no signal.
+fn hear_one(mut held: Held, watcher: std.sys.SignalWatcher, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool
+needs { std.sys.Signals } {
+    if held.pending.is_some() { return true }
+    try {
+        if std.sys.Signals.wait(watcher, .Some(0))? is .Some(signal) {
+            held.pending = .Some(signal)
+            raise(stop)
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Takes the waiting signal for `watcher`, and says whether it could be read.
+fn take(held: std.sync.Shared<std.sync.Mutex<Held>>, watcher: std.sys.SignalWatcher, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> (bool, Option<std.sys.Signal>)
+needs { std.sys.Signals } {
+    std.sync.Shared.with_mutex<Held, (bool, Option<std.sys.Signal>)>(held, |mut h: Held| -> (bool, Option<std.sys.Signal>) {
+        let read = hear_one(mut h, watcher, stop)
+        let taken = h.pending
+        h.pending = .None
+        (read, taken)
+    })
+}
+
+/// Ends the process on a waiting signal that no watcher is open to take, as its default action would.
+/// The caller holds the lock, so no watcher opens meanwhile. Returns if the signal is ignored.
+fn end_untaken(mut held: Held, stop: std.sync.Shared<std.sync.Atomic<bool>>, busy: std.sync.Shared<std.sync.Atomic<bool>>)
+needs { std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
+    if held.watchers != 0 { return }
+    let .Some(signal) = held.pending else { return }
+    held.pending = .None
+    quiet(stop, busy)
+    unblock(signal)
+    kill_self(match signal {
+        .Int => "INT",
+        .Hup => "HUP",
+        .Quit => "QUIT",
+        _ => "TERM",
+    })
+}
+
+/// How long a stop waits for the board move under way to end its `gh`.
+const QUIET_MS: u64 = 10000
+
+/// Tells the board to stop and waits for the move under way, if any, to be over.
+fn quiet(stop: std.sync.Shared<std.sync.Atomic<bool>>, busy: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Clock } {
+    raise(stop)
+    let waited = 0u64
+    while told(busy) && waited < QUIET_MS {
+        std.sys.Clock.sleep(std.time.nanos(10000000))
+        waited += 10
+    }
+}
+
+/// Lets `signal` through on this thread, which an open watcher holds back.
+fn unblock(signal: std.sys.Signal) needs { std.sys.ProcSys } {
+    let number: u64 = match signal {
+        .Hup => 1,
+        .Int => 2,
+        .Quit => 3,
+        _ => 15,
+    }
+    let set = std.sys.SigSet { words: [0; 16] }
+    set.words[0] = 1u64 << (number - 1)
+    let was = std.sys.SigSet { words: [0; 16] }
+    let _ = std.sys.ProcSys.sigmask(std.os.SIG_UNBLOCK, mut set, mut was)
+}
+
+/// Hears the stop signals for a lane under `Signals.Lane` until `over`, and ends the process on one
+/// that no watcher of the lane is open to take. It first says on `listens` whether it can: with no
+/// watcher it hears nothing and returns.
+pub fn hear_for_lane(held: std.sync.Shared<std.sync.Mutex<Held>>, stop: std.sync.Shared<std.sync.Atomic<bool>>, busy: std.sync.Shared<std.sync.Atomic<bool>>, over: std.sync.Shared<std.sync.Atomic<bool>>, listens: std.sync.Channel<bool>)
+needs { std.sys.Signals, std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
+    try {
+        let watcher = stop_signals()?
+        let _ = listens.try_send(true)
+        while !told(over) {
+            std.sync.Shared.with_mutex<Held, ()>(held, |mut h: Held| {
+                let _ = hear_one(mut h, watcher, stop)
+                end_untaken(mut h, stop, busy)
+            })
+            std.sys.Clock.sleep(std.time.nanos(25000000))
+        }
+        std.sys.Signals.close(move watcher)?
+    } catch {
+        // After `true` this is the close of a watcher that is done with, and the send finds no room.
+        std.sys.IoError { kind, .. } => {
+            let _ = kind
+            let _ = listens.try_send(false)
+        },
+    }
 }

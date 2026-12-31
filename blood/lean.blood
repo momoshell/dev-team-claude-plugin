@@ -930,7 +930,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
 
 /// The steps while a checkout can be held, under this thread's owner of the stop signals: a stop
 /// ends the process only after the checkouts are gone, between two steps too.
-fn owned(mut run: Run, start: crew.r#loop.State, invocation: crew.continuation.Invocation) -> Went
+fn owned(mut run: Run, start: crew.r#loop.State, invocation: crew.continuation.Invocation, moves: std.sync.Channel<str>) -> Went
 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks, crew.run_pid.ProbeIo, crew.onboard_record.Publish }
 fails { std.sys.IoError } {
     let owner = crew.child.stop_signals()?
@@ -943,7 +943,7 @@ fails { std.sys.IoError } {
             try {
                 let state = start
                 loop {
-                    match advance(mut run, state, invocation)? {
+                    match advance(mut run, state, invocation, moves)? {
                         .On { state: next } => {
                             state = next
                             if crew.child.ending() || !may_hold(run, state.at) { break .On { state } }
@@ -989,12 +989,12 @@ fails { std.sys.IoError } {
 
 /// The events of the step at `stage`: two when both of a judge lane's reviews, or the suite and the
 /// review, run side by side.
-fn stepped(mut run: Run, stage: crew.r#loop.Stage) -> Vec<crew.r#loop.Event>
+fn stepped(mut run: Run, stage: crew.r#loop.Stage, moves: std.sync.Channel<str>) -> Vec<crew.r#loop.Event>
 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks, crew.run_pid.ProbeIo, crew.onboard_record.Publish }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
     if stage == .Review && paired(run) { return both_reviews(mut run)? }
     if stage == .Suite && side_by_side(run) { return suite_beside_review(mut run)? }
-    [handle(mut run, stage)?].to_vec()
+    [handle(mut run, stage, moves)?].to_vec()
 }
 
 fn build(mut run: Run) -> crew.r#loop.Event
@@ -2870,7 +2870,7 @@ fn publication_evidence(run: Run) -> Vec<(str, std.json.Value)> {
     out
 }
 
-fn publish(mut run: Run) -> crew.r#loop.Event
+fn publish(mut run: Run, moves: std.sync.Channel<str>) -> crew.r#loop.Event
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
 {
     if run.sha.is_empty() { return failed(.PushFailed) }
@@ -2924,7 +2924,10 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
             for (key, value) in crew.publish.take_credit(run.checkout) { opened.push((key.clone(), value.clone())) }
             crew.lean_turn.row(mut run.lane, "stage-end", .Some("publish"), [("outcome", object(opened))].to_vec())
             run.ended = true
+            let unwritten = run.lane.unwritten
             crew.lean_turn.row(mut run.lane, "pr", .None, fields)
+            // Only a recorded PR moves the card, and the CI wait does not wait for the move.
+            if run.lane.unwritten == unwritten && !republishing(run.lane.spec) { queue(moves, "review") }
             if crew.lane_core.text(run.lane.spec, "wave") is .Some(wave) {
                 if crew.publish.apply_wave_label(run.checkout, pr, wave) is .Some(found) {
                     let fields = found.clone()
@@ -3031,7 +3034,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     fetch(mut run)
 }
 
-fn handle(mut run: Run, stage: crew.r#loop.Stage) -> crew.r#loop.Event
+fn handle(mut run: Run, stage: crew.r#loop.Stage, moves: std.sync.Channel<str>) -> crew.r#loop.Event
 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks, crew.run_pid.ProbeIo, crew.onboard_record.Publish }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
     match stage {
@@ -3049,7 +3052,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         .Review => review(mut run, "reviewer")?,
         .SecondReview => review(mut run, "tech-lead")?,
         .Commit => commit(mut run)?,
-        .Publish => publish(mut run),
+        .Publish => publish(mut run, moves),
         .Ci => ci(mut run),
         .Proof => proof(mut run)?,
         .OutwardCheck => outward(mut run)?,
@@ -3350,7 +3353,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
 }
 
 /// One step of the run: the stage at `start`, or the pause taken ahead of it.
-fn advance(mut run: Run, start: crew.r#loop.State, invocation: crew.continuation.Invocation) -> Went
+fn advance(mut run: Run, start: crew.r#loop.State, invocation: crew.continuation.Invocation, moves: std.sync.Channel<str>) -> Went
 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, crew.run_pid.ProbeIo, crew.onboard_record.Publish, std.tasks.Tasks }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let rows = if republishing(run.lane.spec) { crew.r#loop.republish_table() } else if handed(run.lane.spec) { crew.r#loop.finish_table() } else { crew.r#loop.table() }
@@ -3366,7 +3369,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let pair = state.at == .Review && paired(run)
     if pair || state.at == .Suite && side_by_side(run) {
         // Either overlap ends the process on a stop, so a warmed checkout needs an owner above it.
-        let events = stepped(mut run, state.at)?
+        let events = stepped(mut run, state.at, moves)?
         // A step a stop cut short has no verdict: the owner above ends the process.
         if crew.child.ending() { return .Ended { reason: .Some("cancelled") } }
         // A recorded PR leaves only the CI wait, so a request no longer applies.
@@ -3406,7 +3409,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let event = if on_base {
         crew.r#loop.Event.Passed
     } else {
-        handle(mut run, state.at)?
+        handle(mut run, state.at, moves)?
     }
     if crew.child.ending() { return .Ended { reason: .Some("cancelled") } }
     if state.at == .Rebase { run.carried = false }
@@ -3426,12 +3429,12 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
 
 /// Runs the lane from `start` to its ending: `.None` with an open PR, else the stop reason. A pause
 /// request on `invocation` is taken before a stage.
-fn drive(mut run: Run, start: crew.r#loop.State, invocation: crew.continuation.Invocation) -> Option<str>
+fn drive(mut run: Run, start: crew.r#loop.State, invocation: crew.continuation.Invocation, moves: std.sync.Channel<str>) -> Option<str>
 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, crew.run_pid.ProbeIo, crew.onboard_record.Publish, std.tasks.Tasks }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let state = start
     loop {
-        let went = if may_hold(run, state.at) { owned(mut run, state, invocation)? } else { advance(mut run, state, invocation)? }
+        let went = if may_hold(run, state.at) { owned(mut run, state, invocation, moves)? } else { advance(mut run, state, invocation, moves)? }
         match went {
             .On { state: next } => { state = next },
             .Ended { reason } => { return reason },
@@ -3494,8 +3497,9 @@ fn seats(lane: crew.lean_turn.Lane) -> crew.lead.Ledger needs { std.sys.Fs } fai
     ledger
 }
 
-/// The one verdict row of a stopped run, with the checkpoint of its worktree.
-fn verdict(mut lane: crew.lean_turn.Lane, reason: str, observation: std.json.Value, stage: Option<str>)
+/// The one verdict row of a stopped run, with the checkpoint of its worktree. Returns whether it was
+/// written.
+fn verdict(mut lane: crew.lean_turn.Lane, reason: str, observation: std.json.Value, stage: Option<str>) -> bool
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals } {
     let captured = crew.checkpoint.capture(lane.id, text(lane.spec, "cwd"), lane.task_dir, crew.checkpoint.GIT_MS)
     let fields: Vec<(str, std.json.Value)> = [("status", string("stopped")), ("reason", string(reason)), ("observation", observation.clone())].to_vec()
@@ -3505,16 +3509,18 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, 
         fields.push(("checkpoint", std.json.Value.Null))
         fields.push(("checkpointReason", string(captured.reason)))
     }
+    let unwritten = lane.unwritten
     crew.lean_turn.row(mut lane, "verdict", stage, fields)
+    lane.unwritten == unwritten
 }
 
 /// The one verdict row of a lane refused before any seat ran, when the spec names its lane and task
-/// directory.
-fn refused_row(spec: std.json.Value, reason: str, why: str)
+/// directory. Returns whether it was written.
+fn refused_row(spec: std.json.Value, reason: str, why: str) -> bool
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals } {
     let id = text(spec, "id")
     let task_dir = text(spec, "taskDir")
-    if id.is_empty() || task_dir.is_empty() { return }
+    if id.is_empty() || task_dir.is_empty() { return false }
     let lane = crew.lean_turn.Lane { spec: spec.clone(), root: "", id: id.clone(), cwd: "", task_dir: task_dir.clone(), tier: "", journal: "$task_dir/journal.jsonl" }
     verdict(mut lane, reason, crew.record_json.object([("message", string(why))].to_vec()), .None)
 }
@@ -3565,12 +3571,241 @@ fails { std.sys.IoError } {
     if reason.is_some() { 1 } else { 0 }
 }
 
-fn refused(spec: std.json.Value, reason: str, why: str) -> u8
-needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+/// How a run of a spec ended, for `ended` to say once the board moves are over.
+struct Ending {
+    lane: crew.lean_turn.Lane
+    reason: Option<str>
+    pr: str = ""
+    head: str = ""
+}
+
+/// Queues one of the run's board moves. The queue has no bound, so the lane never waits for it.
+fn queue(moves: std.sync.Channel<str>, event: str) {
+    let _ = moves.try_send(event.clone())
+}
+
+fn refused(spec: std.json.Value, reason: str, why: str, moves: std.sync.Channel<str>) -> Ending
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals } {
+    if refused_row(spec, reason, why) { queue(moves, "stopped") }
+    Ending { lane: lane_of(spec, ""), reason: .Some(reason.clone()) }
+}
+
+/// Makes the queued board moves one after another until the queue is closed, and returns their
+/// lines. None starts after a stop signal, and `busy` is up while one may have a `gh`.
+fn board_moves(spec: std.json.Value, task_dir: str, moves: std.sync.Channel<str>, busy: std.sync.Shared<std.sync.Atomic<bool>>) -> Vec<str>
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let lines: Vec<str> = []
+    loop {
+        let event: Option<str> = try { .Some(moves.recv()?) } catch { std.sync.ChannelClosed => .None }
+        let .Some(next) = event else { break }
+        // Up before the stop is read: whoever stops the board either is seen here or sees this move.
+        crew.child.raise(busy)
+        if !crew.child.ending() {
+            if crew.board.move_board(next, spec, task_dir) is .Some(line) { lines.push("crew: $line\n") }
+        }
+        crew.child.lower(busy)
+    }
+    lines
+}
+
+/// `ran` with the lane's board moves made beside it, all of them over when this returns. An owner of
+/// the stop signals holds them back for the whole run, so that a stop also ends the `gh` of a move.
+/// The lane runs under `Signals.Lane`, so a stop ends it where it would with no board.
+fn boarded(spec: std.json.Value, root: str) -> Ending
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, crew.run_pid.ProbeIo, crew.onboard_record.Publish, std.tasks.Tasks }
 fails { std.sys.IoError } {
-    refused_row(spec, reason, why)
-    let lane = lane_of(spec, "")
-    ended(mut lane, .Some(reason.clone()), "")?
+    let moves: std.sync.Channel<str> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move moves)
+    // A rebase only republishes, so it has no `started`. Node's truthiness: the spec is not yet validated.
+    if !crew.published_points.truthy(crew.record_json.get(at(spec, "finish"), "republish")) { queue(moves, "started") }
+    if !crew.board.has_moves(spec) { return ran(spec, root, moves) }
+    // Without an owner of the signals, or a listener for what it holds back, the lane runs as it does
+    // with no board, and its moves are made once it is over.
+    let owned: Option<std.sys.SignalWatcher> = try { .Some(crew.child.stop_signals()?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(owner) = owned else { return then_moves(spec, root, moves) }
+    let environ = std.sys.Env.snapshot()
+    // A move asks for no host name, so one that cannot be read changes nothing.
+    let host: Option<str> = try { .Some(std.sys.Env.hostname()?) } catch { std.sys.IoError { .. } => .None }
+    let task_dir = text(spec, "taskDir")
+    let held = std.sync.Shared.new_mutex<crew.child.Held>(crew.child.Held {})
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    let busy = std.sync.Shared.new_atomic<bool>(false)
+    let never = std.sync.Shared.new_atomic<bool>(false)
+    let over = std.sync.Shared.new_atomic<bool>(false)
+    // Whether the listener has a watcher: nothing runs under the owner until it says.
+    let listens: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move listens)
+    let beside: Option<(Ending, Vec<str>)> = scope {
+        let listening = fork { crew.child.hear_for_lane(held, stop, busy, over, listens) }
+        let heard = try { listens.recv()? } catch { std.sync.ChannelClosed => false }
+        let done: Option<(Ending, Vec<str>)> = .None
+        if heard {
+            let moving = fork { provide { std.sys.Env.Copied(environ.clone(), host ?? ""), std.sys.Signals.Piece(stop, never) } { board_moves(spec, task_dir, moves, busy) } }
+            let end = provide { std.sys.Signals.Lane(held, stop, busy) } { ran(spec, root, moves) }
+            std.sync.Channel.close(moves)
+            // The listener outlives the last move, which still has to hear a stop.
+            done = .Some((end, std.tasks.Task.join_ok(move moving)))
+            crew.child.raise(over)
+        }
+        std.tasks.Task.join_ok(move listening)
+        done
+    }
+    std.sync.Shared.release_mutex(move held)
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_atomic(move busy)
+    std.sync.Shared.release_atomic(move never)
+    std.sync.Shared.release_atomic(move over)
+    // A signal nobody has read is delivered here and ends the process, as with no watcher open.
+    try {
+        std.sys.Signals.close(move owner)?
+    } catch {
+        // A watcher that will not close changes nothing.
+        std.sys.IoError { kind, .. } => { let _ = kind },
+    }
+    let .Some((end, lines)) = beside else { return then_moves(spec, root, moves) }
+    say(lines)
+    end
+}
+
+/// Writes the lines of the run's board moves, once they are all over.
+fn say(lines: Vec<str>) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } {
+    for line in lines { let _ = crew.board.put_from(line, 0, false, true) }
+}
+
+/// `ran`, then its board moves on this thread.
+fn then_moves(spec: std.json.Value, root: str, moves: std.sync.Channel<str>) -> Ending
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, crew.run_pid.ProbeIo, crew.onboard_record.Publish, std.tasks.Tasks } {
+    let end = ran(spec, root, moves)
+    std.sync.Channel.close(moves)
+    // Nothing else makes a move here, so nobody waits on this flag.
+    let busy = std.sync.Shared.new_atomic<bool>(false)
+    say(board_moves(spec, text(spec, "taskDir"), moves, busy))
+    std.sync.Shared.release_atomic(move busy)
+    end
+}
+
+/// Runs the lane of a spec that was read, queuing its board moves on `moves`.
+fn ran(spec: std.json.Value, root: str, moves: std.sync.Channel<str>) -> Ending
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, crew.run_pid.ProbeIo, crew.onboard_record.Publish, std.tasks.Tasks } {
+    if (refusal(spec).is_none() || text(spec, "shape") == "finish") && stale(spec) is .Some((reason, why)) {
+        std.sys.Stdio.eprintln("crew lean: $why")
+        return refused(spec, reason, why, moves)
+    }
+    if refusal(spec) is .Some(why) {
+        std.sys.Stdio.eprintln("crew lean: $why")
+        let shaped = ["standard", "finish"].to_vec().contains(text(spec, "shape")) && (text(spec, "shape") == "finish" || !crew.seat_value.has(spec, "finish"))
+        return refused(spec, if shaped { "invalid-input" } else { "unsupported-shape" }, why, moves)
+    }
+    let task_dir = text(spec, "taskDir")
+    let lane = lane_of(spec, root)
+    let ledger = crew.lead.Ledger {}
+    try {
+        ledger = seats(lane)?
+    } catch {
+        crew.lean_turn.Unseated { why } => {
+            std.sys.Stdio.eprintln("crew lean: $why")
+            return refused(spec, "seat-unmeasured", why, moves)
+        },
+    }
+    let resuming = crew.seat_value.has(spec, "resume")
+    let checkout = crew.publish.Checkout { cwd: text(spec, "cwd"), task_dir: task_dir.clone(), branch: text(spec, "branch"), base: text(spec, "base"), explicit_base: resuming, generated: if at(spec, "finish").is_null() { .Null } else { at(spec, "generated") } }
+    let run = Run { lane, checkout, feedback: [], asked: [], ledger }
+    let finishing = text(spec, "shape") == "finish"
+    let state = crew.r#loop.start(run.lane.tier)
+    // A planning return starts at the plan on every tier.
+    if !planning_of(spec).is_null() { state.at = .Plan }
+    if handed(spec) {
+        state.at = .BaseFetch
+        state.tier = .Build
+    }
+    if republishing(spec) {
+        state.at = .BaseFetch
+        state.tier = if run.lane.tier == "judge" { .Judge } else { .Build }
+    }
+    seeded(mut run)
+    let before: Option<crew.continuation.Checkout> = .None
+    if resuming {
+        try {
+            let (record, held) = resumed(run.lane)?
+            state = record.state
+            before = .Some(record.checkout.clone())
+            run = goes_on(run, move held)
+        } catch {
+            crew.continuation.Refused { why, node } => {
+                std.sys.Stdio.eprintln("crew lean: $why")
+                // No verdict for Node's record: its `crew finish` resumes only a lane whose last stop is `paused`.
+                if node {
+                    return Ending { lane: lane_of(spec, ""), reason: .Some("invalid-input") }
+                }
+                return refused(spec, "invalid-input", why, moves)
+            },
+        }
+    }
+    // A resumed run keeps its run id and seats: they were written once.
+    if !resuming && !finishing { opened(mut run.lane) }
+    let invocation = crew.continuation.open(task_dir)
+    defer crew.continuation.close(invocation)
+    // Before any live work: a checkout that changed keeps its edits, and the lane stays paused.
+    if before is .Some(paused) {
+        if crew.continuation.drift(run.lane.cwd, paused, run.checkout.command_ms) is .Some(found) {
+            let record = text(at(spec, "resume"), "continuation")
+            let seen = paused_at(run, boundary(run, state.at) ?? stage_name(run, state.at), record[task_dir.len() + 1..record.len()].clone())
+            seen.push(("changed", listed(found.changed)))
+            if found.unreadable is .Some(named) { seen.push(("unreadable", listed(named))) }
+            std.sys.Stdio.eprintln("crew lean: ${crew.continuation.described(found, paused)}")
+            crew.continuation.close(invocation)
+            let stage = run.lane.ended.clone()
+            verdict(mut run.lane, "paused", object(seen), stage)
+            return Ending { lane: run.lane, reason: .Some("paused") }
+        }
+        // A base that moved while the lane was paused is taken in before anything is published.
+        let fetched = crew.publish.fetch(run.checkout)
+        if state.at == .Rebase || state.at == .Recheck || state.at == .Publish {
+            let current = fetched && (state.at == .Rebase || crew.publish.holds_base(run.checkout))
+            if !current {
+                state.at = .Fetch
+                // A lock-only commit is no longer on its base either. The suite ran on the commit before
+                // it, so the next recheck starts there.
+                run.carried = false
+                if !run.lock_from.is_empty() {
+                    run.committed = run.lock_from.clone()
+                    run.lock_from = ""
+                }
+            }
+        } else if run.lock_only {
+            run.stale = !fetched || !crew.publish.holds_base(run.checkout)
+        }
+    }
+    // A stage that cannot go on still ends the run with one verdict.
+    let reason: Option<str> = try { drive(mut run, state, invocation, moves)? } catch {
+        std.sys.IoError { path, .. } => {
+            run.observation = crew.record_json.object([("detail", string("io error at '$path'"))].to_vec())
+            .Some("runner-threw")
+        },
+        crew.lean_turn.Unseated { why } => {
+            run.observation = crew.record_json.object([("detail", string(why))].to_vec())
+            .Some("runner-threw")
+        },
+    }
+    // Before the checkpoint, so a request made while it is taken is refused.
+    crew.continuation.close(invocation)
+    reason = drop_held(mut run, reason)
+    if reason is .None && handed(spec) {
+        try { ready(mut run)? } catch {
+            std.sys.IoError { path, .. } => {
+                run.observation = crew.record_json.object([("detail", string("io error at '$path'"))].to_vec())
+                reason = .Some("runner-threw")
+            },
+        }
+    }
+    if reason is .Some(why) {
+        // Node files a red base under the check that found it, whichever step ran it.
+        let found: Option<str> = if why == "base-red" { .Some("base-fast-check") } else if why == "paused" { run.lane.ended.clone() } else { run.lane.stage.clone() }
+        if verdict(mut run.lane, why, run.observation, found) && why != "paused" { queue(moves, "stopped") }
+    }
+    // A rebase that ends done names the head it pushed.
+    let head = if reason.is_none() && republishing(run.lane.spec) { run.published.clone() } else { "" }
+    Ending { lane: run.lane, reason, pr: run.pr.clone(), head: head.clone() }
 }
 
 /// `crew lean <spec.json>` with the crew checkout at `root`.
@@ -3591,126 +3826,8 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
             std.sys.Stdio.write_out(unread())?
             return 1
         }
-        if (refusal(spec).is_none() || text(spec, "shape") == "finish") && stale(spec) is .Some((reason, why)) {
-            std.sys.Stdio.eprintln("crew lean: $why")
-            return refused(spec, reason, why)?
-        }
-        if refusal(spec) is .Some(why) {
-            std.sys.Stdio.eprintln("crew lean: $why")
-            let shaped = ["standard", "finish"].to_vec().contains(text(spec, "shape")) && (text(spec, "shape") == "finish" || !crew.seat_value.has(spec, "finish"))
-            return refused(spec, if shaped { "invalid-input" } else { "unsupported-shape" }, why)?
-        }
-        let task_dir = text(spec, "taskDir")
-        let lane = lane_of(spec, root)
-        let ledger = crew.lead.Ledger {}
-        try {
-            ledger = seats(lane)?
-        } catch {
-            crew.lean_turn.Unseated { why } => {
-                std.sys.Stdio.eprintln("crew lean: $why")
-                return refused(spec, "seat-unmeasured", why)?
-            },
-        }
-        let resuming = crew.seat_value.has(spec, "resume")
-        let checkout = crew.publish.Checkout { cwd: text(spec, "cwd"), task_dir: task_dir.clone(), branch: text(spec, "branch"), base: text(spec, "base"), explicit_base: resuming, generated: if at(spec, "finish").is_null() { .Null } else { at(spec, "generated") } }
-        let run = Run { lane, checkout, feedback: [], asked: [], ledger }
-        let finishing = text(spec, "shape") == "finish"
-        let state = crew.r#loop.start(run.lane.tier)
-        // A planning return starts at the plan on every tier.
-        if !planning_of(spec).is_null() { state.at = .Plan }
-        if handed(spec) {
-            state.at = .BaseFetch
-            state.tier = .Build
-        }
-        if republishing(spec) {
-            state.at = .BaseFetch
-            state.tier = if run.lane.tier == "judge" { .Judge } else { .Build }
-        }
-        seeded(mut run)
-        let before: Option<crew.continuation.Checkout> = .None
-        if resuming {
-            try {
-                let (record, held) = resumed(run.lane)?
-                state = record.state
-                before = .Some(record.checkout.clone())
-                run = goes_on(run, move held)
-            } catch {
-                crew.continuation.Refused { why, node } => {
-                    std.sys.Stdio.eprintln("crew lean: $why")
-                    // No verdict for Node's record: its `crew finish` resumes only a lane whose last stop is `paused`.
-                    if node {
-                        let kept = lane_of(spec, "")
-                        return ended(mut kept, .Some("invalid-input"), "")?
-                    }
-                    return refused(spec, "invalid-input", why)?
-                },
-            }
-        }
-        // A resumed run keeps its run id and seats: they were written once.
-        if !resuming && !finishing { opened(mut run.lane) }
-        let invocation = crew.continuation.open(task_dir)
-        defer crew.continuation.close(invocation)
-        // Before any live work: a checkout that changed keeps its edits, and the lane stays paused.
-        if before is .Some(paused) {
-            if crew.continuation.drift(run.lane.cwd, paused, run.checkout.command_ms) is .Some(found) {
-                let record = text(at(spec, "resume"), "continuation")
-                let seen = paused_at(run, boundary(run, state.at) ?? stage_name(run, state.at), record[task_dir.len() + 1..record.len()].clone())
-                seen.push(("changed", listed(found.changed)))
-                if found.unreadable is .Some(named) { seen.push(("unreadable", listed(named))) }
-                std.sys.Stdio.eprintln("crew lean: ${crew.continuation.described(found, paused)}")
-                crew.continuation.close(invocation)
-                let stage = run.lane.ended.clone()
-                verdict(mut run.lane, "paused", object(seen), stage)
-                return ended(mut run.lane, .Some("paused"), "")?
-            }
-            // A base that moved while the lane was paused is taken in before anything is published.
-            let fetched = crew.publish.fetch(run.checkout)
-            if state.at == .Rebase || state.at == .Recheck || state.at == .Publish {
-                let current = fetched && (state.at == .Rebase || crew.publish.holds_base(run.checkout))
-                if !current {
-                    state.at = .Fetch
-                    // A lock-only commit is no longer on its base either. The suite ran on the commit before
-                    // it, so the next recheck starts there.
-                    run.carried = false
-                    if !run.lock_from.is_empty() {
-                        run.committed = run.lock_from.clone()
-                        run.lock_from = ""
-                    }
-                }
-            } else if run.lock_only {
-                run.stale = !fetched || !crew.publish.holds_base(run.checkout)
-            }
-        }
-        // A stage that cannot go on still ends the run with one verdict.
-        let reason: Option<str> = try { drive(mut run, state, invocation)? } catch {
-            std.sys.IoError { path, .. } => {
-                run.observation = crew.record_json.object([("detail", string("io error at '$path'"))].to_vec())
-                .Some("runner-threw")
-            },
-            crew.lean_turn.Unseated { why } => {
-                run.observation = crew.record_json.object([("detail", string(why))].to_vec())
-                .Some("runner-threw")
-            },
-        }
-        // Before the checkpoint, so a request made while it is taken is refused.
-        crew.continuation.close(invocation)
-        reason = drop_held(mut run, reason)
-        if reason is .None && handed(spec) {
-            try { ready(mut run)? } catch {
-                std.sys.IoError { path, .. } => {
-                    run.observation = crew.record_json.object([("detail", string("io error at '$path'"))].to_vec())
-                    reason = .Some("runner-threw")
-                },
-            }
-        }
-        if reason is .Some(why) {
-            // Node files a red base under the check that found it, whichever step ran it.
-            let found: Option<str> = if why == "base-red" { .Some("base-fast-check") } else if why == "paused" { run.lane.ended.clone() } else { run.lane.stage.clone() }
-            verdict(mut run.lane, why, run.observation, found)
-        }
-        // A rebase that ends done names the head it pushed.
-        let head = if reason.is_none() && republishing(run.lane.spec) { run.published.clone() } else { "" }
-        ended(mut run.lane, reason, run.pr, head)?
+        let end = boarded(spec, root)?
+        ended(mut end.lane, end.reason, end.pr, end.head)?
         } catch {
         std.sys.IoError { path, .. } => {
             std.sys.Stdio.eprintln("crew lean: io error at '$path'")

@@ -595,6 +595,22 @@ fn board_issue(spec: std.json.Value, event: str) -> Option<i64> {
     }
 }
 
+/// The project folder and the issue of a move: only a GitHub project's lane that names one has them.
+fn move_target(spec: std.json.Value, event: str) -> Option<(str, i64)> {
+    let dir = text_of(get(spec, "projectDir")) ?? ""
+    let names = dir_names(dir)
+    let .Some(issue) = board_issue(spec, event) else { return .None }
+    if names.len() < 3 || names[names.len() - 3] != "github.com" { return .None }
+    .Some((dir.clone(), issue))
+}
+
+/// Whether a run of `spec` can have a board move to make. Each move reads `board.json` itself, so
+/// one added while the lane runs applies to the later moves.
+pub fn has_moves(spec: std.json.Value) -> bool {
+    // `started` takes every issue the other moves take.
+    move_target(spec, "started").is_some()
+}
+
 /// Why a file could not be read. `code` is the system's name for it, or a sentence.
 struct Unread {
     code: str
@@ -761,14 +777,12 @@ needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
 
 /// One move, `gh` calls and settle wait within `budget_ms` of entry. Returns the line to print, or
 /// `.None` when this project or event has nothing to do. Nothing here fails the caller; a stop
-/// signal ends the process once the row is written.
+/// signal ends the process once the row is written, except in a run's own moves, where the lane's
+/// owner ends it.
 pub fn move_with_limits(event: str, spec: std.json.Value, task_dir: str, budget_ms: u64, settle_ms: u64) -> Option<str>
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let entered = std.sys.Clock.now()
-    let dir = text_of(get(spec, "projectDir")) ?? ""
-    let names = dir_names(dir)
-    let .Some(issue) = board_issue(spec, event) else { return .None }
-    if names.len() < 3 || names[names.len() - 3] != "github.com" { return .None }
+    let .Some((dir, issue)) = move_target(spec, event) else { return .None }
     let config: Option<std.json.Value> = .None
     let path = "$dir/$BOARD_FILE"
     try {
@@ -839,7 +853,8 @@ needs { std.os.Libc } {
     fields.push(("column", record_value(column)))
     if account is .Some(login) { fields.push(("account", if login == "" { std.json.Value.Null } else { string(login) })) }
     let row = crew.record_json.object(fields)
-    let recorded = append_row("$task_dir/$BOARD_LOG", "${crew.record_json.encode(row, 0)}\n")
+    // With no task directory there is no log: the path would name one at the root.
+    let recorded = !task_dir.is_empty() && append_row("$task_dir/$BOARD_LOG", "${crew.record_json.encode(row, 0)}\n")
     let line = board_line(row)
     if recorded { return line }
     let warned = if line.starts_with("board: warning: ") { line.clone() } else { "board: warning: ${line["board: ".len()..line.len()]}" }

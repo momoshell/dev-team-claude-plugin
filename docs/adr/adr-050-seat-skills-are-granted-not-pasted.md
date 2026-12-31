@@ -246,3 +246,6 @@ crew gate hooks are unchanged.
 Since #3024 the map also selects `code-less` for `*.blood`. For test files named
 `*_tests.blood` it selects `test-economy` for the builder and `test-strength`
 for the reviewer and tech-lead. The dated 2026-11-01 decision above is unchanged.
+
+Since #3072 the map also selects `blood` for `*.blood`, `package.blood` and
+`workspace.blood`, for the builder, reviewer and tech-lead.

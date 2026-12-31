@@ -69,8 +69,10 @@ async function main() {
     const env = { CREW_HOME: ['where', 'update'].includes(args[0]) ? dir('probe-home') : checkout }
     const node = run(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args], { env })
     assert.equal(node.status, 2, `${args}: ${node.stderr}`)
-    assert.deepEqual(run(binary, args, { env }), node, args.join(' '))
-    if (PORTED.includes(args[0])) assert.deepEqual(run(binary, args, { env: { ...noNode, ...env } }), node, args.join(' '))
+    // Only Blood has `update --wait`, and its usage line says so.
+    const same = args[0] === 'update' ? { ...node, stderr: Buffer.from(String(node.stderr).replace('[--force]', '[--force | --wait]')) } : node
+    assert.deepEqual(run(binary, args, { env }), same, args.join(' '))
+    if (PORTED.includes(args[0])) assert.deepEqual(run(binary, args, { env: { ...noNode, ...env } }), same, args.join(' '))
     else refusal(run(binary, args, { env: noNode }), 1, new RegExp(`^crew ${args[0]}: not ported`))
   }
   // `crew help` lists every verb a person uses and no verb that only programs call; a bare `crew`

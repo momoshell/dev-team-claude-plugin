@@ -9,6 +9,8 @@ pub struct Budgets {
     pub probe_ms: u64 = 10000
     /// How long Git past its limit may take to stop before it is killed.
     pub grace_ms: u64 = 2000
+    /// How long `update --wait` waits between two looks. There is no limit on the whole wait.
+    pub wait_ms: u64 = 15000
 }
 
 /// What a run reads from the process that starts it. It is never part of the command line.
@@ -199,6 +201,22 @@ pub struct Image {
     pub argv: Vec<str>
 }
 
+/// The PID that starts a `pgrep` line, or 0.
+fn pid_of(line: str) -> u64 { number(line.split(" ")[0].clone()) ?? 0 }
+
+/// Whether `line` is the whole command of another look for the processes of `home`: a `pgrep` that
+/// is not under it, its flags and `home`. A command that only ends that way is not one.
+fn scanner(home: str, line: str) -> bool {
+    for flags in ["-af", "-fl"] {
+        let tail = " $flags $home/"
+        if !line.ends_with(tail) { continue }
+        let head = "${line[0..line.len() - tail.len()]}".split(" ")
+        if head.len() != 2 || head[1].contains("\t") || head[1].starts_with("$home/") { continue }
+        if head[1] == "pgrep" || head[1].ends_with("/pgrep") { return true }
+    }
+    false
+}
+
 /// The processes counted as running from `home`, one `pid command` line each: `matched`, the lines
 /// `pgrep` found, then those found by their executable under `canon`, the resolved home. This
 /// process, its parent, Node's launcher, `wait` and `inbox` are left out.
@@ -220,13 +238,10 @@ pub fn counted(home: str, canon: str, own: Vec<u64>, matched: Vec<str>, images: 
     for i in 0..matched.len() {
         let line = matched[i].clone()
         if line.is_empty() { continue }
-        let words = line.split(" ")
-        let pid: u64 = try { std.num.parse_u64(words[0].clone())? } catch {
-            std.Malformed { .. } => 0,
-            std.Overflow { .. } => 0,
-        }
+        let pid = pid_of(line)
         if quiet.contains(pid) || seen.contains(pid) { continue }
         if line.contains("$home/bin/crew.mjs") || line.contains("$home/crew/wait.mjs") || line.contains("$home/crew/inbox.mjs") { continue }
+        if scanner(home, line) { continue }
         seen.push(pid)
         out.push(line)
     }
@@ -393,7 +408,9 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stoppe
 fn darwin_argv(line: str, exes: Vec<str>) -> Vec<str> {
     for i in 0..exes.len() {
         let exe = exes[i].clone()
-        if (exe != "crew" && !exe.ends_with("/crew")) || !line.starts_with("$exe ") { continue }
+        // The names `pgrep ^crew` and `lsof -c crew` select.
+        let parts = exe.split("/")
+        if !parts[parts.len() - 1].starts_with("crew") || !line.starts_with("$exe ") { continue }
         let out: Vec<str> = [exe.clone()].to_vec()
         for word in words("${line[exe.len() + 1..line.len()]}") { out.push(word.clone()) }
         return out
@@ -404,18 +421,18 @@ fn darwin_argv(line: str, exes: Vec<str>) -> Vec<str> {
 /// Whether there is no process `pid`. Any other answer counts it as running.
 fn gone(pid: u64) -> bool needs { std.sys.Process } { crew.run_pid.signal_errno(pid) == 3 }
 
-fn parent_pid(host: Host, linux: bool) -> u64
+/// The parent of `pid`.
+fn parent_of(host: Host, linux: bool, pid: u64) -> u64
 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
-    let me = std.sys.Process.pid()
     try {
-        if linux {
-            let text = std.sys.Fs.read_text("/proc/self/stat")?
-            let parts = text.split(")")
-            std.num.parse_u64(words(parts[parts.len() - 1].clone())[1].clone())?
+        let said = if linux {
+            let parts = std.sys.Fs.read_text("/proc/$pid/stat")?.split(")")
+            words(parts[parts.len() - 1].clone())[1].clone()
         } else {
-            let ran = capture(host, "ps", ["-o", "ppid=", "-p", "$me"].to_vec(), host.cwd, host.budgets.scan_ms, "ps")?
-            std.num.parse_u64("${ran.stdout.trim()}")?
+            let ran = capture(host, "ps", ["-o", "ppid=", "-p", "$pid"].to_vec(), host.cwd, host.budgets.scan_ms, "ps")?
+            "${ran.stdout.trim()}"
         }
+        std.num.parse_u64(said)?
     } catch {
         std.sys.IoError { path, kind } => fail stopped("cannot read the parent process: ${crew.onboard_record.io_text(path, kind)}"),
         std.Malformed { .. } => fail stopped("cannot read the parent process"),
@@ -438,7 +455,87 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stoppe
         fail stopped("$shown: ${if why.is_empty() { ended(ran) } else { why }}")
     }
     let images = if linux { linux_images()? } else { darwin_images(host)? }
-    counted(home, canonical(home), [std.sys.Process.pid().to_u64(), parent_pid(host, linux)?].to_vec(), matched, images)
+    let me = std.sys.Process.pid().to_u64()
+    let own: Vec<u64> = [me, parent_of(host, linux, me)?].to_vec()
+    let parents = waiters(host, linux, images, mut own)?
+    let canon = canonical(home)
+    counted(home, canon, own, unwrapped(host, linux, home, canon, parents, images, matched), images)
+}
+
+/// The last argument of the child that marks its parent `update --wait` as only waiting.
+const WAITING: str = "crew-update-wait"
+
+/// Puts on `own` each `update --wait` in `images` that has that child, so holds no other `update`
+/// back, and answers the PID of each one's parent with the path that one was run as.
+fn waiters(host: Host, linux: bool, images: Vec<Image>, mut own: Vec<u64>) -> Vec<(u64, str)>
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
+    // macOS has an image for each `txt` file, and each process is asked about once.
+    let asked = own.clone()
+    let out: Vec<(u64, str)> = []
+    for i in 0..images.len() {
+        let pid = images[i].pid
+        let argv = images[i].argv.clone()
+        if argv.len() != 3 || argv[1] != "update" || argv[2] != "--wait" || asked.contains(pid) { continue }
+        asked.push(pid)
+        let marker = ["-P", "$pid", "-f", "^/bin/sh -c read line $WAITING$$"].to_vec()
+        if capture(host, "pgrep", marker, host.cwd, host.budgets.scan_ms, "pgrep -P $pid")?.status != 0 { continue }
+        own.push(pid)
+        // One that has ended since has no parent to read, and its shell is counted this once.
+        let shell: Option<u64> = try { .Some(parent_of(host, linux, pid)?) } catch { Stopped { .. } => .None }
+        if shell is .Some(found) { out.push((found, argv[0].clone())) }
+    }
+    out
+}
+
+/// The executable of `pid`, among other files: the one read into `images` on Linux. macOS reads only
+/// `crew*` there, so its `txt` files are asked for. Empty when they cannot be told.
+fn files_of(host: Host, linux: bool, images: Vec<Image>, pid: u64) -> Vec<str>
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if linux {
+        let out: Vec<str> = []
+        for i in 0..images.len() { if images[i].pid == pid { out.push(images[i].exe.clone()) } }
+        return out
+    }
+    try {
+        let args = ["-w", "-n", "-P", "-a", "-p", "$pid", "-d", "txt", "-Fpn"].to_vec()
+        let listed = capture(host, "lsof", args, host.cwd, host.budgets.scan_ms, "lsof")?
+        let out: Vec<str> = []
+        if listed.status == 0 {
+            let found = lsof_images(listed.stdout)
+            for i in 0..found.len() { if found[i].0 == pid { out.push(found[i].1.clone()) } }
+        }
+        out
+    } catch {
+        Stopped { .. } => [],
+    }
+}
+
+/// Whether `files`, those of one process, are known and none is under `canon`, the resolved home.
+fn outside(canon: str, files: Vec<str>) -> bool {
+    for i in 0..files.len() { if files[i].starts_with("$canon/") { return false } }
+    !files.is_empty()
+}
+
+/// `matched`, without the line of a shell that only runs a waiting `update --wait`: it is the parent
+/// of one of `waiters`, that command is all it names under `home`, and its executable is shown not
+/// to be under it.
+fn unwrapped(host: Host, linux: bool, home: str, canon: str, waiters: Vec<(u64, str)>, images: Vec<Image>, matched: Vec<str>) -> Vec<str>
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let out: Vec<str> = []
+    for i in 0..matched.len() {
+        let pid = pid_of(matched[i].clone())
+        let rest = matched[i].clone()
+        let shell = false
+        for k in 0..waiters.len() {
+            if waiters[k].0 != pid { continue }
+            shell = true
+            let ran_as = waiters[k].1.clone()
+            if !ran_as.starts_with("$home/") { continue }
+            for path in ["$ran_as", "'$ran_as'", "\"$ran_as\""] { rest = rest.replace("$path update --wait", "") }
+        }
+        if !shell || rest.contains("$home/") || !outside(canon, files_of(host, linux, images, pid)) { out.push(matched[i].clone()) }
+    }
+    out
 }
 
 /// `busy` for a look after the first one: a hook that runs for a moment is given time to end.
@@ -453,12 +550,46 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stoppe
     running
 }
 
-/// Says which processes hold `update` back.
-fn held(home: str, running: Vec<str>) -> u8 needs { std.sys.Stdio } {
+/// `running`, one indented line each.
+fn listing(running: Vec<str>) -> str {
     let lines: Vec<str> = []
     for i in 0..running.len() { lines.push("  ${running[i]}") }
-    std.sys.Stdio.eprintln("crew update: ${running.len()} process(es) run from $home; updating would change code under them:\n${std.text.join(lines, "\n")}\nStop them, or pass --force.")
+    std.text.join(lines, "\n")
+}
+
+/// Says which processes hold `update` back.
+fn held(home: str, running: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("crew update: ${running.len()} process(es) run from $home; updating would change code under them:\n${listing(running)}\nStop them, or pass --wait to update once they end, or --force.")
     1
+}
+
+/// Waits until no process runs from `home`, listing them when they change. It changes nothing, so a
+/// stop signal may end this process at any moment of it; the marker child then reads the end of its
+/// pipe and goes too.
+fn wait_out(host: Host, home: str, move running: Vec<str>)
+needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
+    let cmd = std.sys.command("/bin/sh")
+    for arg in ["-c", "read line", WAITING] { std.sys.arg(mut cmd, arg) }
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }
+    try {
+        let marker = std.sys.spawn_io(cmd, options)?
+        defer std.sys.IoChild.abort(move marker)
+        let shown = ""
+        while !running.is_empty() {
+            running.sort()
+            let now = listing(running)
+            if now != shown {
+                let _ = say("crew update: waiting while ${running.len()} process(es) run from $home:\n$now\n")
+                shown = now
+            }
+            std.sys.Clock.sleep(std.time.nanos(host.budgets.wait_ms * 1000000))
+            running = busy(host, home)?
+        }
+        let _ = say("crew update: no process runs from $home now\n")
+    } catch {
+        std.sys.IoError { kind, .. } => fail stopped("spawnSync /bin/sh ${crew.journal.error_code(kind)}"),
+        _ => ?,
+    }
 }
 
 /// `rebuildPlan`: whether `npm ci` and `viz:build` are owed.
@@ -799,19 +930,37 @@ fn say(text: str) -> bool needs { std.sys.Stdio } {
     }
 }
 
-fn update(host: Host, home: str, force: bool) -> u8
-needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, crew.run_died.WriteIo } fails { Stopped } {
+/// Whether `home` is on `stable` with no local changes; when not, the refusal is printed.
+fn movable(host: Host, home: str) -> bool
+needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
     let branch = git(host, home, ["rev-parse", "--abbrev-ref", "HEAD"].to_vec())?
     if branch != "stable" {
         std.sys.Stdio.eprintln("crew update: $home is on $branch, not stable — refusing")
-        return 1
+        return false
     }
     if !git(host, home, ["status", "--porcelain", "--untracked-files=no"].to_vec())?.is_empty() {
         std.sys.Stdio.eprintln("crew update: $home has local changes — refusing")
-        return 1
+        return false
     }
+    true
+}
+
+/// What `update` does about the processes in `running`: it refuses, or waits for them to end and
+/// answers `.None`.
+fn hold(host: Host, home: str, move running: Vec<str>, wait: bool) -> Option<u8>
+needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
+    if !wait { return .Some(held(home, running)) }
+    wait_out(host, home, move running)?
+    .None
+}
+
+/// One pass of `update`: its exit status, or `.None` when it has waited, so that everything is
+/// looked at again.
+priv fn update(host: Host, home: str, force: bool, wait: bool) -> Option<u8>
+needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, crew.run_died.WriteIo } fails { Stopped } {
+    if !movable(host, home)? { return .Some(1) }
     let running = busy(host, home)?
-    if !running.is_empty() && !force { return held(home, running) }
+    if !running.is_empty() && !force { return hold(host, home, move running, wait)? }
     let _ = git(host, home, ["fetch", "--quiet", "origin"].to_vec())?
     // The toolchain is checked before the home moves, and the home moves to the commit that was
     // checked, though another fetch may move `origin/main` meanwhile.
@@ -822,8 +971,13 @@ needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, 
     let blood = fetched_toolchain(host, home, if ahead { from.clone() } else { target.clone() })?
     // The fetch may have taken minutes, so what started meanwhile is looked for before the home moves.
     if !force {
-        let started = still_busy(host, home)?
-        if !started.is_empty() { return held(home, started) }
+        // A wait takes the first look as it is: what it finds is waited for anyway.
+        let started = if wait { busy(host, home)? } else { still_busy(host, home)? }
+        if !started.is_empty() {
+            // The home may have changed since it was looked at, and no wait starts on one that may not move.
+            if wait && !movable(host, home)? { return .Some(1) }
+            return hold(host, home, move started, wait)?
+        }
     }
     let _ = git_as(host, home, ["merge", "--ff-only", "--quiet", target.clone()].to_vec(), "git merge --ff-only --quiet origin/main")?
     let to = git(host, home, ["rev-parse", "HEAD"].to_vec())?
@@ -838,15 +992,16 @@ needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, 
         let _ = say(link(host, home)?)
     }
     if !running.is_empty() { let _ = say("crew update: --force used; restart the processes listed above to pick up the update\n") }
-    0
+    .Some(0)
 }
 
-/// Runs `where` or `update [--force]`: 2 for any other arguments, before anything is run.
+/// Runs `where` or `update [--force | --wait]`: 2 for any other arguments, before anything is run.
 pub fn run(verb: str, args: Vec<str>, host: Host) -> u8
 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, crew.run_died.WriteIo } {
     let force = args.len() == 1 && args[0] == "--force"
-    if !(args.is_empty() || (verb == "update" && force)) {
-        std.sys.Stdio.eprintln("usage: crew $verb${if verb == "update" { " [--force]" } else { "" }}")
+    let wait = args.len() == 1 && args[0] == "--wait"
+    if !(args.is_empty() || (verb == "update" && (force || wait))) {
+        std.sys.Stdio.eprintln("usage: crew $verb${if verb == "update" { " [--force | --wait]" } else { "" }}")
         return 2
     }
     try {
@@ -855,7 +1010,7 @@ needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, 
             let _ = say(status(host, home)?)
             0
         } else {
-            update(host, home, force)?
+            loop { if update(host, home, force, wait)? is .Some(code) { return code } }
         }
     } catch {
         Stopped { why } => {

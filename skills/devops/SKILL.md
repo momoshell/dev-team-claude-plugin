@@ -74,6 +74,14 @@ description: >-
   `stable` with no local changes, and refuses while processes run from the home
   unless `--force`; with `--force`, restart those processes afterwards. A
   `crew wait` or `crew inbox` only reads and does not count.
+- Only the Blood `crew` has `crew update --wait` (not with `--force`). Where
+  `update` would refuse because processes run from the home, it waits in the
+  foreground, looking every 15 seconds, and updates once none is left. It does
+  not stop new lanes from starting and has no time limit, so with lanes always
+  running it does not end. A process that starts during the build still makes it
+  fail without replacing the built program. Stopping a wait leaves the
+  checked-out branch, tracked files, built program and link as they were. A
+  waiting one does not hold back another Blood `update`.
 - The Blood `update` also builds the binary and links `~/.local/bin/crew` to it.
   It refuses before moving the home when the pinned Blood toolchain is missing or
   another version. A `~/.local/bin/crew` that is not a link into the home is left

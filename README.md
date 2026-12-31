@@ -89,7 +89,7 @@ lanes from a frozen copy. A clone run with `node bin/crew.mjs` is enough. The
 plugin's gate hooks are the exception: they gate nothing without the Blood `crew`
 on `PATH`.
 
-An optional operator setup keeps a stable worktree at ~/Dev/dev-team-stable installed user-scope through a local link-mode marketplace, with ~/.local/bin/crew linked to its bin/crew.mjs on a Node install, or to the built bin/crew after a Blood `crew update`; `crew update` fast-forwards that home to origin/main, rebuilds what changed, and refuses unless it is on branch stable and clean and, without --force, runs no process other than `crew wait` or `crew inbox`. The Blood update also needs the pinned Blood toolchain: see `blood/README.md`, Install and update, for it and for the switch from Node.
+An optional operator setup keeps a stable worktree at ~/Dev/dev-team-stable installed user-scope through a local link-mode marketplace, with ~/.local/bin/crew linked to its bin/crew.mjs on a Node install, or to the built bin/crew after a Blood `crew update`; `crew update` fast-forwards that home to origin/main, rebuilds what changed, and refuses unless it is on branch stable and clean and, without --force, runs no process other than `crew wait` or `crew inbox`. The Blood `crew update --wait` waits for those processes to end instead of refusing, and a waiting one does not count for another Blood `update`. The Blood update also needs the pinned Blood toolchain: see `blood/README.md`, Install and update, for it and for the switch from Node.
 
 [`skills/crew-onboard/`](skills/crew-onboard/SKILL.md) covers the rest:
 deciding what a target can use, and profiling and ratifying a foreign checkout

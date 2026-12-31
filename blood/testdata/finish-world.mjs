@@ -80,7 +80,7 @@ const at = ${JSON.stringify(join(root, 'gh.json'))}
 const state = JSON.parse(fs.readFileSync(at))
 fs.appendFileSync(at + '.calls', JSON.stringify(args) + '\\n')
 if (process.env.GIT_DIR) fs.appendFileSync(at + '.redirected', process.env.GIT_DIR)
-const pr = { number: 4, url: 'https://github.com/o/r/pull/4', state: 'OPEN', headRefName: 'lane9', baseRefName: 'main', isCrossRepository: false, body: '' }
+const pr = { number: 4, url: 'https://github.com/o/r/pull/4', state: 'OPEN', headRefName: 'lane9', baseRefName: 'main', isCrossRepository: false, ...(args[args.indexOf('--json') + 1].split(',').includes('body') ? { body: '' } : {}) }
 const body = () => args[args.indexOf('--body') + 1]
 if (args[0] === 'api') {
   if (state.labelFails) { console.error('no labels here'); process.exit(1) }
@@ -136,16 +136,6 @@ function finish(w, runtime, args, more = {}, input = 'from stdin\n') {
   return { status: out.status, stdout: normalise(w, out.stdout), stderr: normalise(w, out.stderr) }
 }
 
-// Pending issue 3054: the open findings Node prints for a stopped lane and Blood does not yet, taken out of
-// Node's output. Only the last report is, by its exact first line, so that no question is touched.
-const withoutFindings = (text) => {
-  const lines = text.split('\n')
-  const at = lines.findLastIndex((line) => /^(?:Open|Readable open) findings(?:, (?:(?:reviewer|tech-lead) )?not reviewed since the last builder turn \(they may already be fixed\))?: (?:\d+ must-fix, \d+ should-fix, \d+ consider|unread \(.*\))$/.test(line))
-  if (at < 0) return text
-  let to = at + 1
-  while (/^(?:  |Open outward items: \d+$|Outward review: |Unread (?:findings|records): \d+ \()/.test(lines[to] ?? '')) to++
-  return [...lines.slice(0, at), ...lines.slice(to)].join('\n')
-}
 // Pending issue 3053: who owns a pull request in the `pr` row, and the text its `gh pr list` also asks for.
 const withoutForm = (files) => {
   const out = { ...files }, journal = 'W/home/.crew/dt-lane9/lane9/task/journal.jsonl'
@@ -163,7 +153,6 @@ function compare(name, options, steps) {
   if (options.cut) writeFileSync(join(blood.task, 'journal.jsonl'), readFileSync(join(blood.task, 'journal.jsonl'), 'utf8').slice(0, -1))
   for (const [args, status, pattern] of steps) {
     const want = finish(node, 'node', args, {}, options.input)
-    want.stdout = withoutFindings(want.stdout)
     const got = finish(blood, 'blood', args, {}, options.input)
     assert.equal(want.status, status, `${name}: node: ${want.stderr}${want.stdout}`)
     assert.match(want.stdout + want.stderr, pattern, name)

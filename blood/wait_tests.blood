@@ -27,7 +27,7 @@ test "crew wait prints what the Node verb prints for the same lanes" {
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let home = std.test.TempDir.path(dir).clone()
     let env = provide { std.sys.SystemEnv } { crew.lanes.with_home(home)? }
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, PollSleep.Live, crew.run_pid.ProbeIo.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.os.Libc, PollSleep.Live, crew.run_pid.ProbeIo.Live } {
         crew.lanes.world(home)?
         let none: Vec<str> = []
         for args in [["alpha", "beta", "gamma", "delta", "died", "old", "eps", "zeta", "alpha"].to_vec(), ["theta", "alpha", "eta"].to_vec(), ["alpha", "no\u{1b}pe", "beta", "Bad"].to_vec(), none, ["--all"].to_vec()] {

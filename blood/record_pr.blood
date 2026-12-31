@@ -86,7 +86,7 @@ fn there(path: str) -> bool needs { std.sys.Fs } {
 /// Whether the line reached standard output. A failure must not stop the append that follows.
 fn say(line: str) -> bool needs { std.sys.Stdio } {
     try {
-        std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of())?
+        std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("$line\n").view_of())?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -123,8 +123,8 @@ needs { std.sys.Fs, std.sys.Stdio, crew.run_died.WriteIo } fails { crew.run_died
 }
 
 /// Records `url` for `lane` under `home`. Says whether the lane is archived, and whether all of the
-/// last review was written.
-fn record(home: str, lane: str, url: str) -> (bool, bool)
+/// last review was written, and the lane's task directory.
+fn record(home: str, lane: str, url: str) -> (bool, bool, str)
 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, crew.run_pid.ProbeIo, crew.run_died.WriteIo } fails { crew.run_died.Refused } {
     if !crew.lane_source.is_lane(lane) { fail refused("lane must be a lean lane slug") }
     let .Some(pr) = parse_url(url) else { fail refused("--pr must be https://github.com/<owner>/<repo>/pull/<number>") }
@@ -176,7 +176,7 @@ needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, crew.run_pid.ProbeIo, crew.r
     } else {
         publish(lane, path, seen, pr)?
     };
-    (found.archived, written)
+    (found.archived, written, task)
 }
 
 /// The text of a refusal on one line: each run of control characters becomes one space.
@@ -204,7 +204,7 @@ pub fn flat(message: str) -> str {
 
 /// Runs the verb and returns its exit code.
 pub fn run(args: Vec<str>) -> u8
-needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo, crew.run_died.WriteIo } {
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo, crew.run_died.WriteIo } {
     if args.len() != 3 || args[0].starts_with("-") || args[1] != "--pr" {
         std.sys.Stdio.eprintln(USAGE)
         return 2
@@ -218,12 +218,20 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, crew.run_pid.Pr
     let lane = args[0].clone()
     let url = args[2].clone()
     try {
-        let (archived, written) = record(found_home, lane, url)?
+        let (archived, written, task) = record(found_home, lane, url)?
         let number = if parse_url(url) is .Some(pr) { pr.number } else { 0 }
         let where_from = if archived { " (archived lane)" } else { "" }
-        if say("recorded operator-written pr #$number for $lane$where_from") && written { return 0 }
-        std.sys.Stdio.eprintln("crew record-pr: recorded pr #$number for $lane, but the output could not be written")
-        1
+        let said = say("recorded operator-written pr #$number for $lane$where_from") && written
+        if !said {
+            // A closed reader of standard error must not end the verb before the move.
+            let why = "crew record-pr: recorded pr #$number for $lane, but the output could not be written\n"
+            let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(why)
+        }
+        // The PR is recorded either way, so the card moves; the board never changes the exit.
+        if crew.board.move_board("review", crew.board.lane_spec(task) ?? std.json.Value.Null, task) is .Some(line) {
+            let _ = say("crew record-pr: $line")
+        }
+        if said { 0 } else { 1 }
     } catch {
         crew.run_died.Refused { message } => {
             std.sys.Stdio.eprintln("crew record-pr: ${flat(message)}")

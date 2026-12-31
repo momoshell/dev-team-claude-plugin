@@ -2,6 +2,7 @@
 // every file of the lane. Only times, PIDs and the world's folder name are normalised.
 //
 //   node testdata/finish-world.mjs <built crew> <empty scratch folder> <report|abandon|accept|return|rebase>
+//   node testdata/finish-world.mjs <built crew> <empty scratch folder> undecided <built board gate>
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -13,6 +14,9 @@ import { projectHash } from '../../crew/onboard.mjs'
 const binary = resolve(process.argv[2])
 const scratch = realpathSync(process.argv[3])
 const group = process.argv[4]
+const gate = process.argv[5] && resolve(process.argv[5])
+// Node's `finish --accept` whose decision row cannot be appended, as the gate's `accept-undecided` is.
+const UNDECIDED = `import(${JSON.stringify(new URL('../../crew/finish.mjs', import.meta.url).href)}).then(async (m) => { const fs = require('node:fs'); process.exitCode = await m.main(process.argv.slice(2), { appendFileSync: (path, text, options) => { if (String(text).includes('"event":"finish-decision"')) throw Object.assign(new Error('EIO'), { code: 'EIO' }); fs.appendFileSync(path, text, options) } }) })`
 const repo = fileURLToPath(new URL('../../', import.meta.url))
 // A PID that has exited: its run is proven dead.
 const dead = spawnSync(process.execPath, ['-e', '']).pid
@@ -82,7 +86,15 @@ fs.appendFileSync(at + '.calls', JSON.stringify(args) + '\\n')
 if (process.env.GIT_DIR) fs.appendFileSync(at + '.redirected', process.env.GIT_DIR)
 const pr = { number: 4, url: 'https://github.com/o/r/pull/4', state: 'OPEN', headRefName: 'lane9', baseRefName: 'main', isCrossRepository: false }
 const body = () => args[args.indexOf('--body') + 1]
-if (args[0] === 'api') {
+// Board moves, on the gate-only worlds that ask: one open issue whose card reads back where it was put.
+if (args[0] === 'api' && args[1] === '--hostname' && state.board) {
+  const query = args.find((arg) => arg.startsWith('query=')) ?? ''
+  const data = (value) => console.log(JSON.stringify({ data: value }))
+  if (query.includes('projectItems')) data({ node: { state: 'OPEN', projectItems: { pageInfo: { hasNextPage: false }, nodes: [{ id: 'C', isArchived: false, project: { id: 'P' }, fieldValueByName: { name: state.column ?? 'Todo' } }] } } })
+  else if (query.includes('updateProjectV2ItemFieldValue')) { state.column = state.board[args.find((arg) => arg.startsWith('option=')).slice(7)]; data({}) }
+  else if (query) data({ repositoryOwner: { projectV2: { id: 'P', field: { id: 'F', options: state.board.map((name, at) => ({ id: String(at), name })) } } } })
+  else console.log(JSON.stringify({ state: 'open', assignees: [], node_id: 'I', number: 7, repository_url: 'https://api.github.com/repos/o/r' }))
+} else if (args[0] === 'api') {
   if (state.labelFails) { console.error('no labels here'); process.exit(1) }
   console.log(JSON.stringify(args.includes('GET') || !args.includes('-f') ? {} : [{ name: 'wave:w1' }]))
 } else if (args[1] === 'list') console.log(JSON.stringify(state.open ? [pr] : []))
@@ -128,7 +140,9 @@ function written(w) {
 
 function finish(w, runtime, args, more = {}, input = 'from stdin\n') {
   args = args.map((arg) => arg === 'NOTES' ? join(w.task, 'n.txt') : arg)
-  const [file, argv] = runtime === 'node' ? [process.execPath, [join(home, 'bin/crew.mjs'), 'finish', ...args]]
+  const [file, argv] = gate && args[1] === '--accept'
+    ? runtime === 'node' ? [process.execPath, ['-e', UNDECIDED, '.', ...args]] : [gate, ['accept-undecided', args[0]]]
+    : runtime === 'node' ? [process.execPath, [join(home, 'bin/crew.mjs'), 'finish', ...args]]
     // `raw` is Blood under a PATH and a Git redirect with a byte that is not UTF-8.
     : runtime === 'raw' ? ['/bin/sh', ['-c', 'byte="$(printf "\\377")"; PATH="$PATH:/$byte" GIT_INDEX_FILE="/$byte" exec "$0" "$@"', binary, 'finish', ...args]] : [binary, ['finish', ...args]]
   const env = { HOME: w.home, PATH: [join(w.root, 'bin'), dirname(process.execPath), process.env.PATH].join(delimiter), GIT_CONFIG_GLOBAL: '/dev/null', CREW_NO_NODE: '1', CREW_HOME: home, NODE_TEST_CONTEXT: '1', ...more }
@@ -164,6 +178,23 @@ function compare(name, options, steps) {
 function compareCut(name, options, steps) {
   compare(name, options, steps)
   compare(`${name}, last newline missing`, { ...options, cut: true }, steps)
+}
+
+// Gives a world a board and a lane of `o/r` that closes #7.
+function boarded(w) {
+  const record = join(w.home, '.crew/projects/github.com/o/r')
+  mkdirSync(record, { recursive: true })
+  writeFileSync(join(record, 'board.json'), JSON.stringify({ project: { owner: 'o', number: 3 }, columns: { review: 'In review', stopped: 'Blocked' } }))
+  const at = join(w.task, 'lean.json')
+  writeFileSync(at, JSON.stringify({ ...JSON.parse(readFileSync(at, 'utf8')), projectDir: record, closes: [7] }))
+  if (!w.head) {
+    mkdirSync(join(w.root, 'bin'))
+    writeFileSync(join(w.root, 'bin/gh'), `#!${process.execPath}
+const query = process.argv.find((arg) => arg.startsWith('query=')) ?? ''
+console.log(query ? '{"errors":[{"type":"INSUFFICIENT_SCOPES"}]}' : process.argv.includes('user') ? '{"login":"me"}' : JSON.stringify({ state: 'open', assignees: [], node_id: 'I', number: 7, repository_url: 'https://api.github.com/repos/o/r' }))
+process.exitCode = query ? 1 : 0
+`, { mode: 0o755 })
+  }
 }
 
 const died = { 'run.pid': `${dead}\n` }
@@ -265,9 +296,18 @@ if (group === 'report') {
     symlinkSync(join(w.root, 'fifo'), join(w.root, 'worktree/.crew/project.json'))
   } }), accept(0, /published/))
   compare('new stage', on({ rows: [...green, { event: 'stage-start', stage: 'build' }] }), accept(1, /finish-running/))
+  const moving = { setup: boarded, gh: { board: ['In review', 'Blocked'] } }
+  compare('board review', on(moving), [...accept(0, /board: issue #7: column In review\n[\s\S]*published/), ...accept(1, /finish-published/)])
+  compare('board, refused accept', on({ ...moving, rows: [started, stop()] }), accept(1, /finish-not-ready/))
   compare('dead tail', on({ rows: [...green, started], files: died }), accept(1, /finish-not-ready/))
   compare('claimed', on({ files: { [`finish-decision-3.claim`]: `${process.pid}\n` } }), accept(1, /finish-decided/))
   compare('stale budget', on({ spec: { ...onboarded, proofTimeoutMs: 2 } }), accept(1, /saved proofTimeoutMs; restart/))
+} else if (group === 'undecided') {
+  // The PR is recorded and the decision is not: the card still moves.
+  const measured = { event: 'finish-ready', lane: 'lane9', head: 'HEAD_OID', subject: 'fix(x): y', body: 'b' }
+  const check = (name) => ({ event: 'check', check: name, lane: 'lane9', timeoutMs: 1000, result: { status: 'green' } })
+  const spec = { suite: { command: 'npm', args: ['test'], timeoutMs: 1000 }, proofTimeoutMs: 1000 }
+  compare('board, decision append fails', { rows: [started, check('suite'), check('proof'), measured], spec, git: true, setup: boarded, gh: { board: ['In review'] }, loose: true }, [[['lane9', '--accept'], 1, /board: issue #7: column In review/]])
 } else if (group === 'return') {
   const envelope = (role, details, more = {}) => ({ role, id: `lane9.${role}.1`, status: 'done', summary: 'built it', details, ...more })
   const row = (e, more = {}) => ({ event: 'envelope', role: e.role, id: e.id, defects: [], parsed: e, ...more })
@@ -572,4 +612,5 @@ if (group === 'report') {
   compare('after return', { rows: [started, ready, { event: 'finish-decision', choice: 'return' }, { event: 'stage-start', stage: 'triage' }, stop('lead-escalated')] }, [...abandon(0, /abandoned/), ...abandon(1, /finish-decided/)])
   compare('new stage', { rows: [stop(), { event: 'stage-start', stage: 'triage' }] }, abandon(1, /finish-running/))
   compare('dead claim', { rows: [stop()], files: { 'finish-decision-0.claim': `${dead}\n` } }, abandon(0, /abandoned/))
+  compare('board stopped', { rows: [stop()], setup: boarded }, [...abandon(0, /abandoned[\s\S]*board: warning: issue #7 stopped: column: account me has no project permission/), ...abandon(1, /finish-decided/)])
 }

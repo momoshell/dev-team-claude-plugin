@@ -70,7 +70,7 @@ fn verdict(reason: str, observation: str) -> str {
 /// Runs the Node verb and the Blood verb on the same home and compares exit code, stdout and stderr.
 /// A refusal that carries a JSON parser's message is compared up to that message.
 fn same(label: str, args: Vec<str>)
-needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo, crew.wait.PollSleep, std.test.Asserts }
+needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo, crew.wait.PollSleep, std.test.Asserts }
 fails { std.sys.IoError, std.Malformed } {
     let node = std.sys.command("node")
     std.sys.arg(mut node, "../bin/crew.mjs")
@@ -107,7 +107,7 @@ fn none_of() -> Vec<str> {
 
 /// The listing, then each role's text and recorded bytes.
 fn views(label: str, lane: str, roles: Vec<str>)
-needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo, crew.wait.PollSleep, std.test.Asserts }
+needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo, crew.wait.PollSleep, std.test.Asserts }
 fails { std.sys.IoError, std.Malformed } {
     same(label, [lane.clone()].to_vec())?
     for role in roles {
@@ -118,7 +118,7 @@ fails { std.sys.IoError, std.Malformed } {
 
 /// What the Blood verb prints when a read fails.
 fn faulted(op: str, suffix: str, code: str, args: Vec<str>) -> str
-needs { std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo }
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo }
 fails { std.Malformed } {
     std.sys.Stdio.CaptureControl.clear_stdout()
     std.sys.Stdio.CaptureControl.clear_stderr()
@@ -235,7 +235,7 @@ test "crew show matches Node on the same synthetic lanes" {
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let home = std.test.TempDir.path(dir).clone()
     let env = provide { std.sys.SystemEnv } { std.sys.EnvMap.set(std.sys.Env.snapshot(), "HOME", home)? }
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, crew.wait.PollSleep.Live, crew.run_pid.ProbeIo.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.os.Libc, crew.wait.PollSleep.Live, crew.run_pid.ProbeIo.Live } {
         let archive = "$home/.crew-journal-archive"
 
         judge(home)?
@@ -344,7 +344,7 @@ test "crew show refuses unsafe lane and role paths natively" {
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let home = std.test.TempDir.path(dir).clone()
     let env = provide { std.sys.SystemEnv } { std.sys.EnvMap.set(std.sys.Env.snapshot(), "HOME", home)? }
-    provide { std.sys.SystemFs, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live, std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, std.sys.SystemProcess, std.sys.Clock.Live } {
         stopped(home, "safe", [OPEN].to_vec())?
         file("${live(home, "safe")}/task/sentinel/safe.sentinel.1.jsonl", "secret\n")?
         let cases: Vec<(Vec<str>, str)> = [

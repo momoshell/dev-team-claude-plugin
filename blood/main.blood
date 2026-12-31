@@ -88,7 +88,7 @@ fn pass_through(verb: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs,
 
 /// Runs `lanes`, `show` or `wait`. `main` runs the other ported verbs itself.
 pub fn native(verb: str, args: Vec<str>) -> u8
-needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo, crew.wait.PollSleep } {
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo, crew.wait.PollSleep } {
     if verb == "lanes" {
         crew.lanes.run(args)
     } else if verb == "show" {
@@ -254,7 +254,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
             return provide { std.sys.ProcSys } { crew.closeout.run(rest) }
         }
         if verb == "pause" { return crew.pause.run(rest) }
-        if verb == "record-pr" { return crew.record_pr.run(rest) }
+        if verb == "record-pr" {
+            return provide { std.sys.ProcSys } { crew.record_pr.run(rest) }
+        }
         if verb == "leftovers" { return crew.leftovers.run(rest) }
         if verb == "ci-checks" {
             return provide { std.sys.ProcSys } { crew.ci_checks.run(rest, crew.ci_checks.Budgets.new()) }

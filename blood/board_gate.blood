@@ -1,19 +1,28 @@
-/// The board setup with a chosen `gh` time limit, run by hand in `blood/` and never wired into
+/// The board setup and moves with chosen limits, run by hand in `blood/` and never wired into
 /// `crew`:
 ///
 ///     blood build crew.board_gate.main -o <gate>
 ///     <gate> <limit ms> [--boards | --board <draft.json>] [--checkout <dir>]
+///     <gate> move <limit ms> <settle ms> <event> <task dir>
+///     <gate> accept-undecided <lane>
 namespace crew.board_gate
 
 pub fn main() -> u8
 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Random, crew.run_pid.ProbeIo } {
     let args = std.os.args()
-    let limit = try {
-        std.num.parse_u64(if args.len() == 0 { "" } else { args[0].clone() })?
-    } catch {
-        std.Malformed { .. } => 0,
-        std.Overflow { .. } => 0,
+    if args.len() == 5 && args[0] == "move" {
+        let spec = crew.board.lane_spec(args[4]) ?? std.json.Value.Null
+        if crew.board.move_with_limits(args[3], spec, args[4], number(args[1]), number(args[2])) is .Some(line) {
+            try {
+                std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of())?
+            } catch {
+                std.sys.IoError { .. } => return 1,
+            }
+        }
+        return 0
     }
+    if args.len() == 2 && args[0] == "accept-undecided" { return accept_undecided(args[1]) }
+    let limit = if args.len() == 0 { 0 } else { number(args[0]) }
     if limit == 0 {
         std.sys.Stdio.eprintln("usage: board-gate <limit ms> [onboard flags]")
         return 2
@@ -23,4 +32,41 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
     let budget = crew.board.Budget.new()
     budget.ms = limit
     crew.onboard.verb_with_board_budget(rest, true, crew.calibration.Budgets.new(), budget) ?? 1
+}
+
+fn number(text: str) -> u64 {
+    try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+}
+
+/// The real journal writes, but for a decision row, which fails.
+layer Undecided: crew.run_died.WriteIo needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    fn now_ms() -> i64 {
+        std.sys.Clock.wall().ns / 1000000
+    }
+
+    fn read(path: str) -> str fails { std.sys.IoError } {
+        crew.lane_core.read_lossy(path)?
+    }
+
+    fn append(path: str, text: str, create: bool) -> Option<str> {
+        if text.contains("\"event\":\"finish-decision\"") { return .Some("EIO") }
+        crew.journal.append_once(path, text, create)
+    }
+
+    fn passwd_home() -> Option<str> {
+        .None
+    }
+}
+
+/// `crew finish <lane> --accept` whose PR row is recorded and whose decision row is not.
+fn accept_undecided(lane: str) -> u8
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let command = crew.finish.Command { choice: "accept", lane: lane.clone(), notes: .None }
+    provide { Undecided } { crew.finish.run_at(command, "$home/.crew", "") }
 }

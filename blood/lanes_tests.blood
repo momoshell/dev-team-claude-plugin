@@ -44,7 +44,7 @@ fn world(home: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoErro
 /// Runs the Node verb and the Blood verb on the same `home` and asserts the same exit code, stdout
 /// and stderr.
 fn same(home: str, verb: str, args: Vec<str>)
-needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo, crew.wait.PollSleep }
+needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo, crew.wait.PollSleep }
 fails { std.sys.IoError, std.Malformed } {
     let node = std.sys.command("node")
     std.sys.arg(mut node, "../bin/crew.mjs")
@@ -77,7 +77,7 @@ test "crew lanes prints what the Node verb prints for the same lanes" {
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let home = std.test.TempDir.path(dir).clone()
     let env = provide { std.sys.SystemEnv } { with_home(home)? }
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, crew.wait.PollSleep.Live, crew.run_pid.ProbeIo.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.os.Libc, crew.wait.PollSleep.Live, crew.run_pid.ProbeIo.Live } {
         same(home, "lanes", ["--all"].to_vec())?
         world(home)?
         let none: Vec<str> = []

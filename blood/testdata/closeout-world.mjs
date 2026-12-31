@@ -621,6 +621,33 @@ const cases = {
     // The open-findings turns of the published build.
     compare('open findings', journal({ event: 'run-start', lane }, { event: 'commit', sha: 'a'.repeat(40), openFixes: { turns: 3, boundEnded: true } }, pr, done), [lane], /^0 [^]*Open-findings turns: 3\. The three-turn cap ended fixing\./)
   },
+  57() {
+    // A merged lane's card moves to the done column, and the row is archived with the journal, after what was there.
+    const record = join(home, '.crew/projects/github.com/o/r')
+    const boarded = (issue = 'closed') => () => {
+      write(join(record, 'board.json'), JSON.stringify({ project: { owner: 'o', number: 3 }, columns: { done: 'Done' } }))
+      note('lean.json', JSON.stringify({ id: lane, cwd: tree, branch: lane, base: 'main', tier: 'build', projectDir: record, closes: [9] }))
+      note('board.jsonl', '{"at":1,"lane":"one","move":"review"}\n')
+      write(join(home, 'bin/gh'), `#!${process.execPath}
+const fs = require('node:fs')
+const args = process.argv.slice(2)
+fs.appendFileSync('${home}/gh.log', args.join(' ') + '\\n')
+if (args[0] !== 'api') { process.stdout.write(fs.readFileSync('${home}/gh.out')); process.exit(0) }
+const query = args.find((arg) => arg.startsWith('query=')) ?? ''
+const moved = '${home}/moved'
+const data = (value) => console.log(JSON.stringify({ data: value }))
+if (query.includes('projectItems')) data({ node: { state: '${issue.toUpperCase()}', projectItems: { pageInfo: { hasNextPage: false }, nodes: [{ id: 'C', isArchived: false, project: { id: 'P' }, fieldValueByName: { name: fs.existsSync(moved) ? 'Done' : 'Todo' } }] } } })
+else if (query.includes('updateProjectV2ItemFieldValue')) { fs.writeFileSync(moved, ''); data({}) }
+else if (query) data({ repositoryOwner: { projectV2: { id: 'P', field: { id: 'F', options: [{ id: '1', name: 'Done' }] } } } })
+else console.log(JSON.stringify({ state: '${issue}', assignees: [], node_id: 'I', number: 9, repository_url: 'https://api.github.com/repos/o/r' }))
+`)
+    }
+    const archived = (seen, pattern) => assert.match(seen.archive.find((name) => name.includes('board.jsonl: ')) ?? '', pattern)
+    archived(compare('board done', boarded(), [lane], /board: issue #9: column Done/), /"move":"review"[^]*"move":"done"/)
+    archived(compare('board, issue still open', boarded('open'), [lane], /board: issue #9: column not changed \(issue-open\)/), /issue-open/)
+    archived(compare('board, discard', then(boarded(), closed), discard, /^0 /), /^(?![^]*"move":"done")/)
+    compare('board, refused', then(boarded(), () => gh({ state: 'OPEN', headRefOid: head() })), [lane], /^1 /)
+  },
 }
 
 const ahead = () => {

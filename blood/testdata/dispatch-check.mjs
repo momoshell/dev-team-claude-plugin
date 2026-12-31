@@ -2,17 +2,17 @@
 //
 //   blood build crew.main -o /tmp/crew-blood && node testdata/dispatch-check.mjs /tmp/crew-blood
 //
-// `node --test testdata/dispatch-check.mjs` runs only the board install check, on a binary it builds.
+// `node --test testdata/dispatch-check.mjs` runs only the board install and record-pr checks, on binaries it builds.
 //
 // Everything runs in a temporary folder with fake crew homes. It reads no
 // journal, starts no lane and leaves nothing behind.
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
-import { test } from 'node:test'
+import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { projectHash } from '../../crew/onboard.mjs'
 
@@ -402,8 +402,19 @@ let key = rest[0] === '-i' ? 'user' : rest[0].startsWith('repos/') ? 'assignee' 
 if (rest[0] === 'graphql' && value('query').includes('projectsV2(first')) key = 'linked'
 if (rest[0] === 'graphql' && value('query').includes('node(id:$project)')) key = 'fields:' + value('project')
 if (value('after') !== undefined) key += '@' + value('after')
+// The board-move rows name each call by what it does, and may answer each in turn.
+if (scenario.moves) {
+  const query = value('query') ?? ''
+  key = rest[0] === '-i' ? 'user' : rest[0] === 'user' ? 'me' : rest[0] === '-X' ? 'assign'
+    : rest[0].startsWith('repos/') ? (rest[0].includes('/issues/') ? 'issue' : 'repo')
+    : query.includes('projectItems') ? 'card' : query.includes('addProjectV2ItemById') ? 'add'
+    : query.includes('updateProjectV2ItemFieldValue') ? 'set' : query.includes('projectV2(number') ? 'board' : key
+}
+let asked = 0
+try { asked = fs.readFileSync(path.join(root, 'trace.jsonl'), 'utf8').split('\\n').filter((line) => line && JSON.parse(line).key === key).length } catch {}
 fs.appendFileSync(path.join(root, 'trace.jsonl'), JSON.stringify({ key, argv, repo: process.env.GH_REPO, cwd: process.cwd() }) + '\\n')
-const reply = scenario[key] ?? { status: 9, err: 'unscripted ' + key }
+const scripted = [scenario[key] ?? { status: 9, err: 'unscripted ' + key }].flat()
+const reply = scripted[Math.min(asked, scripted.length - 1)]
 if (reply.mkdir) fs.mkdirSync(reply.mkdir, { recursive: true })
 const answer = () => {
   process.stdout.write(reply.out ?? '')
@@ -605,11 +616,216 @@ function setupGate(built, gate) {
   }
 }
 
-// Under `node --test`: builds this tree's `crew` and proves what an install may write.
-function installProof() {
-  const built = join(scratch, 'crew')
+// --- Board moves: Node's `moveBoard` beside the gate's `move`, then the commands that call it. ---
+
+const MOVES = { project: { owner: 'o', number: 3 }, columns: { started: 'In progress', review: 'In review', stopped: 'Blocked', done: 'Done' } }
+const COLUMNS = { id: 'F', options: Object.values(MOVES.columns).map((name, at) => ({ id: String(at), name })) }
+const issue = (state = 'open', assignees = [], more = {}) => ({ out: JSON.stringify({ state, assignees: assignees.map((login) => ({ login })), node_id: 'I', number: 7, repository_url: 'https://api.github.com/repos/o/r', ...more }) })
+const item = (column, more = {}) => ({ id: 'C', isArchived: false, project: { id: 'P' }, fieldValueByName: column === null ? null : { name: column }, ...more })
+const cards = (items, state = 'OPEN', next) => data({ node: { state, projectItems: page(items, next) } })
+const card = (column, state, more) => cards([item(column, more)], state)
+const noCard = (state) => cards([], state)
+// A move that goes through: the card is elsewhere, then reads back where it was put.
+const moved = (column, from = 'Todo') => ({ moves: true, user: account(), me: { out: '{"login":"me"}' }, issue: issue(), assign: { out: '{}' }, board: boardAnswer(COLUMNS), card: [card(from), card(column)], set: data({}), add: data({ addProjectV2ItemById: { item: { id: 'C' } } }) })
+const assigned = (login, before = []) => ({ ...moved('In progress'), issue: [issue('open', before), issue('open', [...before, login])] })
+
+const laneTask = (world) => join(world.home, '.crew/dt-one/one/task')
+// A stopped lane of `o/r` that closes #7. `config` is board.json, and `null` leaves it out.
+function seedLane(world, { config = MOVES, spec = {}, log, journal = [{ event: 'verdict', stage: 'build', status: 'stopped' }] } = {}) {
+  const task = laneTask(world)
+  mkdirSync(world.record, { recursive: true })
+  file(join(task, '..', 'crew.json'), '{"members":{"planner":{"agent":"pi","transport":"lean-acp"}}}')
+  file(join(task, 'lean.json'), JSON.stringify({ id: 'one', projectDir: world.record, taskDir: task, closes: [7], ...spec }))
+  file(join(task, 'journal.jsonl'), journal.map((row) => `${JSON.stringify(row)}\n`).join(''))
+  if (config !== null) file(join(world.record, 'board.json'), typeof config === 'string' ? config : JSON.stringify(config))
+  if (log !== undefined) file(join(task, 'board.jsonl'), log)
+}
+
+// What both sides can be compared by: the rows are parsed and only their time is dropped.
+function untimed(seen) {
+  const files = Object.fromEntries(Object.entries(seen.files).map(([path, [mode, text]]) => [path, [mode,
+    path.endsWith('/board.jsonl') && text ? text.split('\n').map((line) => { try { const { at, ...row } = JSON.parse(line); return row } catch { return line } })
+      : text?.replace(/"at":\d+/g, '"at":0') ?? null]]))
+  return { ...seen, files }
+}
+const rowsOf = (seen) => Object.entries(seen.files).filter(([path]) => path.endsWith('/board.jsonl')).flatMap(([, [, text]]) => String(text ?? '').split('\n').filter(Boolean))
+
+function moveGate(built, gate) {
+  const world = boardWorld(dir('moves'))
+  const nodeMove = [process.execPath, '-e', `import(${JSON.stringify(join(checkout, 'crew/board.mjs'))}).then(async (m) => { const [limit, settle, event, task] = process.argv.slice(2); await m.moveBoard(event, m.laneSpec(task), { deps: { moveBudgetMs: Number(limit), addedCardSettleMs: Number(settle) }, log: (line) => console.log(line) }) })`, '.']
+  let count = 0
+  // `expect` is matched against the printed line, and `null` demands silence and no row.
+  const move = (name, event, scenario, expect, { lane, limit = 20_000, settle = 0, env = { GH_REPO: 'other/repo' }, before } = {}) => {
+    const sides = [nodeMove, [gate, 'move']].map((command) => boardSide(world, command, {
+      args: [String(limit), String(settle), event, laneTask(world)], scenario, env,
+      before: () => { seedLane(world, lane); before?.(world) },
+    }))
+    assert.deepEqual(untimed(sides[1].seen), untimed(sides[0].seen), name)
+    const { seen } = sides[1]
+    if (expect === null) assert.deepEqual([seen.stdout, rowsOf(seen), seen.calls], ['', [], []], name)
+    else assert.match(seen.stdout, expect, name)
+    count++
+    return sides[1]
+  }
+
+  move('started, a named login', 'started', assigned('bot', ['old']), /assignee old, bot; column In progress/, { lane: { config: { ...MOVES, assignee: 'bot' } } })
+  move('started, @me', 'started', assigned('me'), /assignee me; column In progress/)
+  move('started, source only', 'started', assigned('me'), /issue #7/, { lane: { spec: { closes: [], source: 'issue 7' } } })
+  move('source only, another move', 'review', moved('In review'), null, { lane: { spec: { closes: [], source: 'issue 7' } } })
+  move('closes wins', 'started', assigned('me'), /issue #7/, { lane: { spec: { source: 'issue 9' } } })
+  move('board owner differs', 'review', moved('In review'), /column In review/, { lane: { config: { ...MOVES, project: { owner: 'elsewhere', number: 3 } } } })
+  for (const event of Object.keys(MOVES.columns)) {
+    move(`${event}, no config`, event, moved('x'), null, { lane: { config: null } })
+    move(`${event}, moves`, event, event === 'done' ? { ...moved('Done'), issue: issue('closed'), card: [card('Todo', 'CLOSED'), card('Done', 'CLOSED')] } : event === 'started' ? assigned('me') : moved(MOVES.columns[event]), new RegExp(`column ${MOVES.columns[event]}`))
+  }
+  move('no issue', 'review', moved('In review'), null, { lane: { spec: { closes: [] } } })
+  move('not a lane of a repository', 'review', moved('In review'), null, { lane: { spec: { projectDir: '/tmp' } } })
+  move('no board, another move', 'review', moved('x'), null, { lane: { config: { assignee: 'bot' } } })
+  move('no board, started', 'started', assigned('me'), /assignee me/, { lane: { config: {} } })
+  move('no column', 'review', moved('x'), null, { lane: { config: { project: MOVES.project, columns: {} } } })
+  move('no column, started', 'started', assigned('me'), /assignee me/, { lane: { config: { project: MOVES.project, columns: {} } } })
+  move('invalid config', 'review', moved('x'), /invalid-config/, { lane: { config: '{' } })
+  move('invalid config, started', 'started', moved('x'), /invalid-config/, { lane: { config: '[]' } })
+  move('a linked config', 'review', moved('x'), /invalid-config/, { lane: { config: null }, before: (at) => { const to = file(at.at('elsewhere.json'), JSON.stringify(MOVES)); symlinkSync(to, join(at.record, 'board.json')) } })
+  move('a directory config', 'review', moved('x'), /invalid-config/, { lane: { config: null }, before: (at) => mkdirSync(join(at.record, 'board.json')) })
+
+  const review = (name, scenario, expect, more) => move(name, 'review', { ...moved('In review'), ...scenario }, expect, more)
+  review('missing card', { card: [noCard(), card('Todo'), card('In review')] }, /column In review/)
+  review('new card already held', { card: [noCard(), card('Done')] }, /card-done/)
+  review('new card not listed', { card: [noCard(), noCard()] }, /card-missing/)
+  review('one disagreement', { card: [card('Todo'), card('Todo'), card('In review')] }, /column In review/)
+  review('two disagreements', { card: [card('Todo'), card('Todo')] }, /wanted In review, GitHub shows Todo/)
+  review('card gone after the write', { card: [card('Todo'), noCard()] }, /card-missing/)
+  review('unset column', { card: [card(null), card(null)] }, /GitHub shows nothing/)
+  review('archived card', { card: card('Todo', 'OPEN', { isArchived: true }) }, /card-archived/)
+  review('done card', { card: card('Done') }, /card-done/)
+  review('done after the write', { card: [card('Todo'), card('Done')] }, /card-done/)
+  review('issue closed', { issue: issue('closed') }, /issue-closed/)
+  review('issue reopened or closed between', { card: card('Todo', 'CLOSED') }, /issue-closed/)
+  review('second page', { card: [cards([item('x', { project: { id: 'Q' } })], 'OPEN', 'c'), card('Todo'), card('In review')] }, /column In review/)
+  review('incomplete page', { card: data({ node: { state: 'OPEN', projectItems: { nodes: [], pageInfo: { hasNextPage: true } } } }) }, /bad-answer/)
+  review('unnamed card', { card: cards([item('x', { project: null })]) }, /bad-answer/)
+  review('partial card', { card: card('Todo', 'OPEN', { isArchived: null }) }, /bad-answer/)
+  move('done, open issue', 'done', moved('Done'), /issue-open/)
+  move('done card, done', 'done', { ...moved('Done'), issue: issue('closed'), card: card('Done', 'CLOSED') }, /column Done/)
+  move('started, issue closed', 'started', { ...assigned('me'), issue: issue('closed', ['me']) }, /issue-closed/)
+  move('dropped login', 'started', { ...moved('In progress'), issue: issue() }, /assignee: wanted me, GitHub shows nobody/)
+
+  review('wrong number', { issue: issue('open', [], { number: 8 }) }, /wrong-issue/)
+  review('a pull request', { issue: issue('open', [], { pull_request: {} }) }, /wrong-issue/)
+  review('transferred', { issue: issue('open', [], { repository_url: 'https://api.github.com/repos/o/s' }), repo: { out: '{"full_name":"o/r"}' } }, /wrong-issue/)
+  review('renamed', { issue: issue('open', [], { repository_url: 'https://api.github.com/repos/o/s' }), repo: { out: '{"full_name":"o/s"}' } }, /column In review/)
+  review('malformed issue', { issue: { out: '{' } }, /bad-answer/)
+  review('gh fails', { issue: { status: 1 } }, /gh-failed/)
+  review('gh missing', {}, /gh-missing/, { env: { PATH: world.at('bare') } })
+  review('missing scope', { board: gqlError('INSUFFICIENT_SCOPES') }, /account me has no project permission; run gh auth refresh -s project/)
+  review('forbidden, no scope', { board: gqlError('FORBIDDEN'), user: account('repo') }, /no project permission/)
+  review('forbidden, has scope', { board: gqlError('FORBIDDEN') }, /gh-failed/)
+  review('account unmeasured', { board: gqlError('INSUFFICIENT_SCOPES'), me: { status: 1 } }, /\(unmeasured\)/)
+  review('no board found', { board: data({ repositoryOwner: { projectV2: null } }) }, /board-missing/)
+  review('board not found', { board: gqlError('NOT_FOUND') }, /board-missing/)
+  review('no field', { board: boardAnswer(null) }, /field-missing/)
+  review('no option', { board: boardAnswer({ id: 'F', options: [] }) }, /column-missing/)
+  review('add answers nothing', { card: noCard(), add: data({}) }, /bad-answer/)
+  move('assigned without the board scope', 'started', { ...assigned('me'), board: gqlError('INSUFFICIENT_SCOPES') }, /assignee me; column: account me has no project permission/)
+
+  const hang = { hang: true }
+  const timed = (name, scenario, more) => {
+    const { took } = review(name, scenario, /timeout/, { limit: 3000, ...more })
+    assert.ok(took >= 3000 && took < 4800, `${name}: ${took}ms`)
+  }
+  timed('gh hangs', { issue: hang })
+  timed('gh hangs late', { issue: { ...issue(), delay: 2000 }, board: hang })
+  timed('one budget for all calls', { issue: { ...issue(), delay: 1600 }, board: { ...boardAnswer(COLUMNS), delay: 1600 } })
+  timed('timeout during the settle', { card: [noCard(), card('Todo'), card('In review')] }, { settle: 10_000 })
+
+  // The log: a row is appended to what is there, and nothing unsafe is written to.
+  const prior = '{"at":1}\n'
+  move('appends', 'review', moved('In review'), /column In review/, { lane: { log: prior } })
+  const unsafe = (name, make) => move(`${name} log`, 'review', moved('In review'), /warning: .*cannot record the attempt in board\.jsonl/, { before: (at) => make(join(laneTask(at), 'board.jsonl'), at) })
+  unsafe('directory', (path) => mkdirSync(path))
+  unsafe('linked', (path, at) => symlinkSync(join(at.repo, 'target'), path))
+  unsafe('pipe', (path) => assert.equal(spawnSync('mkfifo', [path]).status, 0))
+  unsafe('hard-linked', (path, at) => { const to = file(at.at('hard'), ''); rmSync(path, { force: true }); linkSync(to, path) })
+  return count
+}
+
+// `record-pr` through each public command: the journal, the output and the move.
+function recordGate(built) {
+  const world = boardWorld(dir('record'))
+  const node = [process.execPath, join(checkout, 'bin/crew.mjs')]
+  const args = ['record-pr', 'one', '--pr', 'https://github.com/o/r/pull/1']
+  const both = (name, scenario, lane) => {
+    const sides = [node, [built]].map((command) => boardSide(world, command, { args, scenario, env: command === node ? {} : { CREW_NO_NODE: '1' }, before: () => seedLane(world, lane) }))
+    assert.deepEqual(untimed(sides[1].seen), untimed(sides[0].seen), name)
+    return sides[1]
+  }
+  const moving = both('record-pr moves to review', moved('In review'))
+  assert.match(moving.seen.stdout, /board: issue #7: column In review/)
+  assert.equal(rowsOf(moving.seen).length, 1)
+  assert.deepEqual(rowsOf(both('record-pr, no board', moved('x'), { config: null }).seen), [])
+  assert.deepEqual(rowsOf(both('record-pr refused', moved('x'), { journal: [] }).seen), [])
+  // One hang at the public 20 s: the exit status and the journal stay as with no board.
+  const hung = boardSide(world, [built], { args, scenario: { ...moved('x'), issue: { hang: true } }, before: () => seedLane(world) })
+  assert.ok(hung.took >= 20_000 && hung.took < 22_000, `${hung.took}ms`)
+  assert.match(hung.seen.stdout, /warning: issue #7 review: column: timeout/)
+  const without = boardSide(world, [built], { args, scenario: moved('x'), before: () => seedLane(world, { config: null }) })
+  assert.equal(hung.seen.status, without.seen.status)
+  const journal = (side) => untimed(side.seen).files[join(laneTask(world), 'journal.jsonl')]
+  assert.deepEqual(journal(hung), journal(without))
+}
+
+// `crew show` beside Node's, on logs of every kind.
+function showGate(built) {
+  const world = boardWorld(dir('shown'))
+  const row = (at, reason, more = {}) => JSON.stringify({ at, lane: 'one', move: 'review', issue: 7, assignment: { wanted: null, read: null, reason: 'not-this-move' }, column: { wanted: 'In review', read: null, reason }, ...more })
+  const logs = {
+    failed: [row(1, 'timeout')], succeeded: [row(1, 'timeout'), row(2, null)], skipped: [row(1, 'timeout'), row(2, 'card-done')],
+    'slow one last': [row(5, null), row(1, 'timeout')], tie: [row(1, null), row(1, 'gh-failed')], scope: [row(1, 'no-project-scope', { account: 'me' })],
+    'no account': [row(1, 'no-project-scope', { account: null })], 'torn and foreign': ['{', 'null', '[]', '{"at":"x"}', row(1, 'mismatch')], 'nothing readable': ['{'], empty: [],
+  }
+  const node = [process.execPath, join(checkout, 'bin/crew.mjs')]
+  const both = (name, before, args = ['show', 'one']) => {
+    const sides = [node, [built]].map((command) => boardSide(world, command, { args, before: () => { seedLane(world); before?.(join(laneTask(world), 'board.jsonl')) } }))
+    assert.deepEqual(sides[1].seen, sides[0].seen, `show ${name}`)
+    return sides[1].seen
+  }
+  for (const [name, rows] of Object.entries(logs)) {
+    const seen = both(name, (path) => file(path, rows.map((line) => `${line}\n`).join('')))
+    assert.equal(/Warning: board/.test(seen.stdout), ['failed', 'tie', 'scope', 'no account', 'torn and foreign'].includes(name), name)
+  }
+  assert.doesNotMatch(both('no log').stdout, /board/)
+  assert.match(both('a directory log', (path) => mkdirSync(path)).stdout, /board log unreadable/)
+  assert.match(both('a linked log', (path) => symlinkSync(file(world.at('outside'), row(1, 'timeout')), path)).stdout, /board log unreadable/)
+  assert.match(both('a pipe log', (path) => assert.equal(spawnSync('mkfifo', [path]).status, 0)).stdout, /board log unreadable/)
+  both('one role', (path) => file(path, `${row(1, 'timeout')}\n`), ['show', 'one', 'planner'])
+}
+
+// A record-pr move that Node's `show` then reads, from this tree's build.
+function recordProof() {
+  const built = buildCrew('proof-record')
+  const world = boardWorld(dir('record-proof'))
+  seedLane(world)
+  writeFileSync(world.at('scenario.json'), JSON.stringify({ ...moved('In review'), card: card('In progress') }))
+  const options = { cwd: world.repo, env: world.env, encoding: 'utf8', timeout: 30_000 }
+  const out = spawnSync(built, ['record-pr', 'one', '--pr', 'https://github.com/o/r/pull/1'], { ...options, env: { ...world.env, CREW_NO_NODE: '1' } })
+  assert.equal(out.status, 0, out.stderr)
+  assert.match(readFileSync(join(laneTask(world), 'journal.jsonl'), 'utf8'), /"event":"pr"/, 'the PR is recorded')
+  const shown = spawnSync(process.execPath, [join(checkout, 'bin/crew.mjs'), 'show', 'one'], options)
+  assert.equal(shown.status, 0, shown.stderr)
+  assert.match(shown.stdout, /Warning: board: warning: issue #7 review: column: wanted In review, GitHub shows In progress/)
+}
+
+function buildCrew(name) {
+  const built = join(scratch, name)
   const out = spawnSync('blood', ['build', 'crew.main', '-o', built], { cwd: join(checkout, 'blood') })
   assert.equal(out.status, 0, `${out.error ?? ''}${out.stdout}${out.stderr}`)
+  return built
+}
+
+// Under `node --test`: builds this tree's `crew` and proves what an install may write.
+function installProof() {
+  const built = buildCrew('crew')
   const world = boardWorld(dir('proof'))
   const config = file(join(world.record, 'project.json'), '{}\n')
   const roster = file(join(world.record, 'agents.json'), '{}\n')
@@ -642,16 +858,17 @@ if (process.argv[2]) {
     const out = spawnSync('blood', ['build', 'crew.board_gate.main', '-o', gate], { cwd: join(checkout, 'blood') })
     assert.equal(out.status, 0, `${out.error ?? ''}${out.stdout}${out.stderr}`)
     setupGate(binary, gate)
+    recordGate(binary)
+    showGate(binary)
+    console.log(`board moves: ${moveGate(binary, gate)} rows`)
+    const undecided = spawnSync(process.execPath, [join(checkout, 'blood/testdata/finish-world.mjs'), binary, dir('undecided'), 'undecided', gate], { timeout: 60_000 })
+    assert.equal(undecided.status, 0, `${undecided.stdout}${undecided.stderr}`)
     console.log('dispatch check: ok')
   } finally {
     rmSync(scratch, { recursive: true, force: true })
   }
 } else {
-  test('Blood onboard validates before replacing board.json', () => {
-    try {
-      installProof()
-    } finally {
-      rmSync(scratch, { recursive: true, force: true })
-    }
-  })
+  after(() => rmSync(scratch, { recursive: true, force: true }))
+  test('Blood onboard validates before replacing board.json', () => installProof())
+  test('Blood record-pr writes a board attempt Node show can read', () => recordProof())
 }

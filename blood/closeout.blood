@@ -52,6 +52,8 @@ struct Held {
     /// What was done so far. It is printed when the work is over and the claim is gone: a full pipe would
     /// otherwise stop closeout between a checkpoint and the removal it covers.
     lines: Vec<str> = []
+    /// The archived task directory of a lane closed out with its PR merged.
+    merged_task: str = ""
 }
 
 fn Held.say(mut held: Held, line: str) { held.lines.push(line.clone()) }
@@ -1208,6 +1210,7 @@ fails { crew.run_died.Refused } {
             let why = if replay.is_empty() { "" } else { ": ${crew.published_points.terminal(replay)}" }
             held.say("Open points unavailable$why")
         }
+        held.merged_task = std.path.join(std.path.join(archived, base_name(dir)), "task")
     }
 }
 
@@ -1236,6 +1239,11 @@ needs { crew.run_pid.ProbeIo, crew.run_died.WriteIo, std.os.Libc, std.sys.Env, s
             if trouble.is_empty() { trouble = "the lane is closed, but its output could not be written" }
             break
         }
+    }
+    let task = held.merged_task.clone()
+    // An archived lane cannot be closed out again, so lost output does not skip the move.
+    if !task.is_empty() && crew.board.move_board("done", crew.board.lane_spec(task) ?? std.json.Value.Null, task) is .Some(line) {
+        let _ = put("crew closeout: $line", false)
     }
     if trouble.is_empty() { return 0 }
     let _ = complain("crew closeout: $trouble")

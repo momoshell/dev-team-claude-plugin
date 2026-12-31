@@ -97,7 +97,7 @@ fails { std.sys.IoError } {
     crew.child.end_if_stopped(move watcher, ran.stopped || ran.status == "cancelled")?
     if ran.status == "green" { return (true, ran.stdout.clone()) }
     let said = ran.stderr.trim().clone()
-    let why = if said.is_empty() { ran.reason.clone() } else if said.len() > 512 {
+    let why = if !ran.error.is_empty() { ran.error.clone() } else if said.is_empty() { ran.reason.clone() } else if said.len() > 512 {
         let end = 512
         while !said.is_char_boundary(end) { end -= 1 }
         said[0..end].clone()
@@ -312,7 +312,7 @@ fails { std.sys.IoError } {
     let entries: Vec<str> = []
     try {
         entries = crew.lane_core.sorted_names(root)?
-    } catch { std.sys.IoError { path, .. } => s.warn("live lane enumeration", "io error at '$path'") }
+    } catch { std.sys.IoError { path, kind } => s.warn("live lane enumeration", crew.onboard_record.lane_io_text(path, kind)) }
     for entry in entries {
         if !entry.starts_with("dt-") { continue }
         let lane = entry[3..entry.len()].clone()

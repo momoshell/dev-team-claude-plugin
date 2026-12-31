@@ -99,9 +99,9 @@ fn not_run(reason: str) -> Run {
     Run { status: "unmeasured", reason: reason.clone(), code: .None, stdout: "", stderr: "", timed_out: false, unproven: false, stopped: false }
 }
 
-fn unstarted(path: str) -> Run {
+fn unstarted(why: str) -> Run {
     let r = not_run("spawn-error")
-    r.error = "io error at '$path'"
+    r.error = why.clone()
     r
 }
 
@@ -238,7 +238,7 @@ needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
             },
         }
     } catch {
-        std.sys.IoError { path, .. } => unstarted(path),
+        std.sys.IoError { path, kind } => unstarted(crew.onboard_record.lane_io_text(path, kind)),
     }
 }
 
@@ -262,14 +262,14 @@ needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Sig
             crew.suite_lock.open_gate(mut child, held)?
         } catch {
             // A closed input ends the gate with nothing run.
-            std.sys.IoError { path, .. } => {
-                unopened = .Some(path.clone())
+            std.sys.IoError { path, kind } => {
+                unopened = .Some(crew.onboard_record.lane_io_text(path, kind))
                 std.sys.IoChild.close_stdin(mut child)
             },
         }
         try {
             let ran = supervise(mut child, spec.timeout_ms, controls, 0, watcher)?
-            if unopened is .Some(where_to) && !ran.unproven { unstarted(where_to) } else { ran }
+            if unopened is .Some(why) && !ran.unproven { unstarted(why) } else { ran }
         } catch {
             std.sys.IoError { .. } => Run {
                 status: "unmeasured", reason: "cleanup-unproven", code: .None, stdout: "", stderr: "",
@@ -277,7 +277,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Sig
             },
         }
     } catch {
-        std.sys.IoError { path, .. } => unstarted(path),
+        std.sys.IoError { path, kind } => unstarted(crew.onboard_record.lane_io_text(path, kind)),
     }
 }
 

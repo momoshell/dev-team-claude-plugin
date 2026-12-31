@@ -375,9 +375,9 @@ pub fn row(mut lane: Lane, event: str, stage: Option<str>, fields: Vec<(str, std
     try {
         crew.journal.append(lane.journal, crew.record_json.object(all))?
     } catch {
-        std.sys.IoError { path, .. } => {
+        std.sys.IoError { path, kind } => {
             lane.unwritten += 1
-            lane.journal_error = "io error at '$path'"
+            lane.journal_error = crew.onboard_record.lane_io_text(path, kind)
         },
     }
 }
@@ -444,13 +444,13 @@ fails { std.sys.IoError } {
         let ran = crew.seat.run_acp_seat(req, host, { ask => crew.seat.shell_allowed(ask) })?
         result = std.json.Value.parse(ran.result)?
     } catch {
-        crew.seat.Failure { reason, message, usage_partial, detail: members, .. } => {
+        crew.seat.Failure { reason, message, usage_partial, detail: members, io, .. } => {
             // The seat is torn down and its watcher closed: nothing is read, journalled or rerun.
             // In a piece of an overlap the owner ends the process.
             if reason == "acp-session-cancelled" && crew.child.piece() == .Alone { crew.child.end_now() }
             if members.starts_with(",") { detail = crew.record_json.parse("{${members[1..members.len()]}}") ?? std.json.Value.Null }
             if usage_partial is .Some(measured) { partial = crew.record_json.parse(measured) ?? std.json.Value.Null }
-            failure = .Some("$reason $message")
+            failure = .Some("$reason ${if io == "" { message } else { io }}")
             cut = "$reason"
         },
         std.json.Bad { .. } => { failure = .Some("the turn result is not JSON") },
@@ -560,7 +560,7 @@ fn read_return(role: str, turn_id: str, path: str, prior: std.json.Value, outwar
         if checked.outward_drops is .Some(why) { drops = .Some(why.clone()) }
         Read { envelope: checked.envelope.clone(), raw: value.clone(), defects, dropped, drops, error: "", ends: .None }
     } catch {
-        std.sys.IoError { kind, .. } => Read { envelope: .Null, defects: [], dropped: [], error: if kind is .NotFound { "no return file" } else { "return file unreadable" }, ends: .Some(.SeatUnmeasured) },
+        std.sys.IoError { path: file, kind } => Read { envelope: .Null, defects: [], dropped: [], error: if kind is .NotFound { "no return file" } else { "return file unreadable: ${crew.onboard_record.lane_io_text(file, kind)}" }, ends: .Some(.SeatUnmeasured) },
         crew.show_json.Bad { .. } => Read { envelope: .Null, defects: [], dropped: [], error: "return file is not JSON", ends: if object { .None } else { .Some(.EnvelopeRefused) } },
         std.Malformed { .. } => Read { envelope: .Null, defects: [], dropped: [], error: "return file is not UTF-8", ends: .None },
     }
@@ -769,7 +769,11 @@ fails { std.sys.IoError, Unseated } {
             prompt = prompt_for(mut lane, stage, seat, role, crew.record_json.object(asked.clone()), .Some(crew.seat_prompt.Prior { prompt: prompt.clone(), wait_s: seat.wait_s }))?
             stem = "$turn_id.rerun"
         } else {
-            if read.ends is .Some(why) { return held(role, turn_id, why, why_not, read) }
+            if read.ends is .Some(why) {
+                // The turn did not fail, so a return file that could not be read is the error.
+                let unread: Option<str> = if read.error.starts_with("return file unreadable") { .Some(read.error.clone()) } else { .None }
+                return held(role, turn_id, why, unread, read)
+            }
             if repaired { return held(role, turn_id, .EnvelopeRefused, why_not, read) }
             repaired = true
             let defects = read.defects.clone()

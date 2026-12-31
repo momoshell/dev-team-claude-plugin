@@ -162,8 +162,13 @@ fails { std.sys.IoError } {
     let code = ran.code
     let error = ran.error.clone()
     if locked && std.sys.Fs.exists(errfile)? {
-        try { error = "cannot run ${std.sys.Fs.read_text(errfile)?}" } catch {
-            std.Malformed { .. } => { error = "cannot run ${words[0]}" },
+        let unknown: std.sys.IoKind = .Other { code: 0 }
+        try {
+            let said = std.sys.Fs.read_text(errfile)?
+            // A gate of an older binary wrote the program alone.
+            error = if said.starts_with("cannot run ") { said } else { "cannot run ${crew.onboard_record.lane_io_text(said, unknown)}" }
+        } catch {
+            std.Malformed { .. } => { error = "cannot run ${crew.onboard_record.lane_io_text(words[0], unknown)}" },
             _ => ?,
         }
         std.sys.Fs.remove(errfile)?

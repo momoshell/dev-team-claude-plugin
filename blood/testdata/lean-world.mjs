@@ -273,6 +273,8 @@ function act(prompt) {
     if (mode === 'finish-late-review-lock' && nth === 2) spawnSync('sh', ['-c', 'git clone -q -b trunk ../origin.git ../moved && cd ../moved && sed s/^nine$/theirs/ package-lock.json > next && mv next package-lock.json && git commit -qam theirs && git push -q origin trunk'], { cwd: work })
     if (mode === 'finish-late-review-conflict' && nth === 2) spawnSync('sh', ['-c', 'git clone -q -b trunk ../origin.git ../moved && cd ../moved && echo theirs > a.txt && git add -A && git commit -qm theirs && git push -q origin trunk'], { cwd: work })
     if (mode === 'finish-late-review' && nth === 2) spawnSync('sh', ['-c', 'git clone -q -b trunk ../origin.git ../moved && cd ../moved && echo theirs > b.txt && git add -A && git commit -qm theirs && git push -q origin trunk'], { cwd: work })
+    // Every index folder the lane could make is taken, so the tree cannot be read after this review.
+    if (mode === 'cause-tree') spawnSync('sh', ['-c', "for n in $(seq 0 99); do : > '" + task + "/.publish-index.'$n; done"])
     // What the prescribed command shows this reviewer.
     const [, tree] = /changed since tree ([0-9a-f]{40})/.exec(prompt) ?? []
     if (tree) writeFileSync(task + '/delta', spawnSync('git', ['diff', '--name-status', tree], { cwd: work, encoding: 'utf8' }).stdout)
@@ -598,6 +600,7 @@ if (!crew) {
   test('Blood and Node publish the same PR Purpose and source lines', () => proven('pr-source'))
   test('hand-finished red CI keeps the wait result without rereading the PR', () => proven('hand-ci'))
   test('Blood reads each moved-base comparison range only once', () => proven('recheck-reads'))
+  test('Blood lane file errors retain their cause', () => proven('lane-io-errors'))
   test('stopped show refuses report files outside the lane', () => {
     const dir = mkdtempSync(join(tmpdir(), 'lean-world-'))
     try {
@@ -2096,7 +2099,7 @@ if (mine()) {
   assert.equal(stop?.stage, 'second-review', context)
   assert.notEqual(stop.reason, 'runner-threw', context)
   // What failed is still named on its own stage.
-  assert.match(rows.find((row) => row.event === 'stage-end' && row.stage === 'review').outcome.threw, /lane\.reviewer\.3\.jsonl$/, context)
+  assert.match(rows.find((row) => row.event === 'stage-end' && row.stage === 'review').outcome.threw, /lane\.reviewer\.3\.jsonl: File exists$/, context)
 }
 // The lead turn of a spent seat fails inside the pair: the other review is still recorded.
 if (mine()) {
@@ -3139,7 +3142,7 @@ for (const mode of ['proof-after-old-kept-moved-base', 'proof-after-new-kept-mov
   assert.equal(got.result.reason, 'cleanup-unproven', got.context)
   const stop = got.rows.findLast((row) => row.event === 'verdict' && row.status === 'stopped')
   assert.equal(stop.observation.stoppedFor, mode === 'proof-held-io' ? 'runner-threw' : undefined, got.context)
-  if (mode === 'proof-held-io') assert.match(stop.observation.observation.detail, /^io error at /, got.context)
+  if (mode === 'proof-held-io') assert.match(stop.observation.observation.detail, /\/lane\.builder\.3\.jsonl: File exists$/, got.context)
   assert.ok(existsSync(stop.observation.kept), got.context)
 }
 
@@ -3153,4 +3156,112 @@ if (mine()) {
   assert.deepEqual([stop.stage, stop.observation?.reason], ['suite', 'timeout'], got.context)
   const ended = got.rows.findLast((row) => row.event === 'stage-end' && row.stage === 'suite').outcome
   assert.deepEqual([ended.status, ended.reason], ['unmeasured', 'timeout'], got.context)
+}
+
+// A file error that stops a lane names the path and the cause, wherever the lane records it. These run
+// with `all` and, alone, for the test above.
+const causes = () => crew && mine(wanted && 'lane-io-errors')
+const lastLine = (out) => JSON.parse(out.trim().split('\n').at(-1) || '{}')
+
+// A turn finds its session file already there, with the review alone and beside the suite.
+for (const changes of [{}, suite('green')]) {
+  if (!causes()) continue
+  const lane = world('thrown', `thrown-${changes.suite ? 'beside' : 'alone'}`)
+  mkdirSync(join(lane.task, 'lean/reviewer'), { recursive: true })
+  writeFileSync(join(lane.task, 'lean/reviewer/lane.reviewer.3.jsonl'), '')
+  const got = ran(lane, changes)
+  assert.equal(got.result.reason, 'runner-threw', got.context)
+  assert.match(verdictOf(lane).observation.detail, /\/lane\.reviewer\.3\.jsonl: File exists$/, got.context)
+}
+
+// The seat cannot make its runtime, so the turn and its rerun fail without an envelope.
+if (causes()) {
+  const lane = world('thrown', 'thrown-runtime')
+  writeFileSync(join(dirname(lane.task), 'seat-runtime'), '')
+  const got = ran(lane, {})
+  assert.equal(got.result.reason, 'seat-unmeasured', got.context)
+  assert.match(verdictOf(lane).observation.error, /\/seat-runtime[^:]*: File exists$/, got.context)
+}
+
+// One suite command that is not there, then one that may not run: alone on `judge`, beside the review on
+// `build`, and behind the gate of a locked suite.
+for (const [name, changes, locked] of [['alone', { tier: 'judge', roster: judged }, false], ['beside', {}, false], ['locked', {}, true]]) {
+  if (!causes()) continue
+  for (const [state, cause] of [['absent', 'No such file or directory'], ['denied', 'Permission denied']]) {
+    const lane = world('cause', `cause-${name}-${state}`)
+    const command = join(lane.root, 'suite-command')
+    if (state === 'denied') writeFileSync(command, '', { mode: 0o644 })
+    const got = ran(lane, { ...changes, suite: { command, args: [] }, suiteLock: locked })
+    const said = `${locked ? 'cannot run ' : ''}${command}: ${cause}`
+    assert.deepEqual([got.checks[0]?.result.reason, got.checks[0]?.result.error], ['spawn-error', { code: null, message: said }], got.context)
+    assert.equal(verdictOf(lane).observation.error?.message, said, got.context)
+  }
+}
+
+if (causes()) {
+  const lane = world('lock-unusable', 'cause-lock')
+  writeFileSync(join(lane.work, '.git/crew-suite-lock'), '')
+  const got = ran(lane, { ...suite('green'), suiteLock: true })
+  assert.equal(got.result.reason, 'suite-lock-unavailable', got.context)
+  assert.match(got.checks[0].result.error.message, /\/crew-suite-lock: File exists$/, got.context)
+}
+
+// The tree cannot be read after a review.
+if (causes()) {
+  const lane = world('cause-tree')
+  const got = ran(lane, {})
+  assert.equal(got.result.reason, 'dirty-worktree', got.context)
+  assert.match(verdictOf(lane).observation.detail, /\/\.publish-index\.99: File exists$/, got.context)
+}
+
+// The record of a pause cannot be written.
+if (causes()) {
+  const lane = world('rounds', 'cause-pause')
+  const out = await pausedRun(lane, BLOOD, 'planner', BLOOD_PAUSE, {}, () => mkdirSync(join(lane.task, `continuation-${invocations(lane)[0].slice('pause-'.length)}.json.tmp`)))
+  const context = `${out.out}\n${JSON.stringify(lane.rows().slice(-4))}`
+  assert.equal(verdictOf(lane)?.reason, 'runner-threw', context)
+  assert.match(verdictOf(lane).observation.threw, /\/continuation-[^/]+\.json\.tmp: Is a directory$/, context)
+}
+
+// A journal that takes no row, and a spec that is not there.
+if (causes()) {
+  const lane = world('journal', 'cause-journal')
+  mkdirSync(join(lane.task, 'journal.jsonl'))
+  const got = lane.lean()
+  const result = lastLine(got.stdout)
+  assert.ok(result.journal?.unwritten > 0, `${got.stderr}\n${got.stdout}`)
+  assert.match(result.journal.error.message, /\/journal\.jsonl: Is a directory$/, got.stdout)
+  const absent = join(lane.root, 'absent.json')
+  const unread = spawnSync(crew, ['lean', absent], { cwd: lane.work, env: { ...lane.env, CREW_BLOOD_LOOP: '1' }, encoding: 'utf8', timeout: 60000 })
+  assert.deepEqual([unread.status, unread.stderr.trim(), lastLine(unread.stdout).reason], [1, `crew lean: ${absent}: No such file or directory`, 'invalid-input'])
+}
+
+// A held build that is finished cannot write its report.
+if (causes()) {
+  const lane = world('finish-build', 'cause-finish')
+  const roster = { files: [], overrides: { planner: seat, builder: { ...seat, rounds: 1 }, reviewer: { ...seat, rounds: 1 } } }
+  assert.equal(lane.lean({ roster }).status, 1)
+  const notes = join(lane.root, 'guidance.md')
+  writeFileSync(notes, 'greet the reader by name\n')
+  writeFileSync(join(lane.task, 'lean.json'), JSON.stringify({ ...lane.spec, roster, ...suite('green') }))
+  const spec = nodeVerb(lane, ['lane', '--return', notes])
+  mkdirSync(join(lane.task, 'finish-report.json'))
+  const got = ran(lane, spec)
+  assert.match(verdictOf(lane).observation.detail, /\/finish-report\.json: Is a directory$/, got.context)
+  assert.ok(!got.rows.some((row) => row.event === 'finish-ready'), got.context)
+}
+
+// A planning return whose planner turn finds its session file already there.
+if (causes()) {
+  const lane = world('plan-question', 'cause-planning')
+  assert.equal(lane.lean().status, 1)
+  const stopped = lane.rows().length
+  const notes = join(lane.root, 'guidance.md')
+  writeFileSync(notes, 'greet the reader by name\n')
+  writeFileSync(join(lane.task, 'lean.json'), JSON.stringify({ ...lane.spec, ...suite('green') }))
+  const spec = nodeVerb(lane, ['lane', '--return', notes])
+  writeFileSync(join(lane.task, 'lean/planner/lane.planner.2.jsonl'), '')
+  const got = ran(lane, spec)
+  assert.ok(got.rows.slice(stopped).some((row) => row.event === 'stage-start' && row.stage === 'plan'), got.context)
+  assert.match(verdictOf(lane).observation.detail, /\/lane\.planner\.2\.jsonl: File exists$/, got.context)
 }

@@ -146,18 +146,33 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
 /// The tree the worktree holds now, read through a copy of the index so the live one is untouched.
 pub fn snapshot(at: Checkout) -> Option<str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    let .Some(live) = read(at, ["rev-parse", "--path-format=absolute", "--git-path", "index"]) else { return .None }
+    match snapshot_or_why(at) {
+        .Ok(tree) => .Some(tree.clone()),
+        .Err(_) => .None,
+    }
+}
+
+/// `snapshot`, else the path and cause of the file error that stopped it, empty when Git did.
+pub fn snapshot_or_why(at: Checkout) -> Result<str, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let .Some(live) = read(at, ["rev-parse", "--path-format=absolute", "--git-path", "index"]) else { return .Err("") }
     // A folder of its own, made by this call and no other, so nothing found there is overwritten or removed.
     let own = ""
+    let why = ""
     for n in 0..100 {
         let dir = "${at.task_dir}/.publish-index.$n"
-        let made = try { std.sys.Fs.create_dir_mode(dir, 0o700)?; true } catch { std.sys.IoError { .. } => false }
+        let made = try { std.sys.Fs.create_dir_mode(dir, 0o700)?; true } catch {
+            std.sys.IoError { path, kind } => {
+                why = crew.onboard_record.lane_io_text(path, kind)
+                false
+            },
+        }
         if made {
             own = dir
             break
         }
     }
-    if own.is_empty() { return .None }
+    if own.is_empty() { return .Err(why) }
     let index = "$own/index"
     try {
         // The copy keeps the time of the index: Git reads a file again when its time is not before that,
@@ -166,9 +181,9 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         let _ = std.sys.Fs.copy_file(live, index)?
         std.sys.Fs.set_times(index, .Omit, .At { value: from.modified })?
     } catch {
-        std.sys.IoError { .. } => {
+        std.sys.IoError { path, kind } => {
             std.sys.Fs.remove_tree(own) ?? ()
-            return .None
+            return .Err(crew.onboard_record.lane_io_text(path, kind))
         },
     }
     let env = crew.checks.git_env()
@@ -178,10 +193,20 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     try {
         std.sys.Fs.remove_tree(own)?
     } catch {
-        std.sys.IoError { .. } => { return .None },
+        std.sys.IoError { path, kind } => { return .Err(crew.onboard_record.lane_io_text(path, kind)) },
     }
-    if added.status != "green" || written.status != "green" { return .None }
-    .Some(written.stdout.trim().clone())
+    if added.status != "green" || written.status != "green" { return .Err("") }
+    .Ok(written.stdout.trim().clone())
+}
+
+/// `.None` while the worktree holds `tree`. Else the file error that kept it from being read, empty
+/// when there was none.
+pub fn not_held(at: Checkout, tree: str) -> Option<str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    match snapshot_or_why(at) {
+        .Ok(seen) => if seen == tree { .None } else { .Some("") },
+        .Err(why) => .Some(why.clone()),
+    }
 }
 
 /// `withoutIssueTokens`: prose can never close or reference an issue.
@@ -224,7 +249,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     let .Some(branch) = read(at, ["symbolic-ref", "--short", "HEAD"]) else { return refused(.DirtyWorktree, "HEAD is detached") }
     if branch != at.branch || head(at) != .Some(parent.clone()) { return refused(.DirtyWorktree, "the checkout moved after review") }
     if busy(at) { return refused(.DirtyWorktree, "the checkout has a merge, lock or unmerged path in progress") }
-    if snapshot(at) != .Some(tree.clone()) { return refused(.DirtyWorktree, "the worktree is not the reviewed tree") }
+    if not_held(at, tree) is .Some(why) { return refused(.DirtyWorktree, if why.is_empty() { "the worktree is not the reviewed tree" } else { "the lane tree could not be read: $why" }) }
     if read(at, ["rev-parse", "$parent^{tree}"]) == .Some(tree.clone()) { return refused(.CommitFailed, "nothing-to-commit") }
     let .Some(made) = read(at, ["commit-tree", tree.clone(), "-p", parent.clone(), "-m", text.clone()]) else { return refused(.CommitFailed, "commit-tree failed") }
     let moved = git(at, ["update-ref", "refs/heads/${at.branch}", made.clone(), parent.clone()])

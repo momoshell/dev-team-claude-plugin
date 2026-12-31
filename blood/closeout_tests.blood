@@ -181,6 +181,9 @@ test "output that has to wait holds no claim, stops no work and loses no file" {
 @timeout(ms: 180000)
 test "a paused lane is archived with its pause record, and open-findings turns are printed" { provide { std.sys.Host } { same("56")? } }
 
+@timeout(ms: 180000)
+test "a merged lane's card moves to done, also while nobody reads the output" { provide { std.sys.Host } { same("57")? } }
+
 test "closeout ends a program at its limit with SIGTERM, so that Git removes its lock files" { provide { std.sys.Host, std.sys.ProcSys } {
     let dir = std.test.TempDir.new()?
     defer std.test.TempDir.close(move dir) ?? ()

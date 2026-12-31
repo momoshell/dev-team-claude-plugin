@@ -784,10 +784,13 @@ fn members_of(lane: str, crew_path: str) -> Vec<Member> needs { ShowRead } fails
 }
 
 fn listing(lane: str, found: Lane, journal: Journal, members: Vec<Member>, incomplete: bool) -> str
-needs { std.sys.Fs, std.sys.Clock, ShowRead, crew.run_pid.ProbeIo } fails { Refusal } {
+needs { std.os.Libc, std.sys.Fs, std.sys.Clock, ShowRead, crew.run_pid.ProbeIo } fails { Refusal } {
     let journal_path = join(found.dir, "task/journal.jsonl")
     let died = !found.archived && crew.lane_core.within(found.dir, journal_path) && crew.lane_source.dead_run(found.dir, journal.rows)
     let out = heading(journal, died)
+    if crew.board.show_warning(found.dir, join(found.dir, "task")) is .Some(warning) {
+        out.push("Warning: ${crew.show_json.hold(warning)}\n\n")
+    }
     out.push(checkpoint_line(journal.rows, lane, found.archived))
     for member in members {
         let seat = seat_of(member.value)
@@ -822,7 +825,7 @@ needs { std.sys.Fs, std.sys.Clock, ShowRead, crew.run_pid.ProbeIo } fails { Refu
 
 /// What `crew show` prints on standard output.
 pub fn show_lane(lane: str, role: Option<str>, json: bool) -> str
-needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ShowRead, crew.run_pid.ProbeIo } fails { Refusal } {
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, ShowRead, crew.run_pid.ProbeIo } fails { Refusal } {
     if !crew.lane_source.is_lane(lane) { fail refusal("${quoted(crew.show_json.hold(lane))} is not a lane name: lowercase letters, digits and -") }
     if json && role is .None { fail refusal("--json needs a role") }
     if role is .Some(name) && !crew.lane_source.role_name(name) { fail refusal("${quoted(crew.show_json.hold(name))} is not a role name") }
@@ -884,7 +887,7 @@ fn one_line(message: str) -> str {
     out
 }
 
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, ShowRead, crew.run_pid.ProbeIo } {
+pub fn run(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, ShowRead, crew.run_pid.ProbeIo } {
     let flags: Vec<str> = []
     let rest: Vec<str> = []
     for arg in args {

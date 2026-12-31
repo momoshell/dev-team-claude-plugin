@@ -1,5 +1,5 @@
-/// The project board setup of `crew/board.mjs`: `board.json` and `crew onboard --boards` and
-/// `--board <draft.json>`. Moving cards and `task/board.jsonl` are not ported.
+/// `crew/board.mjs`: `board.json`, `crew onboard --boards` and `--board <draft.json>`, and the move of
+/// a lane's issue and card with its row in `task/board.jsonl`.
 namespace crew.board
 
 pub const BOARD_FILE: str = "board.json"
@@ -11,6 +11,11 @@ pub const FAILURES: [str; 12] = ["mismatch", "timeout", "gh-missing", "gh-failed
 const SCOPE_COMMAND: str = "gh auth refresh -s project"
 const STOPPED: str = "stopped by a signal"
 const BUDGET_MS: u64 = 20000
+const ADDED_CARD_SETTLE_MS: u64 = 3000
+const BOARD_LOG: str = "board.jsonl"
+const CARD_QUERY: str = r#"query($issue:ID!,$field:String!,$after:String){node(id:$issue){... on Issue{state projectItems(first:50,includeArchived:true,after:$after){pageInfo{hasNextPage endCursor} nodes{id isArchived project{id} fieldValueByName(name:$field){... on ProjectV2ItemFieldSingleSelectValue{name}}}}}}}"#
+const ADD_CARD: str = r#"mutation($project:ID!,$content:ID!){addProjectV2ItemById(input:{projectId:$project,contentId:$content}){item{id}}}"#
+const SET_COLUMN: str = r#"mutation($project:ID!,$item:ID!,$field:ID!,$option:String!){updateProjectV2ItemFieldValue(input:{projectId:$project,itemId:$item,fieldId:$field,value:{singleSelectOptionId:$option}}){projectV2Item{id}}}"#
 // shortcut: 20 pages of 50 bounds an issue on 1000 boards; raise it if one is ever on more.
 const MAX_PAGES: u64 = 20
 const PROPOSED: [str; 4] = ["In progress", "In review", "Blocked", "Done"]
@@ -148,6 +153,19 @@ struct Gh {
     probe: crew.checks.Probe
     /// A stop signal was taken: nothing more is run or written.
     stopped: bool
+    /// The account a denied write was measured for, and the signed-in one once it was read.
+    denied: str
+    me: str
+}
+
+/// Waits `ns` for a stop signal, and marks `gh` when one came.
+fn await_stop(mut gh: Gh, ns: u64, watcher: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    try {
+        if std.sys.Signals.wait(watcher, .Some(ns))? is .Some(_) { gh.stopped = true }
+    } catch {
+        // A watcher that cannot be read took no signal.
+        std.sys.IoError { kind, .. } => { let _ = kind },
+    }
 }
 
 /// `gh api --hostname github.com <args>`. Nothing starts after the deadline, and a late answer is dropped.
@@ -156,6 +174,7 @@ needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
 fails { Fault } {
     let now = std.sys.Clock.now()
     if now >= gh.until_ns { fail Fault { reason: "timeout" } }
+    await_stop(mut gh, 0, watcher)
     if gh.stopped { fail Fault { reason: "gh-failed" } }
     let full = ["api", "--hostname", "github.com"].to_vec()
     for arg in args { full.push(arg.clone()) }
@@ -218,8 +237,9 @@ fails { Fault } {
         if forbidden {
             let denied = false
             try {
-                let (_, write) = read_access(mut gh, watcher)?
+                let (login, write) = read_access(mut gh, watcher)?
                 denied = write == "no"
+                if denied { gh.denied = login.clone() }
             } catch {
                 Fault { reason } => if reason == "timeout" { fail Fault { reason: "timeout" } },
             }
@@ -247,17 +267,674 @@ fails { Fault } {
             flags.push("after=$cursor")
         }
         let found = at(.Some(graphql(mut gh, query, flags, watcher)?), path)
-        let .Some(nodes) = list_of(at(found, ["nodes"])) else { fail Fault { reason: "bad-answer" } }
-        for node in nodes { all.push(node.clone()) }
-        let more: Option<bool> = match at(found, ["pageInfo", "hasNextPage"]) {
-            .Some(value) => crew.record_json.boolean(value),
-            .None => .None,
-        }
-        if more == .Some(false) { return all }
-        after = text_of(at(found, ["pageInfo", "endCursor"]))
-        if more != .Some(true) || after.is_none() { fail Fault { reason: "bad-answer" } }
+        for node in page_nodes(found)? { all.push(node.clone()) }
+        after = page_after(found)?
+        if after.is_none() { return all }
     }
     fail Fault { reason: "bad-answer" }
+}
+
+fn page_nodes(found: Option<std.json.Value>) -> Vec<std.json.Value> fails { Fault } {
+    let .Some(nodes) = list_of(at(found, ["nodes"])) else { fail Fault { reason: "bad-answer" } }
+    nodes
+}
+
+/// The cursor of the next page, or `.None` after the last.
+fn page_after(found: Option<std.json.Value>) -> Option<str> fails { Fault } {
+    let more: Option<bool> = match at(found, ["pageInfo", "hasNextPage"]) {
+        .Some(value) => crew.record_json.boolean(value),
+        .None => .None,
+    }
+    if more == .Some(false) { return .None }
+    let after = text_of(at(found, ["pageInfo", "endCursor"]))
+    if more != .Some(true) || after.is_none() { fail Fault { reason: "bad-answer" } }
+    after
+}
+
+// --- The move ---
+
+fn dir_names(dir: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in dir.split("/") { if part != "" { out.push(part.clone()) } }
+    out
+}
+
+/// What one row says of the assignment or of the column.
+struct Record {
+    wanted: Option<str>
+    read: std.json.Value
+    reason: Option<str>
+}
+
+fn record_value(record: Record) -> std.json.Value {
+    crew.record_json.object([("wanted", or_null(record.wanted)), ("read", record.read.clone()), ("reason", or_null(record.reason))].to_vec())
+}
+
+fn or_null(value: Option<str>) -> std.json.Value {
+    if value is .Some(s) { std.json.Value.Str { value: s.clone() } } else { std.json.Value.Null }
+}
+
+fn string(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+/// `gh api` for one JSON object.
+fn rest(mut gh: Gh, args: Vec<str>, watcher: std.sys.SignalWatcher) -> std.json.Value
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { Fault } {
+    let got = run(mut gh, args, watcher)?
+    if got.status != "green" { fail Fault { reason: "gh-failed" } }
+    let .Some(body) = crew.record_json.parse(got.stdout) else { fail Fault { reason: "bad-answer" } }
+    if crew.record_json.fields(body).is_none() { fail Fault { reason: "bad-answer" } }
+    body
+}
+
+/// The login a denied write was measured for, else the signed-in one.
+fn account(mut gh: Gh, watcher: std.sys.SignalWatcher) -> str
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { Fault } {
+    if gh.me != "" { return gh.me.clone() }
+    if gh.denied != "" {
+        gh.me = gh.denied.clone()
+    } else {
+        let login = get(rest(mut gh, ["user"].to_vec(), watcher)?, "login")
+        if !is_login(login) { fail Fault { reason: "bad-answer" } }
+        gh.me = text_of(login) ?? ""
+    }
+    gh.me.clone()
+}
+
+fn same_name(a: str, b: str) -> bool {
+    crew.onboard_record.lower(a) == crew.onboard_record.lower(b)
+}
+
+struct Issue {
+    state: str
+    id: str
+    assignees: Vec<str>
+}
+
+/// The lane's own issue: a transfer, or a pull request at its number, is refused.
+fn read_issue(mut gh: Gh, repo: str, issue: i64, watcher: std.sys.SignalWatcher) -> Issue
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { Fault } {
+    let body = rest(mut gh, ["repos/$repo/issues/$issue"].to_vec(), watcher)?
+    let state = text_of(get(body, "state")) ?? ""
+    let users = list_of(get(body, "assignees"))
+    let id = get(body, "node_id")
+    if (state != "open" && state != "closed") || users.is_none() || !is_name(id) { fail Fault { reason: "bad-answer" } }
+    let parts = (text_of(get(body, "repository_url")) ?? "").split("/")
+    let n = parts.len()
+    let home = if n >= 4 && parts[n - 3] == "repos" && parts[n - 2] != "" && parts[n - 1] != "" { "${parts[n - 2]}/${parts[n - 1]}" } else { "" }
+    let number: Option<i64> = match get(body, "number") {
+        .Some(value) => crew.record_json.integer(value),
+        .None => .None,
+    }
+    if home == "" || number.is_none() { fail Fault { reason: "bad-answer" } }
+    let pull = match get(body, "pull_request") {
+        .Some(value) => !(value.is_null() || crew.record_json.boolean(value) == .Some(false) || text_of(.Some(value.clone())) == .Some("") || crew.record_json.integer(value) == .Some(0)),
+        .None => false,
+    }
+    let wrong = pull || number != .Some(issue)
+    // A renamed repository redirects too, and GitHub then answers with its new name under the old one.
+    if !wrong && !same_name(home, repo) {
+        let full = text_of(get(rest(mut gh, ["repos/$repo"].to_vec(), watcher)?, "full_name"))
+        if !(full is .Some(name) && same_name(name, home)) { fail Fault { reason: "wrong-issue" } }
+    }
+    if wrong { fail Fault { reason: "wrong-issue" } }
+    let assignees: Vec<str> = []
+    for user in users ?? [] { assignees.push(text_of(get(user, "login")) ?? "") }
+    Issue { state: state.clone(), id: text_of(id) ?? "", assignees }
+}
+
+fn assign(mut gh: Gh, repo: str, issue: i64, mut record: Record, watcher: std.sys.SignalWatcher)
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { Fault } {
+    if record.wanted == .Some("@me") { record.wanted = .Some(account(mut gh, watcher)?) }
+    let wanted = record.wanted ?? ""
+    let _ = read_issue(mut gh, repo, issue, watcher)?
+    let _ = rest(mut gh, ["-X", "POST", "repos/$repo/issues/$issue/assignees", "-f", "assignees[]=$wanted"].to_vec(), watcher)?
+    let after = read_issue(mut gh, repo, issue, watcher)?
+    let names: Vec<std.json.Value> = []
+    let found = false
+    for name in after.assignees {
+        names.push(string(name))
+        if same_name(name, wanted) { found = true }
+    }
+    record.read = std.json.Value.List { items: names.items }
+    record.reason = if found { .None } else { .Some("mismatch") }
+}
+
+/// A `gh` field flag for a value of an answer. A missing one is left out.
+fn flag(mut into: Vec<str>, key: str, value: Option<std.json.Value>) {
+    if value is .Some(found) {
+        into.push(if found.is_number() { "-F" } else { "-f" })
+        into.push("$key=${shown(value)}")
+    }
+}
+
+struct Card {
+    id: Option<std.json.Value>
+    archived: bool
+    column: Option<str>
+}
+
+/// The issue's state and its card on this board, from one answer. A partial one is never read as
+/// safe to write.
+fn read_card(mut gh: Gh, issue: str, project: str, field: str, watcher: std.sys.SignalWatcher) -> (str, Option<Card>)
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { Fault } {
+    let after: Option<str> = .None
+    let unnamed = false
+    for _ in 0..MAX_PAGES {
+        let flags = ["-f", "issue=$issue", "-f", "field=$field"].to_vec()
+        if after is .Some(cursor) {
+            flags.push("-f")
+            flags.push("after=$cursor")
+        }
+        let node = at(.Some(graphql(mut gh, CARD_QUERY, flags, watcher)?), ["node"])
+        let state = text_of(at(node, ["state"])) ?? ""
+        if state != "OPEN" && state != "CLOSED" { fail Fault { reason: "bad-answer" } }
+        let found = at(node, ["projectItems"])
+        let nodes = page_nodes(found)?
+        for item in nodes {
+            if text_of(at(.Some(item.clone()), ["project", "id"])) != .Some(project.clone()) { continue }
+            let id = get(item, "id")
+            let archived: Option<bool> = match get(item, "isArchived") {
+                .Some(value) => crew.record_json.boolean(value),
+                .None => .None,
+            }
+            let value = get(item, "fieldValueByName")
+            let column = text_of(at(value, ["name"]))
+            let unset = value is .Some(v) && v.is_null()
+            if !is_name(id) || archived.is_none() || (!unset && (column ?? "") == "") { fail Fault { reason: "bad-answer" } }
+            return (crew.onboard_record.lower(state), .Some(Card { id, archived: archived ?? false, column }))
+        }
+        for item in nodes {
+            if text_of(at(.Some(item.clone()), ["project", "id"])).is_none() { unnamed = true }
+        }
+        after = page_after(found)?
+        if after.is_none() {
+            // A node that does not name its project may be the card, so it cannot be called absent.
+            if unnamed { fail Fault { reason: "bad-answer" } }
+            return (crew.onboard_record.lower(state), .None)
+        }
+    }
+    fail Fault { reason: "bad-answer" }
+}
+
+fn state_skip(event: str, state: str) -> Option<str> {
+    if event == "done" { return if state == "closed" { .None } else { .Some("issue-open") } }
+    if state == "closed" { .Some("issue-closed") } else { .None }
+}
+
+/// The one check in front of every column write, on what GitHub says now.
+fn held(event: str, done: Option<str>, state: str, card: Option<Card>, mut record: Record) -> bool {
+    let column: Option<str> = .None
+    let archived = false
+    if card is .Some(found) {
+        column = found.column.clone()
+        archived = found.archived
+    }
+    let in_done = done.is_some() && column == done
+    let reason = state_skip(event, state)
+    if reason.is_none() && archived { reason = .Some("card-archived") }
+    if reason.is_none() && (event == "review" || event == "stopped") && in_done { reason = .Some("card-done") }
+    if reason.is_none() { return false }
+    record.read = if column is .Some(name) { string(name) } else { .Null }
+    record.reason = reason
+    true
+}
+
+/// What every column write of one move shares.
+struct Column {
+    project: Option<std.json.Value>
+    field: Option<std.json.Value>
+    option: Option<std.json.Value>
+}
+
+fn write_column(mut gh: Gh, to: Column, card: Option<Card>, watcher: std.sys.SignalWatcher)
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { Fault } {
+    let .Some(found) = card else { fail Fault { reason: "card-missing" } }
+    let flags: Vec<str> = []
+    flag(mut flags, "project", to.project)
+    flag(mut flags, "item", found.id)
+    flag(mut flags, "field", to.field)
+    flag(mut flags, "option", to.option)
+    let _ = graphql(mut gh, SET_COLUMN, flags, watcher)?
+}
+
+fn move_card(mut gh: Gh, event: str, repo: str, issue: i64, config: std.json.Value, mut record: Record, settle_ms: u64, watcher: std.sys.SignalWatcher)
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { Fault } {
+    let found = read_issue(mut gh, repo, issue, watcher)?
+    if state_skip(event, found.state) is .Some(reason) {
+        record.reason = .Some(reason.clone())
+        return
+    }
+    let field = text_of(at(.Some(config.clone()), ["project", "field"])) ?? "Status"
+    let number: i64 = match at(.Some(config.clone()), ["project", "number"]) {
+        .Some(value) => crew.record_json.integer(value) ?? 0,
+        .None => 0,
+    }
+    let owner = text_of(at(.Some(config.clone()), ["project", "owner"])) ?? ""
+    let data = graphql(mut gh, BOARD_QUERY, ["-f", "owner=$owner", "-F", "number=$number", "-f", "field=$field"].to_vec(), watcher)?
+    let board = at(.Some(data), ["repositoryOwner", "projectV2"])
+    let project = at(board, ["id"])
+    if (text_of(project) ?? "") == "" { fail Fault { reason: "board-missing" } }
+    let field_id = at(board, ["field", "id"])
+    let options = list_of(at(board, ["field", "options"]))
+    if (text_of(field_id) ?? "") == "" || options.is_none() { fail Fault { reason: "field-missing" } }
+    let wanted = (record.wanted ?? "").clone()
+    let chosen: Option<std.json.Value> = .None
+    for option in options ?? [] {
+        if text_of(get(option, "name")) == .Some(wanted.clone()) {
+            chosen = .Some(option.clone())
+            break
+        }
+    }
+    let .Some(option) = chosen else { fail Fault { reason: "column-missing" } }
+    let id = text_of(project) ?? ""
+    let to = Column { project: project.clone(), field: field_id, option: get(option, "id") }
+    let done = text_of(at(.Some(config.clone()), ["columns", "done"]))
+    let (state, card) = read_card(mut gh, found.id, id, field, watcher)?
+    if held(event, done, state, card, mut record) { return }
+    let added = card.is_none()
+    if added {
+        let flags: Vec<str> = []
+        flag(mut flags, "project", to.project)
+        flags.push("-f")
+        flags.push("content=${found.id}")
+        let answer = graphql(mut gh, ADD_CARD, flags, watcher)?
+        if (text_of(at(.Some(answer), ["addProjectV2ItemById", "item", "id"])) ?? "") == "" { fail Fault { reason: "bad-answer" } }
+        // A board workflow may already have changed the new card.
+        let (now_state, now_card) = read_card(mut gh, found.id, id, field, watcher)?
+        state = now_state
+        card = now_card
+        if held(event, done, state, card, mut record) { return }
+        if card.is_none() { fail Fault { reason: "card-missing" } }
+    }
+    write_column(mut gh, to, card, watcher)?
+    if added {
+        let now = std.sys.Clock.now()
+        let left = if now >= gh.until_ns { 0 } else { gh.until_ns - now }
+        let settle = settle_ms * 1000000
+        await_stop(mut gh, if settle < left { settle } else { left }, watcher)
+        if std.sys.Clock.now() >= gh.until_ns { fail Fault { reason: "timeout" } }
+    }
+    let (seen_state, seen) = read_card(mut gh, found.id, id, field, watcher)?
+    if seen is .Some(shown_card) && shown_card.column != .Some(wanted.clone()) {
+        if held(event, done, seen_state, seen, mut record) { return }
+        write_column(mut gh, to, seen, watcher)?
+        let (_, again) = read_card(mut gh, found.id, id, field, watcher)?
+        seen = again
+    }
+    let column: Option<str> = .None
+    if seen is .Some(last) { column = last.column.clone() }
+    record.read = if column is .Some(name) { string(name) } else { .Null }
+    record.reason = if seen.is_none() { .Some("card-missing") } else if column == .Some(wanted.clone()) { .None } else { .Some("mismatch") }
+}
+
+/// The issue a lane moves: the first it closes, or for `started` the one its source names.
+fn board_issue(spec: std.json.Value, event: str) -> Option<i64> {
+    let closes = list_of(get(spec, "closes")) ?? []
+    if closes.len() > 0 && crew.record_json.integer(closes[0]) is .Some(n) && n > 0 { return .Some(n) }
+    if event != "started" { return .None }
+    let source = text_of(get(spec, "source")) ?? ""
+    if !source.starts_with("issue ") || source.len() < 7 || source.byte(6) == '0' { return .None }
+    for i in 6..source.len() {
+        if source.byte(i) < '0' || source.byte(i) > '9' { return .None }
+    }
+    try {
+        let n = std.num.parse_u64(source[6..source.len()].clone())?
+        if n <= 9007199254740991 { .Some(n.to_i64()) } else { .None }
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Why a file could not be read. `code` is the system's name for it, or a sentence.
+struct Unread {
+    code: str
+}
+
+/// Reads a regular file without blocking: a named pipe or device is an error, never a hang.
+fn read_fd(path: str, flags: i32) -> str needs { std.os.Libc, std.sys.Fs } fails { Unread } {
+    try {
+        let fd = std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK | flags, 0u32)?
+        defer std.os.close_quiet(move fd)
+        if (std.sys.stat_mode(std.os.Fd.fstat(fd)?) & 61440u16) != 32768u16 { fail Unread { code: "$path is not a regular file" } }
+        std.sys.decode_utf8_lossy(std.sys.Fs.read_regular_bounded_fd(fd, 1073741824)?.view_of().to_vec())
+    } catch {
+        std.os.Errno { code } => fail Unread { code: std.os.Errno.name(std.os.Errno { code }) },
+        std.sys.IoError { kind, .. } => fail Unread { code: crew.journal.error_code(kind) },
+        Unread { code } => fail Unread { code },
+    }
+}
+
+/// One line at the end of the log. A second name for it could be the lane journal, so only a file
+/// with one link is appended to.
+fn append_row(path: str, line: str) -> bool needs { std.os.Libc } {
+    try {
+        let flags = std.os.O_WRONLY | std.os.O_APPEND | std.os.O_CREAT | std.os.O_NONBLOCK | std.os.o_nofollow()
+        let fd = std.os.open(path, flags, 384u32)?
+        defer std.os.close_quiet(move fd)
+        let found = std.os.Fd.fstat(fd)?
+        if (std.sys.stat_mode(found) & 61440u16) != 32768u16 || std.sys.stat_nlink(found) != 1 { return false }
+        let raw = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
+        std.os.Libc.write(raw, std.bytes.of_str(line).view_of())? == line.len().to_i64()
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+/// A lane's spec, read from where its task directory is now.
+pub fn lane_spec(task_dir: str) -> Option<std.json.Value> needs { std.os.Libc, std.sys.Fs } {
+    try {
+        let spec = crew.record_json.parse(read_fd("$task_dir/lean.json", 0)?)?
+        if crew.record_json.fields(spec).is_none() { return .None }
+        .Some(spec)
+    } catch {
+        Unread { .. } => .None,
+    }
+}
+
+fn failed(field: Option<std.json.Value>) -> bool {
+    FAILURES.to_vec().contains(text_of(at(field, ["reason"])) ?? "")
+}
+
+fn board_failed(row: std.json.Value) -> bool {
+    failed(get(row, "assignment")) || failed(get(row, "column"))
+}
+
+fn element(value: std.json.Value) -> str {
+    if value.is_null() { "" } else { shown(.Some(value.clone())) }
+}
+
+/// The one line that says what a row holds.
+fn board_line(row: std.json.Value) -> str {
+    let warning = board_failed(row)
+    let parts: Vec<str> = []
+    for (label, key) in [("assignee", "assignment"), ("column", "column")] {
+        let .Some(field) = get(row, key) else { continue }
+        let reason = get(field, "reason")
+        let why = text_of(reason) ?? ""
+        if why == "not-this-move" || why == "no-board" { continue }
+        let read = match get(field, "read") {
+            .Some(value) => match crew.record_json.list(value) {
+                .Some(all) => {
+                    let names: Vec<str> = []
+                    for one in all { names.push(element(one)) }
+                    let joined = std.text.join(names, ", ")
+                    if joined == "" { "nobody" } else { joined }
+                },
+                .None => if value.is_null() { "nothing" } else { element(value) },
+            },
+            .None => "nothing",
+        }
+        let wanted = text_of(get(field, "wanted")) ?? ""
+        if reason is .Some(r) && r.is_null() {
+            parts.push("$label $read")
+        } else if why == "mismatch" {
+            parts.push("$label: wanted ${shown(get(field, "wanted"))}, GitHub shows $read")
+        } else if why == "no-project-scope" {
+            let account = match get(row, "account") {
+                .Some(value) => if value.is_null() { "(unmeasured)" } else { shown(.Some(value.clone())) },
+                .None => "(unmeasured)",
+            }
+            parts.push("$label: account $account has no project permission; run $SCOPE_COMMAND")
+        } else if failed(.Some(field.clone())) {
+            parts.push("$label: $why${if wanted == "" { "" } else { " (wanted $wanted)" }}")
+        } else {
+            parts.push("$label not changed (${shown(reason)})")
+        }
+    }
+    let head = "board: ${if warning { "warning: " } else { "" }}issue #${shown(get(row, "issue"))}${if warning { " ${shown(get(row, "move"))}" } else { "" }}"
+    crew.published_points.terminal("$head: ${std.text.join(parts, "; ")}")
+}
+
+/// The warning `crew show` prints while the latest attempt of a lane failed: the latest by the time
+/// it started, the later line on a tie.
+pub fn board_warning(source: str) -> Option<str> {
+    let latest: Option<std.json.Value> = .None
+    let newest = 0.0
+    for line in source.split("\n") {
+        let .Some(row) = crew.record_json.parse(line) else { continue }
+        let .Some(when) = get(row, "at") else { continue }
+        if !when.is_number() { continue }
+        let .Some(at_ms) = when.as_f64() else { continue }
+        let objects = at(.Some(row.clone()), ["assignment"]) is .Some(a) && a.is_object() && at(.Some(row.clone()), ["column"]) is .Some(c) && c.is_object()
+        if !std.f64.is_finite(at_ms) || !objects || (latest.is_some() && at_ms < newest) { continue }
+        newest = at_ms
+        latest = .Some(row)
+    }
+    let .Some(row) = latest else { return .None }
+    if board_failed(row) { .Some(board_line(row)) } else { .None }
+}
+
+/// What `crew show` says of the lane's board log. A missing log is quiet; an unreadable one is not.
+pub fn show_warning(lane_dir: str, task_dir: str) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
+    let path = "$task_dir/$BOARD_LOG"
+    // Contain before reading: the open refuses a link only at the last name.
+    if !crew.lane_core.within(lane_dir, path) {
+        try {
+            let _ = std.sys.Fs.lstat(path)?
+            return .Some("board log unreadable: outside the lane")
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound { return .None }
+                return .Some("board log unreadable: ${crew.journal.error_code(kind)}")
+            },
+        }
+    }
+    try {
+        board_warning(read_fd(path, std.os.o_nofollow())?)
+    } catch {
+        Unread { code } => if code == "ENOENT" { .None } else { .Some("board log unreadable: $code") },
+    }
+}
+
+/// Assigns the issue, for `started`, and moves its card. Each fails on its own.
+fn perform(mut gh: Gh, event: str, repo: str, issue: i64, config: std.json.Value, mut assignment: Record, mut column: Record, settle_ms: u64, watcher: std.sys.SignalWatcher)
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if event == "started" {
+        try {
+            assign(mut gh, repo, issue, mut assignment, watcher)?
+        } catch {
+            Fault { reason } => { assignment.reason = .Some(reason.clone()) },
+        }
+    }
+    if get(config, "project").is_none() {
+        column.reason = .Some("no-board")
+    } else if column.wanted.is_none() {
+        column.reason = .Some("no-column")
+    } else {
+        try {
+            move_card(mut gh, event, repo, issue, config, mut column, settle_ms, watcher)?
+        } catch {
+            Fault { reason } => { column.reason = .Some(reason.clone()) },
+        }
+    }
+}
+
+/// One move, `gh` calls and settle wait within `budget_ms` of entry. Returns the line to print, or
+/// `.None` when this project or event has nothing to do. Nothing here fails the caller; a stop
+/// signal ends the process once the row is written.
+pub fn move_with_limits(event: str, spec: std.json.Value, task_dir: str, budget_ms: u64, settle_ms: u64) -> Option<str>
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let entered = std.sys.Clock.now()
+    let dir = text_of(get(spec, "projectDir")) ?? ""
+    let names = dir_names(dir)
+    let .Some(issue) = board_issue(spec, event) else { return .None }
+    if names.len() < 3 || names[names.len() - 3] != "github.com" { return .None }
+    let config: Option<std.json.Value> = .None
+    let path = "$dir/$BOARD_FILE"
+    try {
+        let .Some(kind) = crew.onboard_record.entry_kind(path)? else { return .None }
+        if kind is .File { config = .Some(parse_board(read_fd(path, std.os.o_nofollow())?)?) }
+    } catch {
+        // Recorded below as invalid-config.
+        std.sys.IoError { .. } => { config = .None },
+        Unread { .. } => { config = .None },
+        crew.onboard_record.Failed { .. } => { config = .None },
+    }
+    let wanted = text_of(at(config, ["columns", event.clone()]))
+    if config.is_some() && event != "started" && wanted.is_none() { return .None }
+    let assignment = if event == "started" {
+        let who: Option<str> = if config is .Some(found) { .Some(text_of(get(found, "assignee")) ?? "@me") } else { .None }
+        Record { wanted: who, read: .Null, reason: .None }
+    } else {
+        Record { wanted: .None, read: .Null, reason: .Some("not-this-move") }
+    }
+    let column = Record { wanted: wanted.clone(), read: .Null, reason: .None }
+    let stamp = std.sys.Clock.wall().ns / 1000000
+    if config is .Some(found) {
+        try {
+            let watcher = crew.child.stop_signals()?
+            let budget = Budget.new()
+            budget.ms = budget_ms
+            let (gh, repo) = client(dir, dir, budget)
+            gh.until_ns = entered + budget_ms * 1000000
+            perform(mut gh, event, repo, issue, found, mut assignment, mut column, settle_ms, watcher)
+            let measured: Option<str> = .None
+            if column.reason == .Some("no-project-scope") || assignment.reason == .Some("no-project-scope") {
+                try {
+                    measured = .Some(account(mut gh, watcher)?)
+                } catch {
+                    Fault { .. } => { measured = .Some("") },
+                }
+            }
+            let line = record_row(event, spec, issue, stamp, assignment, column, measured, task_dir)
+            try {
+                crew.child.end_if_stopped(move watcher, gh.stopped)?
+            } catch {
+                // A watcher that will not close changes nothing: the row is written.
+                std.sys.IoError { kind, .. } => { let _ = kind },
+            }
+            return .Some(line)
+        } catch {
+            std.sys.IoError { .. } => {
+                column.reason = .Some("gh-failed")
+                if event == "started" { assignment.reason = .Some("gh-failed") }
+            },
+        }
+    } else {
+        column.reason = .Some("invalid-config")
+        if event == "started" { assignment.reason = .Some("invalid-config") }
+    }
+    .Some(record_row(event, spec, issue, stamp, assignment, column, .None, task_dir))
+}
+
+/// Appends the attempt's row and returns the line that says what it holds. `account` is given only
+/// for a scope fault, and is "" when it could not be read.
+fn record_row(event: str, spec: std.json.Value, issue: i64, stamp: i64, assignment: Record, column: Record, account: Option<str>, task_dir: str) -> str
+needs { std.os.Libc } {
+    let fields: Vec<(str, std.json.Value)> = [("at", std.json.Value.from_i64(stamp))].to_vec()
+    if get(spec, "id") is .Some(id) { fields.push(("lane", id.clone())) }
+    fields.push(("move", string(event)))
+    fields.push(("issue", std.json.Value.from_i64(issue)))
+    fields.push(("assignment", record_value(assignment)))
+    fields.push(("column", record_value(column)))
+    if account is .Some(login) { fields.push(("account", if login == "" { std.json.Value.Null } else { string(login) })) }
+    let row = crew.record_json.object(fields)
+    let recorded = append_row("$task_dir/$BOARD_LOG", "${crew.record_json.encode(row, 0)}\n")
+    let line = board_line(row)
+    if recorded { return line }
+    let warned = if line.starts_with("board: warning: ") { line.clone() } else { "board: warning: ${line["board: ".len()..line.len()]}" }
+    "$warned; cannot record the attempt in $BOARD_LOG"
+}
+
+/// `move_with_limits` at the limits every verb uses.
+pub fn move_board(event: str, spec: std.json.Value, task_dir: str) -> Option<str>
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    move_with_limits(event, spec, task_dir, BUDGET_MS, ADDED_CARD_SETTLE_MS)
+}
+
+/// The file type bits of `fd`, or 0 when they cannot be read.
+fn file_type(fd: i32) -> u16 needs { std.os.Libc } {
+    try {
+        let found = std.sys.zero_stat()
+        let _ = std.os.Libc.fstat(fd, mut found)?
+        std.sys.stat_mode(found) & 61440u16
+    } catch {
+        std.os.Errno { .. } => 0u16,
+    }
+}
+
+/// Sends what the socket `raw` takes of `bytes` and returns how much that was, 0 when it has no room now.
+/// `.None` when nobody can read it.
+fn send_some(raw: i32, bytes: [u8]) -> Option<u64> needs { std.os.Libc } {
+    // Linux suppresses SIGPIPE on each send, and macOS on the socket.
+    if !std.os.linux() {
+        let _ = try std.os.Libc.setsockopt(raw, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, std.os.SockOpt { value: 1 }, 4)
+    }
+    let fd = std.os.from_raw(raw)
+    let sent: Option<u64> = try { .Some(std.os.send(fd, bytes)?) } catch {
+        std.os.Errno { code } => match std.os.Errno.name(std.os.Errno { code }) {
+            "EAGAIN" => .Some(0),
+            // A macOS datagram socket whose reader is behind. `poll` calls it writable, so wait a little here.
+            "ENOBUFS" => {
+                let none = std.os.poll_batch(raw, 0)
+                let _ = try std.os.Libc.poll(mut none, std.ffi.CNfds.from_u64(0), 10)
+                .Some(0)
+            },
+            _ => .None,
+        },
+    }
+    // The descriptor stays open: it is only borrowed here.
+    let _ = std.os.into_raw(move fd)
+    sent
+}
+
+/// Writes `text` from byte `from`, without a SIGPIPE. Returns where it got to, or `.None` when nobody
+/// can read it. Output that takes no more is waited for, or with `wait` off ends the write there.
+/// `poll` promises a pipe room for 512 bytes and a terminal room for one, so no part is written twice.
+/// A socket gets no such promise: it is left alone with `wait` off, and else goes on from what it took.
+pub fn put_from(text: str, from: u64, err: bool, wait: bool) -> Option<u64> needs { std.sys.Stdio, std.os.Libc } {
+    let bytes = std.bytes.of_str(text)
+    let all = bytes.view_of()
+    let fd = if err { 2i32 } else { 1i32 }
+    let kind = file_type(fd)
+    let socket = kind == 49152u16
+    let size = if socket || kind == 4096u16 || kind == 32768u16 { 512 } else { 1 }
+    if socket && !wait { return .Some(from) }
+    let at = from
+    while at < all.len() {
+        let ready = std.os.poll_batch(fd, std.os.POLLOUT)
+        let room = try { std.os.Libc.poll(mut ready, std.ffi.CNfds.from_u64(1), if wait { -1i32 } else { 0i32 })? } catch { std.os.Errno { .. } => 0i32 }
+        if room == 0i32 && !wait { return .Some(at) }
+        let to = if all.len() - at > size { at + size } else { all.len() }
+        if socket {
+            let .Some(took) = send_some(fd, all[at..to]) else { return .None }
+            at += took
+            continue
+        }
+        try {
+            if err { std.sys.Stdio.write_err_bytes_no_sigpipe(all[at..to])? } else { std.sys.Stdio.write_out_no_sigpipe(all[at..to])? }
+            at = to
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { return .None }
+                if !wait { return .Some(at) }
+            },
+        }
+    }
+    .Some(at)
+}
+
+/// Prints `said`, which reports what a verb has already done, and makes the lane's move. A reader who
+/// is not reading does not hold up the move: a verb that is done cannot be run again for it. Returns
+/// whether all of `said` was written.
+pub fn report_move(said: str, verb: str, event: str, spec: std.json.Value, task_dir: str) -> bool
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let sent = put_from(said, 0, false, false)
+    let line = move_board(event, spec, task_dir)
+    let whole = false
+    if sent is .Some(from) { whole = put_from(said, from, false, true).is_some() }
+    if line is .Some(found) { let _ = put_from("crew $verb: $found\n", 0, false, true) }
+    whole
 }
 
 // --- Setup ---
@@ -427,7 +1104,7 @@ fn permission(login: str, write: str) needs { std.sys.Stdio } {
 /// The client of the project at `dir`, whose last two names are its repository. `GH_REPO` names it
 /// for every call.
 fn client(dir: str, cwd: str, budget: Budget) -> (Gh, str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let parts = dir.split("/")
+    let parts = dir_names(dir)
     let repo = "${parts[parts.len() - 2]}/${parts[parts.len() - 1]}"
     let env: Vec<str> = []
     for entry in crew.checks.clean_env() {
@@ -436,7 +1113,7 @@ fn client(dir: str, cwd: str, budget: Budget) -> (Gh, str) needs { std.sys.Env, 
     env.push("GH_REPO=$repo")
     // A missing project directory cannot be a working directory.
     let there = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
-    (Gh { cwd: if there { dir.clone() } else { cwd.clone() }, env, until_ns: std.sys.Clock.now() + budget.ms * 1000000, probe: budget.probe, stopped: false }, repo)
+    (Gh { cwd: if there { dir.clone() } else { cwd.clone() }, env, until_ns: std.sys.Clock.now() + budget.ms * 1000000, probe: budget.probe, stopped: false, denied: "", me: "" }, repo)
 }
 
 /// `crew onboard --boards`. Reads only.

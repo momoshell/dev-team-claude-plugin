@@ -215,7 +215,8 @@ fn require_worktree(spec: std.json.Value) needs { std.sys.Fs } fails { Refusal }
 
 fn say(line: str) needs { std.sys.Stdio } {
     // A line that cannot be written changes nothing on disk.
-    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of())
+    // A closed reader is an error here, not a SIGPIPE that ends the verb.
+    let _ = try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("$line\n").view_of())
 }
 
 /// `JSON` text of a member as a template prints it.
@@ -449,7 +450,7 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process
 
 /// `--abandon`: ends a stopped, dead or ready lane unpublished. It never needs the project record.
 fn abandon(root: str, lane: str, helper: str)
-needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo, crew.run_died.WriteIo } fails { Refusal } {
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, crew.run_pid.ProbeIo, crew.run_died.WriteIo } fails { Refusal } {
     let loaded = record_end(load(root, lane)?)?
     let seen = activity(loaded, false, false)?
     let rows = loaded.rows.clone()
@@ -511,7 +512,13 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process
         end_line(loaded)?
         append_decision(loaded, "abandon", .None)?
     }
-    say("crew finish: lane=$lane abandoned")
+    let _ = crew.board.report_move("crew finish: lane=$lane abandoned\n", "finish", "stopped", loaded.spec, loaded.task)
+}
+
+/// The lane's board move, printed as `crew finish` prints. It never changes the decision or exit.
+fn move_card(event: str, lane: Loaded)
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    if crew.board.move_board(event, lane.spec, lane.task) is .Some(line) { say("crew finish: $line") }
 }
 
 /// The checks of the round that wrote the ready row must be green at the budgets the lane saved.
@@ -732,7 +739,7 @@ fn trailers(spec: std.json.Value) -> str fails { Refusal } {
 
 /// `--accept`: publishes the PR a ready finish pass measured.
 fn accept(root: str, lane: str, notes_file: Option<str>)
-needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo, crew.run_died.WriteIo } fails { Refusal } {
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, crew.run_pid.ProbeIo, crew.run_died.WriteIo } fails { Refusal } {
     let current = load(root, lane)?
     require_project(current)?
     let loaded = record_end(current)?
@@ -808,7 +815,16 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process
     row.push("at", std.json.Value.from_i64(crew.run_died.WriteIo.now_ms()))
     row.push("pr", object.clone())
     append(loaded.journal, std.json.ObjectBuilder.finish(move row), "the pull request")?
-    append_decision(loaded, "accept", notes)?
+    // The PR is recorded, so the card moves even when recording the decision fails.
+    try {
+        append_decision(loaded, "accept", notes)?
+    } catch {
+        Refusal { reason, message } => {
+            move_card("review", loaded)
+            fail Refusal { reason, message }
+        },
+    }
+    move_card("review", loaded)
     if crew.lane_core.text(loaded.spec, "wave") is .Some(wave) {
         if crew.publish.apply_wave_label(at, pr, wave.clone()) is .Some(fields) {
             let failed = std.json.object()

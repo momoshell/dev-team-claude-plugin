@@ -1,0 +1,17 @@
+namespace crew.board
+
+test "a stop that is already pending starts no gh" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let watcher = crew.child.stop_signals()?
+        std.sys.Signals.TestControl.inject(.Term)
+        // No `gh` is there to start, so trying to would answer `gh-missing`.
+        let gh = Gh { cwd: "/", env: ["PATH=/nonexistent"].to_vec(), until_ns: std.sys.Clock.now() + 5000000000, probe: .Real, stopped: false, denied: "", me: "" }
+        let reason = try {
+            let _ = run(mut gh, ["user"].to_vec(), watcher)?
+            ""
+        } catch { Fault { reason } => reason }
+        std.sys.Signals.close(move watcher)?
+        assert reason == "gh-failed"
+        assert gh.stopped
+    } }
+}

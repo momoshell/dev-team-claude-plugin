@@ -109,15 +109,23 @@ const SLOW = `exec perl -MFcntl -e 'pipe R, W; fcntl W, F_SETFL, O_WRONLY | O_NO
 
 // One that runs it with both outputs in one full pipe, and reads only once $SETTLED holds. When it does not hold
 // after 15 seconds, a file appears in the worktree before and after room for one more line.
-const STALLED = `exec perl -MFcntl -e 'pipe R, W; fcntl W, F_SETFL, O_WRONLY | O_NONBLOCK; 1 while syswrite W, "x" x 512;
-  fcntl W, F_SETFL, O_WRONLY if $ENV{BLOCKING}; unless ($pid = fork) { close R; open STDOUT, ">&W"; open STDERR, ">&W"; close W; exec @ARGV } close W;
+const STALLED = `exec perl -MFcntl -MSocket -e 'if ($ENV{BLOCKING} eq "socket") { socketpair R, W, AF_UNIX, SOCK_STREAM, PF_UNSPEC;
+  setsockopt W, SOL_SOCKET, SO_SNDBUF, pack "l", 100; setsockopt R, SOL_SOCKET, SO_RCVBUF, pack "l", 100 } else { pipe R, W; fcntl W, F_SETFL, O_WRONLY | O_NONBLOCK; 1 while syswrite W, "x" x 512;
+  fcntl W, F_SETFL, O_WRONLY if $ENV{BLOCKING} } unless ($pid = fork) { close R; open STDOUT, ">&W"; open STDERR, ">&W"; close W; exec @ARGV } close W;
   for (1 .. 150) { last if $settled = !system $ENV{SETTLED}; select undef, undef, undef, 0.1 }
   unless ($settled) { system "touch \\"$ENV{TREE}/early\\""; sysread R, $part, 512; sleep 2; $late = !system "touch \\"$ENV{TREE}/late\\"" }
   $out .= $part while sysread R, $part, 65536; waitpid $pid, 0; $code = $? >> 8; $out =~ s/^x+//; print $settled ? "settled " : $late ? "late " : "waited ", $out; exit $code' "$@" 2>/dev/null`
+// One that runs it on a socket, and reads only after it ended or, for output the socket cannot hold, after a second.
+// Then the first read must fall short of the whole, or nothing was written in parts and the code is 99.
+const SOCKET = `exec perl -MFcntl -MSocket -e 'socketpair R, W, AF_UNIX, SOCK_STREAM, PF_UNSPEC; if ($ENV{SMALL}) { setsockopt W, SOL_SOCKET, SO_SNDBUF, pack "l", 100;
+  setsockopt R, SOL_SOCKET, SO_RCVBUF, pack "l", 100; fcntl W, F_SETFL, O_RDWR | O_NONBLOCK } unless ($pid = fork) { close R; open STDOUT, ">&W"; close W; exec @ARGV } close W;
+  if ($ENV{SMALL}) { sleep 1 } else { alarm 20; waitpid $pid, 0; $code = $? >> 8; alarm 0 } $first = sysread R, $out, 65536; $out .= $part while sysread R, $part, 65536;
+  if ($ENV{SMALL}) { waitpid $pid, 0; $code = $? >> 8; $code = 99 if $first == length $out } print $out; exit $code' "$@"`
 // Runs Blood alone: Node waits in the middle on some systems. No claim is left while the output waits, and every
 // file that was in the worktree is in the last checkpoint.
-function stalled(name, setup, args, when, expect) {
-  for (const BLOCKING of ['', '1']) {
+// `BLOCKING` is empty, 1, or "socket" for a small blocking socket that starts empty.
+function stalled(name, setup, args, when, expect, kinds = ['', '1']) {
+  for (const BLOCKING of kinds) {
     build(); setup?.()
     const SETTLED = `${when} && ! find '${laneDir}' '${archive}' -name 'finish-*' 2>/dev/null | grep -q .`
     const result = spawnSync('sh', ['-c', STALLED, 'sh', binary, 'closeout', ...args], { cwd: scratch, env: { ...env, BLOCKING, SETTLED, TREE: tree }, encoding: 'utf8', timeout: 60000 })
@@ -620,6 +628,40 @@ const cases = {
     archived(compare('pause asked, run died', then(journal({ event: 'stage-start', stage: 'build', at: 1 }), kept(), () => note('run.pid', `${deadPid}\n`)), discard, /^0 discarded/))
     // The open-findings turns of the published build.
     compare('open findings', journal({ event: 'run-start', lane }, { event: 'commit', sha: 'a'.repeat(40), openFixes: { turns: 3, boundEnded: true } }, pr, done), [lane], /^0 [^]*Open-findings turns: 3\. The three-turn cap ended fixing\./)
+  },
+  57() {
+    // A merged lane's card moves to the done column, and the row is archived with the journal, after what was there.
+    const record = join(home, '.crew/projects/github.com/o/r')
+    const boarded = (issue = 'closed') => () => {
+      write(join(record, 'board.json'), JSON.stringify({ project: { owner: 'o', number: 3 }, columns: { done: 'Done' } }))
+      note('lean.json', JSON.stringify({ id: lane, cwd: tree, branch: lane, base: 'main', tier: 'build', projectDir: record, closes: [9] }))
+      note('board.jsonl', '{"at":1,"lane":"one","move":"review"}\n')
+      write(join(home, 'bin/gh'), `#!${process.execPath}
+const fs = require('node:fs')
+const args = process.argv.slice(2)
+fs.appendFileSync('${home}/gh.log', args.join(' ') + '\\n')
+if (args[0] !== 'api') { process.stdout.write(fs.readFileSync('${home}/gh.out')); process.exit(0) }
+const query = args.find((arg) => arg.startsWith('query=')) ?? ''
+const moved = '${home}/moved'
+const data = (value) => console.log(JSON.stringify({ data: value }))
+if (query.includes('projectItems')) data({ node: { state: '${issue.toUpperCase()}', projectItems: { pageInfo: { hasNextPage: false }, nodes: [{ id: 'C', isArchived: false, project: { id: 'P' }, fieldValueByName: { name: fs.existsSync(moved) ? 'Done' : 'Todo' } }] } } })
+else if (query.includes('updateProjectV2ItemFieldValue')) { fs.writeFileSync(moved, ''); data({}) }
+else if (query) data({ repositoryOwner: { projectV2: { id: 'P', field: { id: 'F', options: [{ id: '1', name: 'Done' }] } } } })
+else console.log(JSON.stringify({ state: '${issue}', assignees: [], node_id: 'I', number: 9, repository_url: 'https://api.github.com/repos/o/r' }))
+`)
+    }
+    const archived = (seen, pattern) => assert.match(seen.archive.find((name) => name.includes('board.jsonl: ')) ?? '', pattern)
+    archived(compare('board done', boarded(), [lane], /board: issue #9: column Done/), /"move":"review"[^]*"move":"done"/)
+    archived(compare('board, issue still open', boarded('open'), [lane], /board: issue #9: column not changed \(issue-open\)/), /issue-open/)
+    archived(compare('board, discard', then(boarded(), closed), discard, /^0 /), /^(?![^]*"move":"done")/)
+    // The lane cannot be closed again, so the move does not wait for a reader either.
+    const moved = `grep -q '"move":"done"' '${archive}/dt-${lane}/${lane}/task/board.jsonl'`
+    stalled('board, stalled output', boarded(), [lane], moved, /^0 settled closed out[^]*board: issue #9: column Done/)
+    compare('board, a socket read after the exit', boarded(), [lane], /^0 closed out[^]*board: issue #9: column Done/, SOCKET)
+    const long = Array.from({ length: 200 }, (_, index) => ({ id: `RV1-${index}`, severity: 'should-fix', location: `src/${index}.mjs:1`, summary: `Finding ${index} ${'x'.repeat(100)}` }))
+    stalled('board, stalled on a small socket', then(boarded(), journal(review(long), pr, done)), [lane], moved, /^0 settled closed out[^]*board: issue #9: column Done/, ['socket'])
+    compare('board, a socket too small for the output', then(boarded(), journal(review(long), pr, done)), [lane], /^0 closed out[^]*Finding 199 [^]*board: issue #9: column Done/, `export SMALL=1; ${SOCKET}`)
+    compare('board, refused', then(boarded(), () => gh({ state: 'OPEN', headRefOid: head() })), [lane], /^1 /)
   },
 }
 

@@ -40,7 +40,7 @@ fn text_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
 
 /// Runs the Blood verb, returning its exit code, stdout and stderr.
 fn blood(lane: str, url: str) -> (u8, str, str)
-needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo, crew.run_died.WriteIo }
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo, crew.run_died.WriteIo }
 fails { std.Malformed } {
     std.sys.Stdio.CaptureControl.clear_stdout()
     std.sys.Stdio.CaptureControl.clear_stderr()
@@ -217,7 +217,7 @@ test "crew record-pr matches Node output and journal bytes" {
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let home = std.test.TempDir.path(dir).clone()
     let env = provide { std.sys.SystemEnv } { std.sys.EnvMap.set(std.sys.Env.snapshot(), "HOME", home)? }
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
+    provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
         let cases = branches("${std.sys.Process.pid()}")
         for i in 0..cases.len() {
             let name = cases[i].name.clone()
@@ -267,7 +267,7 @@ test "crew record-pr matches Node output and journal bytes" {
 
 /// The exit code and stderr for a lane holding `rows`, and the rows it appended.
 fn outcome(home: str, lane: str, rows: Vec<str>, pid: str) -> (u8, str, str)
-needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo, crew.run_died.WriteIo }
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo, crew.run_died.WriteIo }
 fails { std.sys.IoError, std.Malformed } {
     let task = put(home, lane, lines(rows.clone()))?
     if pid != "" { std.sys.write_text("$task/run.pid", pid)? }
@@ -281,7 +281,7 @@ test "record-pr names an abandoned lane as abandoned, not as not stopped (S3-9)"
     let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let home = std.test.TempDir.path(dir).clone()
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
+    provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
         let got = outcome(home, "abandoned", [START, STOP, END, ABANDON].to_vec(), "")?
         assert got.0 == 1 && got.2 == ""
         assert got.1.contains("crew finish --abandon") && !got.1.contains("not stopped")
@@ -292,7 +292,7 @@ test "HF1 appends exactly one operator pr row after the original bytes, live and
     let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let home = std.test.TempDir.path(dir).clone()
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
+    provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
         let live = put(home, "a", stopped_text())?
         let sibling = put_at("$home/.crew", "dt-b", "b.archive-2026-10-01", "b", stopped_text())?
         let archived = put_at("$home/.crew-journal-archive", "dt-c", "c", "c", lines([START, REVIEWED, STOP, END].to_vec()))?
@@ -321,7 +321,7 @@ test "HF1 refuses open, reviewed, empty, torn, non-lean, missing lanes and bad a
     let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let home = std.test.TempDir.path(dir).clone()
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
+    provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
         for (lane, text) in [("open", "$START\n"), ("reviewed", "{\"event\":\"verdict\",\"status\":\"reviewed\"}\n"), ("empty", ""), ("torn", "${stopped_text()}{torn\n"), ("scalar", "${stopped_text()}3\n"), ("esc", stopped_text())] {
             let task = put(home, lane.clone(), text.clone())?
             if lane == "esc" {
@@ -345,7 +345,7 @@ test "HF1 an append failure is nonzero and the journal is unchanged" {
     let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let home = std.test.TempDir.path(dir).clone()
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live, WriteIo.Scripted(home.clone()) } {
+    provide { std.sys.ProcSys, std.sys.Signals.Test, std.os.Libc, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live, WriteIo.Scripted(home.clone()) } {
         let task = put(home, "a", stopped_text())?
         std.sys.write_text("$home/fail-append", "1")?
         let got = blood("a", URL1)?
@@ -360,7 +360,7 @@ test "HF3 refuses any lane that already records a pr, whoever wrote it and where
     let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let home = std.test.TempDir.path(dir).clone()
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
+    provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
         assert blood("ctl", URL1)?.0 == 1
         let control = put(home, "ctl", stopped_text())?
         assert blood("ctl", URL1)?.0 == 0
@@ -471,7 +471,7 @@ test "lane endings through journal readers: what record-pr appends for each" {
     let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let home = std.test.TempDir.path(dir).clone()
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
+    provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
         let i: u64 = 0
         for (name, rows, owner, want) in endings() {
             i += 1
@@ -492,7 +492,7 @@ test "lane endings through journal readers: unproven owners and publication repa
     let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let home = std.test.TempDir.path(dir).clone()
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Scripted(home.clone()), crew.run_died.WriteIo.Live } {
+    provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Scripted(home.clone()), crew.run_died.WriteIo.Live } {
         std.sys.write_text("$home/signal-4242", "3")?
         std.sys.write_text("$home/signal-4244", "1")?
         // The same identity and an unreadable one hold the lane; another identity is a reused pid.
@@ -527,7 +527,7 @@ test "a dead open tail remains recoverable after finish spawning fails" {
     let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let home = std.test.TempDir.path(dir).clone()
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
+    provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
         // What a finish that could not spawn leaves: the open tail and the dead run's `run.pid`.
         let got = outcome(home, "lane9", [START, r#"{"event":"verdict","status":"reviewed"}"#].to_vec(), DEAD)?
         assert got.0 == 0
@@ -539,7 +539,7 @@ test "an open tail claimed by a live finish is refused" {
     let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let home = std.test.TempDir.path(dir).clone()
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
+    provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
         let rows = lines([START, r#"{"event":"verdict","status":"reviewed"}"#].to_vec())
         let task = put(home, "lane9", rows.clone())?
         std.sys.write_text("$task/run.pid", DEAD)?
@@ -557,7 +557,7 @@ test "a stop claimed by a returning finish is refused after a rebase conflict" {
     let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let home = std.test.TempDir.path(dir).clone()
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
+    provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
         let rows = lines([START, r#"{"event":"verdict","status":"stopped","reason":"rebase-conflict"}"#, r#"{"event":"finish-uncommit"}"#].to_vec())
         let task = put(home, "lane9", rows.clone())?
         std.sys.write_text("$task/finish-1.claim", "${std.sys.Process.pid()}\n")?
@@ -630,7 +630,7 @@ test "a change or a failure under the claim keeps only the death row, and a retr
     let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let home = std.test.TempDir.path(dir).clone()
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live, WriteIo.Scripted(home.clone()) } {
+    provide { std.sys.ProcSys, std.sys.Signals.Test, std.os.Libc, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live, WriteIo.Scripted(home.clone()) } {
         // The journal changes between the first read and the read under the claim.
         for (lane, rows, pid) in [("moved", [START, STOP].to_vec(), ""), ("moved-tail", [START].to_vec(), DEAD)] {
             std.sys.write_text("$home/reads", "0")?
@@ -663,7 +663,7 @@ test "Node and Blood respect each other's claim" {
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let home = std.test.TempDir.path(dir).clone()
     let env = provide { std.sys.SystemEnv } { std.sys.EnvMap.set(std.sys.Env.snapshot(), "HOME", home)? }
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live, WriteIo.Scripted(home.clone()) } {
+    provide { std.sys.ProcSys, std.sys.Signals.Test, std.os.Libc, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live, WriteIo.Scripted(home.clone()) } {
         // Node tries while Blood holds the claim at its append.
         let held = put(home, "blood-holds", stopped_text())?
         std.sys.write_text("$home/node-during-append", "blood-holds")?
@@ -695,13 +695,13 @@ test "an unset HOME asks the password database, and an empty one is taken as it 
     let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let home = std.test.TempDir.path(dir).clone()
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live, WriteIo.Scripted(home.clone()) } {
+    provide { std.sys.ProcSys, std.sys.Signals.Test, std.os.Libc, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live, WriteIo.Scripted(home.clone()) } {
         let _ = put(home, "a", stopped_text())?
         assert blood("a", URL1)?.2 == "crew record-pr: HOME is not set\n"
         std.sys.write_text("$home/passwd", home.clone())?
         assert blood("a", URL1)?.0 == 0
     }
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "")])?), std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live, WriteIo.Scripted(home.clone()) } {
+    provide { std.sys.ProcSys, std.sys.Signals.Test, std.os.Libc, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "")])?), std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live, WriteIo.Scripted(home.clone()) } {
         assert blood("no-such-lane-here", URL1)?.2 == "crew record-pr: no lean lane no-such-lane-here\n"
     }
 }

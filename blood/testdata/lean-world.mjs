@@ -467,20 +467,13 @@ exec '${real}' "$@"
   }
   const rows = () => existsSync(journal) ? readFileSync(journal, 'utf8').trim().split('\n').map(parsed) : []
   // What each runtime's `lanes`, `show` and `steps` print over this lane.
-  const read = (program, args, edit = (text) => text) => {
+  const read = (program, args) => {
     const ran = spawnSync(program, args, { cwd: work, env, encoding: 'utf8', timeout: 60000 })
-    return { status: ran.status, stdout: edit(ran.stdout).replace(/\d+s ago|\d+m ago/g, 'ago'), stderr: ran.stderr }
-  }
-  // Pending issue 3054: `show` in Node lists a stopped lane's open findings, and Blood does not yet. These
-  // lanes have no spec where Node looks for it, so that is one line of two forms.
-  const unread = `unread (cannot read the lane spec ${join(task, 'lean.json')}: ENOENT)\n`
-  const withoutFindings = (text) => {
-    const line = ['Open findings: ', 'Open findings, not reviewed since the last builder turn (they may already be fixed): '].find((start) => text.includes(`\n${start}${unread}`))
-    return line ? text.replace(`\n${line}${unread}`, () => '\n') : text
+    return { status: ran.status, stdout: ran.stdout.replace(/\d+s ago|\d+m ago/g, 'ago'), stderr: ran.stderr }
   }
   const readers = () => {
     for (const args of [['lanes'], ['show', 'lane'], ['steps']]) {
-      const node = read(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args], args[0] === 'show' ? withoutFindings : undefined)
+      const node = read(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args])
       assert.equal(node.status, 0, `${mode}: ${args}: ${node.stderr}`)
       assert.deepEqual(read(crew, args), node, `${mode}: ${args}`)
     }
@@ -575,6 +568,36 @@ for (const [project, reason] of whole ? [[undefined, 'not-onboarded'], [unstampe
 if (!crew) {
   test('Blood and Node publish the same PR Purpose and source lines', () => proven('pr-source'))
   test('hand-finished red CI keeps the wait result without rereading the PR', () => proven('hand-ci'))
+  test('stopped show refuses report files outside the lane', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lean-world-'))
+    try {
+      const bin = join(dir, 'crew'), outside = join(dir, 'outside')
+      const built = spawnSync('sh', ['-c', 'PATH="$PATH:$HOME/.blood/bin" exec "${BLOOD_BIN:-blood}" build crew.main -o "$0"', bin], { cwd: join(checkout, 'blood'), encoding: 'utf8' })
+      assert.equal(built.status, 0, built.stderr)
+      mkdirSync(outside)
+      // Both targets are valid, so reading either one would give a list.
+      const targets = { 'lean.json': { tier: 'build' }, 'finish.json': { finish: {} } }
+      const rows = [{ event: 'verdict', status: 'reviewed', verdict: 'changes-needed', findings: [{ id: 'M1', severity: 'must-fix', location: 'a:1', summary: 's' }] },
+        { event: 'verdict', stage: 'review', status: 'stopped', reason: 'round-bound', observation: {} }]
+      for (const [name, value] of Object.entries(targets)) {
+        const task = join(dir, name, '.crew/dt-lane/lane/task')
+        mkdirSync(task, { recursive: true })
+        writeFileSync(join(task, 'journal.jsonl'), rows.map((row) => `${JSON.stringify(row)}\n`).join(''))
+        writeFileSync(join(task, 'lean.json'), JSON.stringify(targets['lean.json']))
+        writeFileSync(join(task, '../crew.json'), JSON.stringify({ members: { builder: { agent: 'pi' } } }))
+        rmSync(join(task, name), { force: true })
+        writeFileSync(join(outside, name), JSON.stringify(value))
+        symlinkSync(join(outside, name), join(task, name))
+        const ran = spawnSync(bin, ['show', 'lane'], { env: { ...process.env, HOME: join(dir, name), CREW_NO_NODE: '1' }, encoding: 'utf8', timeout: 60000 })
+        assert.equal(ran.status, 0, ran.stderr)
+        const what = name === 'lean.json' ? `the lane spec ${join(task, name)}` : 'the previous finish spec'
+        assert.ok(ran.stdout.includes(`\nOpen findings: unread (cannot read ${what}: resolves outside the lane)\n`), ran.stdout)
+        assert.ok(!ran.stdout.includes('M1'), ran.stdout)
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 } else if (!part) {
   const failed = []
   await Promise.all(['1', '2', '3', '4'].map((name) => new Promise((done) => {

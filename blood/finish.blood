@@ -84,14 +84,10 @@ fn load(root: str, lane: str) -> Loaded needs { std.sys.Fs } fails { Refusal } {
     let tier = recorded_tier.clone()
     for row in rows {
         let to = crew.lane_core.text(row, "to") ?? ""
-        if crew.lane_core.is(row, "event", "tier-raised") && rank(to) > rank(tier) { tier = to.clone() }
+        if crew.lane_core.is(row, "event", "tier-raised") && crew.stopped_findings.rank(to) > crew.stopped_findings.rank(tier) { tier = to.clone() }
     }
     if tier != recorded_tier { spec = crew.published_points.set_member(spec, "tier", string(tier)) }
     Loaded { lane: lane.clone(), root: root.clone(), task, journal, text, spec, rows, recorded_tier }
-}
-
-fn rank(tier: str) -> u64 {
-    if tier == "mechanical" { 1 } else if tier == "build" { 2 } else if tier == "judge" { 3 } else { 0 }
 }
 
 /// Nothing may have changed the lane since `seen` was read.
@@ -304,6 +300,12 @@ needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, crew.run_pid.ProbeIo, crew.r
             say("Question:\n$question")
         }
     }
+    let lines = provide { crew.show.ShowRead.Live } {
+        crew.stopped_findings.lines(crew.stopped_findings.Stopped {
+            task: loaded.task.clone(), inside: .None, rows: rows.clone(), at: seen.state.last ?? 0, reason: reason.clone(), skipped: [],
+        })
+    }
+    for one in lines { say(one) }
 }
 
 fn quiet(path: str) -> bool needs { std.sys.Fs, crew.run_pid.ProbeIo } {

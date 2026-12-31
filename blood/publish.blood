@@ -783,14 +783,14 @@ pub fn check_republish(at: Checkout, pr: Pr, expected: str, head_now: str, onto:
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let number = pr.number
     let .Some(named) = crew.ci_wait.repository(pr.url, number) else { return .Some((.InvalidInput, "the PR URL names no repository")) }
-    let valid = crew.published_points.valid_oid(expected) && crew.published_points.valid_oid(head_now) && at.branch != at.base
+    let valid = crew.lane_core.valid_oid(expected) && crew.lane_core.valid_oid(head_now) && at.branch != at.base
     if !valid || git(at, ["check-ref-format", "--branch", at.branch.clone()]).status != "green" || git(at, ["check-ref-format", "--branch", at.base.clone()]).status != "green" {
         return .Some((.InvalidInput, "the publication is malformed"))
     }
     if head(at) != .Some(head_now.clone()) || read(at, ["symbolic-ref", "--short", "HEAD"]) != .Some(at.branch.clone()) || !clean(at) || busy(at) {
         return .Some((.DirtyWorktree, "checkout is not clean on the expected branch and head"))
     }
-    if !onto.is_empty() && (!crew.published_points.valid_oid(onto) || git(at, ["merge-base", "--is-ancestor", onto.clone(), expected.clone()]).status != "green") {
+    if !onto.is_empty() && (!crew.lane_core.valid_oid(onto) || git(at, ["merge-base", "--is-ancestor", onto.clone(), expected.clone()]).status != "green") {
         return .Some((.InvalidRemoteData, "published head is not proven on its recorded base"))
     }
     for args in [["remote", "get-url", "--all", "origin"].to_vec(), ["remote", "get-url", "--push", "--all", "origin"].to_vec()] {

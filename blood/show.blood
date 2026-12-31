@@ -642,18 +642,9 @@ needs { ShowRead } fails { Refusal } {
     out
 }
 
-fn is_sha(s: str) -> bool {
-    if s.len() != 40 && s.len() != 64 { return false }
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if !(std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f')) { return false }
-    }
-    true
-}
-
 fn has_sha(row: std.json.Value) -> bool {
     let .Some(sha) = str_of(row, "checkpoint") else { return false }
-    is_sha(sha)
+    crew.lane_core.valid_oid(sha)
 }
 
 fn checkpoint_line(rows: Vec<std.json.Value>, lane: str, archived: bool) -> str {

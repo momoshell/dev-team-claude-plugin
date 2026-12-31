@@ -334,7 +334,7 @@ pub fn receipt(lane: str, dir: str) -> Option<Receipt> needs { std.sys.Fs } fail
     if mode == "merged" && pr is .None { bad = true }
     if row.get_view("headRefOid") is .Some(_) {
         members += 1
-        let valid = if head is .Some(oid) { crew.published_points.valid_oid(oid) } else { false }
+        let valid = if head is .Some(oid) { crew.lane_core.valid_oid(oid) } else { false }
         if mode != "merged" || !valid { bad = true }
     }
     if row is .Object { keys, values } {

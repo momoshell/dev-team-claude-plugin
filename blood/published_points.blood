@@ -243,13 +243,9 @@ fn is_hex(s: str) -> bool {
     true
 }
 
-pub fn valid_oid(s: str) -> bool {
-    (s.len() == 40 || s.len() == 64) && is_hex(s)
-}
-
 fn oid_member(v: std.json.Value, key: str) -> Option<str> {
     let .Some(got) = text(v, key) else { return .None }
-    if valid_oid(got) { .Some(got) } else { .None }
+    if crew.lane_core.valid_oid(got) { .Some(got) } else { .None }
 }
 
 pub fn finding_id(v: std.json.Value) -> Option<str> {
@@ -900,7 +896,7 @@ fn finish_tech_lead_pass(rows: Vec<std.json.Value>) -> Option<LeadPass> {
             }
             pass_tree = .None
             if is(row, "verdict", "pass") && tree is .Some(t) {
-                if valid_oid(t) { pass_tree = .Some(t) }
+                if crew.lane_core.valid_oid(t) { pass_tree = .Some(t) }
             }
             checked = .None
             second = .None
@@ -1177,7 +1173,7 @@ fn open_history(rows: Vec<std.json.Value>, start: u64) -> Carried fails { Refuse
         }
         if batch && batch_tree is .None && stage_start(row, "build") && truthy(get(row, "openFindingsTurn")) {
             let tree = checked.clone() ?? ""
-            batch_tree = .Some(if valid_oid(tree) { tree.clone() } else { "" })
+            batch_tree = .Some(if crew.lane_core.valid_oid(tree) { tree.clone() } else { "" })
         }
         let ordinal: u64 = 0
         if stage_start(row, "build") {
@@ -1622,7 +1618,7 @@ fn body_seed(rows: Vec<std.json.Value>, publication: u64, repaired: bool, tier: 
             let candidate = if last_push is .Some(i) { member(get(rows[i], "result"), "head") } else { initial }
             if candidate is .Some(value) {
                 if value.as_str() is .Some(head) {
-                    if valid_oid(head) { out.head = .Some(head) }
+                    if crew.lane_core.valid_oid(head) { out.head = .Some(head) }
                 }
             }
         }

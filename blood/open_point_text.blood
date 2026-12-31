@@ -81,7 +81,7 @@ fn safe_path(file: str) -> bool {
 pub fn changed(mut h: History, head: Option<str>, location: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let file = file_of(location)
     let .Some(from) = head else { return "unknown" }
-    if !crew.published_points.valid_oid(from) || !safe_path(file) { return "unknown" }
+    if !crew.lane_core.valid_oid(from) || !safe_path(file) { return "unknown" }
     if !h.measured {
         h.measured = true
         if git(h, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"].to_vec()) is .Some(name) {
@@ -89,14 +89,14 @@ pub fn changed(mut h: History, head: Option<str>, location: str) -> str needs { 
         }
     }
     let .Some(to) = h.default_head.clone() else { return "unknown" }
-    if !crew.published_points.valid_oid(to) { return "unknown" }
+    if !crew.lane_core.valid_oid(to) { return "unknown" }
     if !h.heads.contains(from) {
         let there = git(h, ["rev-parse", "--verify", "$from^{commit}"].to_vec()) == .Some(from.clone())
         h.heads.insert(from.clone(), there)
     }
     if h.heads.lookup(from) != .Some(true) || git(h, ["cat-file", "-e", "$from:$file"].to_vec()) is .None { return "unknown" }
     let .Some(hit) = git(h, ["log", "--no-show-signature", "-1", "--format=%H", "$from..$to", "--", ":(top,literal)$file"].to_vec()) else { return "unknown" }
-    if hit.is_empty() { "unchanged" } else if crew.published_points.valid_oid(hit) { "changed since" } else { "unknown" }
+    if hit.is_empty() { "unchanged" } else if crew.lane_core.valid_oid(hit) { "changed since" } else { "unknown" }
 }
 
 fn shown(v: std.json.Value, key: str) -> str {

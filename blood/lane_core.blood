@@ -114,6 +114,16 @@ pub fn all_digits(s: str) -> bool {
     true
 }
 
+/// Whether `s` is a Git commit id: 40 or 64 lower-case hexadecimal digits, Node's `HEX_OID`.
+pub fn valid_oid(s: str) -> bool {
+    if s.len() != 40 && s.len() != 64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
 /// The account's folder, from `/proc` and `/etc/passwd`.
 // shortcut: a system that keeps accounts elsewhere (macOS) needs `getpwuid_r`.
 pub fn account_home() -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {

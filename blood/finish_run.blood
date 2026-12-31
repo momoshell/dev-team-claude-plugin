@@ -270,7 +270,7 @@ fn import_pass(mut run: Run) {
 }
 
 fn oid(v: std.json.Value, key: str) -> bool {
-    crew.published_points.valid_oid(text(v, key))
+    crew.lane_core.valid_oid(text(v, key))
 }
 
 /// The open points and notes a publication's replayed journal seeds its rebase with.
@@ -422,7 +422,7 @@ fn seeded(mut run: Run) {
     }
     // The first review of a finish is told what changed since the stopped lane's last one.
     let snapshot = at(fin, "reviewerSnapshot")
-    if crew.published_points.valid_oid(text(snapshot, "base")) && crew.published_points.valid_oid(text(snapshot, "tree")) {
+    if crew.lane_core.valid_oid(text(snapshot, "base")) && crew.lane_core.valid_oid(text(snapshot, "tree")) {
         run.reviews.snapshot = .Some(crew.review_continuity.Snapshot { base: text(snapshot, "base"), tree: text(snapshot, "tree") })
     }
     for finding in crew.seat_value.items(at(fin, "findings")) {

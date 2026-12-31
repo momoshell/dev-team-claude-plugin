@@ -221,7 +221,7 @@ fn valid_run(v: std.json.Value) -> bool {
 }
 
 fn oid(v: std.json.Value) -> bool {
-    crew.seat_value.hex(crew.seat_value.coerced(v), 40, 64)
+    crew.lane_core.valid_oid(crew.seat_value.coerced(v))
 }
 
 fn valid_rerun(v: std.json.Value) -> bool {

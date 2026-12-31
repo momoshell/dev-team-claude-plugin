@@ -169,7 +169,7 @@ fn built_from(binary: str) -> Option<str> needs { std.sys.Fs } {
         std.sys.IoError { .. } => return .None,
     }
     let parts = "${record.trim()}".split(" ")
-    if parts.len() != 2 || !crew.published_points.valid_oid(parts[0]) || hash_of(binary) != .Some(parts[1].clone()) { return .None }
+    if parts.len() != 2 || !crew.lane_core.valid_oid(parts[0]) || hash_of(binary) != .Some(parts[1].clone()) { return .None }
     .Some(parts[0].clone())
 }
 

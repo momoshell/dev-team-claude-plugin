@@ -71,10 +71,6 @@ fails { std.sys.IoError, Failed } {
     if out.ends_with("\n") { out[0..out.len() - 1].clone() } else { out }
 }
 
-fn oid(text: str) -> bool {
-    crew.seat_value.hex(text, 40, 40) || crew.seat_value.hex(text, 64, 64)
-}
-
 /// The repository `checkpoint-repo.json` in `task_dir` names, `.None` when there is no such file.
 pub fn read_repo(task_dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
     let path = std.path.join(task_dir, REPO_FILE)
@@ -139,7 +135,7 @@ fails { std.sys.IoError, std.os.Errno, Failed } {
         }
     }
     let tree = line(at, ["write-tree"], index)?
-    if !oid(tree) { fail Failed { why: "worktree snapshot SHA is invalid" } }
+    if !crew.lane_core.valid_oid(tree) { fail Failed { why: "worktree snapshot SHA is invalid" } }
     let prior = ""
     if !at.reuse.is_empty() {
         let found = try {
@@ -149,14 +145,14 @@ fails { std.sys.IoError, std.os.Errno, Failed } {
             _ => ?,
         }
         if !found.is_empty() {
-            if !oid(found) || line(at, ["cat-file", "-t", found.clone()], "")? != "commit" { fail Failed { why: "checkpoint ref does not name a commit" } }
+            if !crew.lane_core.valid_oid(found) || line(at, ["cat-file", "-t", found.clone()], "")? != "commit" { fail Failed { why: "checkpoint ref does not name a commit" } }
             if line(at, ["rev-parse", "--verify", "$found^{tree}"], "")? == tree { prior = found.clone() }
         }
     }
     let commit = if !prior.is_empty() { prior.clone() } else {
         line(at, ["commit-tree", tree.clone(), "--no-gpg-sign", "-p", head.clone(), "-m", "crew stop checkpoint $token"], index)?
     };
-    if !oid(commit) { fail Failed { why: "checkpoint commit SHA is invalid" } }
+    if !crew.lane_core.valid_oid(commit) { fail Failed { why: "checkpoint commit SHA is invalid" } }
     if read_repo(task_dir)?.is_none() {
         let locator = "$temp/$REPO_FILE"
         {
@@ -189,7 +185,7 @@ fails { std.sys.IoError, std.os.Errno, Failed } {
     let top = line(at, ["rev-parse", "--show-toplevel"], "")?
     if !top.starts_with("/") || std.sys.Fs.resolve(top)? != root { fail Failed { why: "checkpoint needs the worktree root" } }
     let head = line(at, ["rev-parse", "--verify", "HEAD^{commit}"], "")?
-    if !oid(head) { fail Failed { why: "checkpoint could not measure HEAD" } }
+    if !crew.lane_core.valid_oid(head) { fail Failed { why: "checkpoint could not measure HEAD" } }
     if !task_dir.starts_with("/") { fail Failed { why: "checkpoint needs an absolute task directory" } }
     let task = std.sys.Fs.resolve(task_dir)?
     if task == root || task.starts_with("$root/") { fail Failed { why: "checkpoint task directory is inside the worktree" } }

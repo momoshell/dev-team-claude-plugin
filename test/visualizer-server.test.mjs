@@ -3,7 +3,7 @@ import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { appendFileSync, cpSync, mkdtempSync, realpathSync, rmSync, existsSync, readFileSync, mkdirSync, writeFileSync, readdirSync, statSync, symlinkSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join, posix } from 'node:path'
 import { connect } from 'node:net'
 import { createServer } from 'node:http'
@@ -996,7 +996,13 @@ test('visualizer federation makes only configured read requests without redirect
     rmSync(dir, { recursive: true, force: true })
   })
   const PATH = `${join(dir, 'bin')}:${process.env.PATH}`
-  started = await startInProcess({}, { crewRoot: dir, remoteRetryMs: 10, env: { DEVTEAM_VIZ_REMOTES: `hall=${peer}`, PATH } })
+  // `npm test` builds the binary in its setup; this test run by itself builds it here.
+  const binary = process.env.DEVTEAM_CREW_BIN || join(dir, 'crew-built')
+  if (!process.env.DEVTEAM_CREW_BIN) {
+    const built = spawnSync('blood', ['build', 'crew.main', '-o', binary], { cwd: join(ROOT, 'blood'), encoding: 'utf8', env: { ...process.env, PATH: `${process.env.PATH}:${join(homedir(), '.blood/bin')}` } })
+    assert.equal(built.status, 0, `${built.error ?? ''}${built.stdout}${built.stderr}`)
+  }
+  started = await startInProcess({}, { crewRoot: dir, remoteRetryMs: 10, env: { DEVTEAM_CREW_BIN: binary, DEVTEAM_VIZ_REMOTES: `hall=${peer}`, PATH } })
   const get = (path) => json(started.base, path, { headers: { cookie: 'secret=1' } })
   const lane = 'repo_slug=dt-lane&task_slug=lane&adw_id=hall~lean%3Alane'
   const stream = async (until) => {
@@ -1101,5 +1107,23 @@ test('visualizer federation makes only configured read requests without redirect
   assert.match(unread[0].reason, /no complete reply within 3 seconds/)
   assert.deepEqual(asked, Array(4).fill(['GET', '/api/inbox', '1', undefined, undefined]))
   assert.equal(seen.some(({ path }) => path === '/api/inbox'), false, 'the route does not follow its own remotes')
+
+  // The page's inbox reads each configured peer that same way, and only for a loopback reader of this board.
+  const board = await startInProcess({}, { crewRoot: dir, env: { DEVTEAM_CREW_BIN: binary, DEVTEAM_VIZ_REMOTES: `hall=${started.base},moved=${peers.moved}`, HOME: join(dir, 'home'), PATH } })
+  t.after(() => stopInProcess(board))
+  asked.length = 0
+  const read = await json(board.base, '/api/board-inbox', { headers: { cookie: 'secret=1', authorization: 'Bearer secret', origin: board.base } })
+  assert.equal(read.status, 200)
+  assert.deepEqual(read.json.machines.map(({ name, sessions }) => [name, sessions.map(({ id }) => id)]), [['.local', ['.local:session:aaaa', '.local:session:dddd']], ['hall', ['hall:session:aaaa', 'hall:session:dddd']], ['moved', []]])
+  assert.deepEqual(asked, [['GET', '/api/inbox', '1', undefined, undefined]])
+  assert.deepEqual(strays, [], 'a redirect is not followed')
+  asked.length = 0
+  const boardPort = board.server.address().port
+  for (const headers of [['Host: evil.example'], [`Host: 127.0.0.1:${boardPort}`, 'Origin: http://evil.example']]) {
+    assert.equal(rawStatus(await rawRequest({ port: boardPort, requestLine: 'GET /api/board-inbox HTTP/1.1', headers: [...headers, 'Connection: close'] })), 403, headers.join())
+  }
+  assert.equal((await json(board.base, '/api/board-inbox?machine=hall')).status, 400)
+  assert.equal((await json(board.base, '/api/board-inbox', { method: 'POST' })).status, 405)
+  assert.deepEqual(asked, [], 'a refused request reads no peer')
   assert.deepEqual(strays, [])
 })

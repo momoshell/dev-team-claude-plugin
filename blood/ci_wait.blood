@@ -129,7 +129,7 @@ pub fn failed_action(conclusion: str) -> bool {
     conclusion == "failure" || conclusion == "action_required" || conclusion == "startup_failure" || conclusion == "timed_out"
 }
 
-/// `owner/repo` of a github.com PR URL that names `number`.
+/// `owner/repo` of a github.com PR URL that names `number`, as `ciRepo`.
 pub fn repository(url: str, number: u64) -> Option<str> {
     if !url.starts_with("https://github.com/") { return .None }
     let parts: Vec<str> = []

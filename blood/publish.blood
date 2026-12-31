@@ -543,7 +543,7 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
 /// and a create is never retried.
 fn write_report(at: Checkout, pr: Pr, lane: str, report: str, create: bool) -> Option<bool>
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    let .Some(repo) = pr_repo(pr) else { return .Some(false) }
+    let .Some(repo) = crew.ci_wait.repository(pr.url, pr.number) else { return .Some(false) }
     let path = "repos/$repo/issues"
     let list = "$path/${pr.number}/comments"
     let body = "${marker(lane)}\n$report"
@@ -693,17 +693,6 @@ fn wave_name(name: str) -> bool {
     true
 }
 
-/// `owner/repo` of a github.com PR URL that names `number`, as `ciRepo`.
-fn pr_repo(pr: Pr) -> Option<str> {
-    if !pr.url.starts_with("https://github.com/") { return .None }
-    let path = pr.url[19..pr.url.len()].clone()
-    let parts: Vec<str> = []
-    for part in path.split("/") { parts.push(part.clone()) }
-    if parts.len() != 4 || parts[2] != "pull" || parts[3] != "${pr.number}" { return .None }
-    for i in 0..2 { if parts[i].is_empty() || parts[i] == "." || parts[i] == ".." { return .None } }
-    .Some("${parts[0]}/${parts[1]}")
-}
-
 /// Why a label call failed, on one line of at most 300 bytes.
 fn label_reason(ran: crew.checks.Run, detail: str) -> str {
     let said = "${ran.reason}: ${if detail.is_empty() { ran.stderr.trim().clone() } else { detail.clone() }}"
@@ -723,7 +712,7 @@ fn label_failure(label: str, operation: str, reason: str) -> Vec<(str, std.json.
 pub fn apply_wave_label(at: Checkout, pr: Pr, wave: str) -> Option<Vec<(str, std.json.Value)>>
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let label = "wave:$wave"
-    let found_repo = pr_repo(pr)
+    let found_repo = crew.ci_wait.repository(pr.url, pr.number)
     let .Some(repo) = found_repo else { return .Some(label_failure(label, "validate", "invalid-input")) }
     if !wave_name(wave) { return .Some(label_failure(label, "validate", "invalid-input")) }
     let api = ["api", "--hostname", "github.com"]

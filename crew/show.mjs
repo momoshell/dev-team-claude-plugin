@@ -1,7 +1,7 @@
 // crew show <lane> [<role>] [--json]
 //
 // Read-only view of a lane's recorded seat sessions (ADR-052 section 1). With a lane alone it
-// shows the current stop, if any, and lists each seat and its session files; with a role it prints that seat's
+// shows the current stop, if any, with its open review findings, and lists each seat and its session files; with a role it prints that seat's
 // sessions as readable text, or with --json the recorded JSONL bytes untouched. A lane is the
 // live crew directory or, when that is gone, its newest archive. Nothing here launches a seat
 // or writes a file.
@@ -17,6 +17,7 @@ import { checkpointRef } from './checkpoint.mjs'
 import { deriveMembers } from './protocols.mjs'
 import { chainGuidance, createLeanSource, FAST_CHECK_TIMEOUT_WARNING, fastCheckTimedOut, journalState, sizeHint, sizeHintLine } from './lean-source.mjs'
 import { deadRun } from './run-pid.mjs'
+import { stoppedFindingsReport } from './finish.mjs'
 
 const ROLE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/
 class ShowRefusal extends Error {}
@@ -195,7 +196,7 @@ export function showLane({ lane, role, json = false, deps = {} }) {
   const taskDir = join(crewDir, 'task'), journalPath = join(taskDir, 'journal.jsonl')
   const journal = text(journalPath)
   const read = source.readJournalRows({ dir: crewDir }, journal ?? '')
-  const { rows, skipped_malformed } = read
+  const { rows, skipped_malformed, skipped_line_numbers } = read
   const journalIncomplete = journal === null || skipped_malformed > 0
   const leanRoles = rows.some((row) => row.event === 'tier-raised')
     ? (attempt(join(crewDir, 'task', 'lean'), (path) => d.readdirSync(path, { withFileTypes: true })) ?? []).filter((entry) => entry.isDirectory()).map((entry) => entry.name)
@@ -223,11 +224,15 @@ export function showLane({ lane, role, json = false, deps = {} }) {
 
   if (role === undefined) {
     const { last: current, reason, stop } = journalState(rows)
-    const died = !archived && within(crewDir, journalPath) && deadRun({ rows, taskDir, alive: d.alive, readFileSync: (path, encoding) => {
-      if (!within(crewDir, path)) throw new Error('run pid resolves outside the lane')
+    const contained = (path, encoding) => {
+      // A missing file also fails within(); lstatSync then throws ENOENT.
+      if (!within(crewDir, path) && lstatSync(path)) throw new Error('resolves outside the lane')
       return d.readFileSync(path, encoding)
-    } })
-    let heading = died ? 'Stop reason: run-died\n\n' : ''
+    }
+    const died = !archived && within(crewDir, journalPath) && deadRun({ rows, taskDir, alive: d.alive, readFileSync: contained })
+    const findings = (stopAt, stopReason) => stoppedFindingsReport({ readFileSync: contained }, { taskDir, rows, stopAt, reason: stopReason,
+      skippedLines: skipped_line_numbers.filter((line) => !(line > rows[stopAt]?.line_number)) }).map((line) => `${line}\n`).join('')
+    let heading = died ? `Stop reason: run-died\n${findings(rows.length, 'run-died')}\n` : ''
     if (!died && stop) {
       heading = `Stop reason: ${reason || 'unknown'}\n`
       const chain = chainGuidance(rows, current)
@@ -242,7 +247,7 @@ export function showLane({ lane, role, json = false, deps = {} }) {
         if (!facts.length && current.observation != null) facts.push(`see the observation in journal row ${current.line_number}`)
         if (facts.length) heading += `${facts.join('\n')}\n`
       }
-      heading += '\n'
+      heading += `${findings(rows.indexOf(current), reason)}\n`
     }
     const mustFixes = sizeHint(read)
     if (mustFixes) heading += `${sizeHintLine(mustFixes)}\n\n`

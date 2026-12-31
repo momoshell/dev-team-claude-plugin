@@ -14,7 +14,7 @@ crew inbox snooze <id> <duration> | unsnooze <id>    # hide an item on this mach
 crew wait <lane> [<lane>…]                           # block until the first named lane is no longer running
 crew leftovers [--since YYYY-MM-DD]                 # list open points from archived merged lanes
 crew steps [--since <ISO date>] [--json]             # report lane steps, stops and conflict paths
-crew show <lane> [<role>] [--json]                   # a lane's current stop, checkpoint and recorded seat sessions
+crew show <lane> [<role>] [--json]                   # a lane's current stop, open review findings, checkpoint and seat sessions
 crew pause <lane>                                    # stop a running lane after its current stage
 crew finish <lane>                                   # report a stopped or ready lane; record a proven dead run
 crew finish <lane> --accept [--notes <file>] | --return <file|-> | --abandon | --rebase
@@ -245,6 +245,30 @@ ignored files, index-only changes and files inside submodules. Either form of
 closeout can delete the checkpoint ref. The archive records the SHA but does
 not keep its commit alive. Run `git branch <name> <sha>` in the owning repository
 before Git collects it.
+
+### Open review findings at a stop
+
+When the current stop came after a review, `crew show <lane>` and `crew finish
+<lane>` list the open findings that a finish pass from that stop would import
+from both seats: must-fixes, then should-fixes, each with seat, severity, ID,
+location and the first line of its summary. Considers are only counted. A split
+review shows the findings of all its parts. A paused lane gets the same list,
+but `--return` resumes its own record. A lane with a recorded PR gets it too,
+but `--return` refuses that lane.
+
+The heading says `not reviewed since the last builder turn` when a builder turn
+ended after the last review: the findings may be fixed, and no review has
+checked it. When only one seat with listed findings has not reviewed since, the
+heading names that seat. Findings that cannot be read, including omitted ones,
+are listed as unread. A review or split part with no recorded verdict is named
+as an unread record, because its findings are unknown.
+
+While the outward review's batch is still owed to the builder, its open items
+follow under `Open outward items`. After the batch they are not listed; those
+still open go to the PR. An unmeasured or partly unreadable outward report is
+named. An outward review whose report was not recorded is named as an unread
+record. A lane that stopped before any review has no list. `--json` output is
+unchanged.
 
 ## The model
 

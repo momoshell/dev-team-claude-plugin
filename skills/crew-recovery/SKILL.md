@@ -59,6 +59,7 @@ instead of returning the lane whole.
   and each seat with its recorded sessions. For an escalation it prints the seat,
   decision, summary and full question. For other stops it shows recorded facts
   such as dirty paths, rebase conflicts and their target, or timed-out tests.
+  A stop after a review also lists the open findings of both seats.
   It warns when a lane's `wave:<name>` label could not be created or added to the
   PR. Crew does not retry the label, so add `wave:<name>` to the PR by hand.
   If it cannot display facts from an observation, it points to the line in the
@@ -264,8 +265,9 @@ protected paths.
   read the seat roster, sessions and journal `seat-turn` and `envelope` rows.
   Fix provider access, an invalid return or a missing lead as indicated. Do not
   edit recorded returns or the journal to make the stop look valid.
-- `round-bound`, `no-progress`, `seat-escalated`, `lead-escalated`: read the held
-  return, findings or question in the stop observation. Address the repeated
+- `round-bound`, `no-progress`, `seat-escalated`, `lead-escalated`: read the open
+  findings that `crew show <lane>` or `crew finish <lane>` lists, and the held
+  return or question in the stop observation. Address the repeated
   blocker or answer the question in return guidance if the lane can resume. If
   the lane shows the first-review size line, split what is left or finish it by
   hand instead.
@@ -303,7 +305,8 @@ the stop; `crew record-pr` records it during repair. `crew show` and
 `crew steps` label when the stop was found and the unattributed time since the
 last journal row.
 For an escalation, `crew finish <lane>` also prints the recorded summary and
-full question.
+full question. For a stop after a review, it also lists the open findings of
+both seats.
 
 Use `crew finish <lane> --rebase` only when a done lane's recorded PR is open
 and GitHub reports it as conflicting. The lane checkout must be clean. A
@@ -342,6 +345,13 @@ That finish pass keeps the plan and recorded roster; it cannot return work to th
 If a post-build stop's lead names a plan gap or asks to reopen planning, run
 `crew closeout <lane> --discard` and start again from the brief. If a returned
 finish pass stopped, run `crew finish <lane> --abandon` before discarding.
+Write a return note from the open findings that `crew show <lane>` or
+`crew finish <lane>` lists, not from one seat's last return. The list holds both
+seats' findings and any outward items still owed to the builder. If it says
+`not reviewed since the last builder turn`, check whether each finding (of the
+named seat, when one is named) is already fixed before asking for the fix. If it names
+unread findings or records, read those seat returns and say in the note what
+they held, or that they could not be read.
 On an escalation, answer the operator question in the file for the whole class
 of defects it covers. A `lane-overlap` stop takes a structured answer instead:
 see [project record and lane settings](../../crew/README.md#project-record-and-lane-settings).

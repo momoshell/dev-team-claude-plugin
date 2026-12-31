@@ -692,13 +692,7 @@ fn runner(spec: std.json.Value, checkout: str) -> crew.calibration.Runner needs 
     let budgets = crew.calibration.Budgets.new()
     let r = crew.calibration.Runner.new(checkout, text(spec, "projectDir"), budgets)
     r.prefix = "crew-outward"
-    // Every lane command sees its own lane's name, never one the caller inherited.
-    let env: Vec<str> = []
-    for entry in r.env {
-        if !entry.starts_with("CREW_LANE=") { env.push(entry.clone()) }
-    }
-    env.push("CREW_LANE=${text(spec, "id")}")
-    r.env = env
+    r.env = crew.checks.lane_env(text(spec, "id"))
     if crew.record_json.integer(at(project, "proofTimeoutMs")) is .Some(limit) { r.proof_ms = limit.to_u64() }
     r
 }

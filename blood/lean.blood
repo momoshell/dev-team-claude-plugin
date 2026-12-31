@@ -2000,11 +2000,7 @@ fn exec(spec: std.json.Value, argv: Vec<str>, dir: str, timeout_ms: u64) -> crew
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
 fails { std.sys.IoError } {
     if argv.len() == 0 { return unrun("spawn-error") }
-    let env: Vec<str> = []
-    for entry in crew.checks.clean_env() {
-        if !entry.starts_with("CREW_LANE=") { env.push(entry.clone()) }
-    }
-    env.push("CREW_LANE=${text(spec, "id")}")
+    let env = crew.checks.lane_env(text(spec, "id"))
     let watcher = crew.child.stop_signals()?
     let controls = crew.checks.Controls.new()
     controls.sleep_credit = true

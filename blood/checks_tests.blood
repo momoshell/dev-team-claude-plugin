@@ -227,3 +227,12 @@ test "host sleep as the command ended is credited, and does not time it out" {
         }
     }
 }
+
+test "lane_env names the lane once, over an inherited CREW_LANE" {
+    let pairs: Vec<(str, str)> = [("CREW_LANE", "other-lane")]
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from(pairs.view_of())?) } {
+        let named: Vec<str> = []
+        for entry in lane_env("own-lane") { if entry.starts_with("CREW_LANE=") { named.push(entry.clone()) } }
+        assert named.len() == 1 && named[0] == "CREW_LANE=own-lane"
+    }
+}

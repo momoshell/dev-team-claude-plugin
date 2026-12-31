@@ -373,7 +373,11 @@ if (${JSON.stringify(/(^|-)ci-/.test(mode))}) {
   appendFileSync(root + '/gh.log', JSON.stringify(args) + '\\n')
   if (args[1] === 'list' && args[0] === 'pr') say(listed(existsSync(open) ? readFileSync(open, 'utf8') : '[]'))
   else if (args[1] === 'create') { writeFileSync(root + '/first', head()); writeFileSync(open, JSON.stringify([{ number: 1, url, state: 'OPEN', headRefName: 'lane', baseRefName: 'trunk', isCrossRepository: false, body: '' }])) }
-  else if (args[1] === 'edit') writeFileSync(root + '/body', args[args.indexOf('--body') + 1])
+  else if (args[1] === 'edit') {
+    // A pull request that was open already is never created here, so its first edit notes the first head.
+    if (!existsSync(root + '/first')) writeFileSync(root + '/first', head())
+    writeFileSync(root + '/body', args[args.indexOf('--body') + 1])
+  }
   else if (args[1] === 'graphql') {
     // GitHub refuses a query whose braces do not close.
     const query = args.find((arg) => arg.startsWith('query='))
@@ -2648,8 +2652,6 @@ for (const [name, mode, tier, open, comment] of [
   const [blood, node] = ['blood', 'node'].map((runtime) => {
     const lane = world(mode, `${name}-${runtime}`)
     if (open) writeFileSync(join(lane.root, 'pr.json'), JSON.stringify([{ number: 1, url: 'https://github.com/o/r/pull/1', state: 'OPEN', headRefName: 'lane', baseRefName: 'trunk', isCrossRepository: false, ...open }]))
-    // An opened PR is never created here, which is when this double notes the first head.
-    if (open) writeFileSync(join(lane.root, 'first'), '')
     if (comment) writeFileSync(join(lane.root, 'comment'), comment)
     const changes = { tier, suiteGate: 'ci', ciTimeoutMs: 30000 }
     const ran = runtime === 'blood' ? lane.lean(changes) : lane.node(changes)
@@ -2668,10 +2670,10 @@ for (const [name, mode, tier, open, comment] of [
     }
   })
   assert.deepEqual(blood, node, name)
-  // What Node's own scenarios of these three expect.
+  // What Node's own scenarios of these three expect: the publication's write, then the repair's.
   if (name === 'templated-ci-dropped') assert.deepEqual([blood.writes.at(-1).slice(1), blood.comments > 0], [['feat(greet): greet by hand', true, false, true], true], name)
-  if (name === 'templated-ci-hand') assert.deepEqual([blood.writes.map(([verb, title, stamped]) => [verb, title, stamped]), blood.comments, blood.recorded], [[['edit', null, false]], 0, [false, null, null, null]], name)
-  if (name === 'ci-left') assert.deepEqual([blood.writes.map(([verb, title]) => [verb, title === blood.recorded[3]]), blood.replaced, blood.recorded.slice(0, 3)], [[['edit', true]], true, [false, true, true]], name)
+  if (name === 'templated-ci-hand') assert.deepEqual([blood.writes.map(([verb, title, stamped]) => [verb, title, stamped]), blood.comments, blood.recorded], [[['edit', null, false], ['edit', null, false]], 0, [false, null, null, null]], name)
+  if (name === 'ci-left') assert.deepEqual([blood.writes.map(([verb, title]) => [verb, title === blood.recorded[3]]), blood.replaced, blood.recorded.slice(0, 3)], [[['edit', true], ['edit', true]], true, [false, true, true]], name)
 }
 
 for (const [mode, ready, sessions] of [

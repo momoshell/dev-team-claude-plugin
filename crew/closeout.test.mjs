@@ -966,7 +966,8 @@ test('merged closeout lists open findings through CI settlement without duplicat
   const repairReview = { verdict: 'pass', findings: [repair] }
   const unpushedReview = { verdict: 'pass', findings: [{ ...repair, id: 'RV3-1', summary: 'Unpushed finding' }] }
   const secondRepairReview = { verdict: 'pass', findings: [{ ...repair, id: 'RV3-1', summary: 'Second repair finding' }] }
-  const pushed = [start, priorReview, { ...PR_ROW, awaitingCi: true }, { event: 'stage-start', stage: 'ci-repair' },
+  // A lane in the repository's PR form (#3044) records the form beside the report; the reader is unaffected.
+  const pushed = [start, priorReview, { ...PR_ROW, awaitingCi: true, body: '## Summary', prForm: { title: 'Form title', text: 'Form body' } }, { event: 'stage-start', stage: 'ci-repair' },
     { event: 'stage-end', stage: 'review', outcome: { envelope: { status: 'done',
       details: { ...repairReview, closed: [{ id: prior.id, evidence: 'Fixed during CI repair' }] },
     } } },

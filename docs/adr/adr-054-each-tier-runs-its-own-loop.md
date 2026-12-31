@@ -365,7 +365,7 @@ repair and its review can run after ordinary round bounds are spent. After
 checks pass, the loop pushes a new commit on the published head, without a
 rebase, amend or force push. For a reviewed repair it updates and confirms the
 same PR body with current open findings and cumulative quality before waiting
-again. A reviewless mechanical repair leaves the body alone. Two CI repair
+again. A reviewless mechanical repair leaves the body alone, except with the repository's pull request template form (see [`crew/README.md`](../../crew/README.md)). Two CI repair
 turns are allowed per run; a third repairable red stops `ci-red`.
 
 The journal separates waits, reruns and base comparisons in `ci` check rows.

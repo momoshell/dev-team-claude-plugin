@@ -315,7 +315,14 @@ crew-finished lane must match the journal's published head; a lane closed with
 that head. The conflict builder gets the original brief and any accepted plan.
 For a crew-finished lane, the builder also gets open reviewer should-fixes;
 on build or mechanical tier, open tech-lead should-fixes stay under
-`## Open points` and are not sent to the builder.
+`## Open points` and are not sent to the builder. On a PR in the repository's
+template form, that section is in the marked crew comment, or in the body when
+the comment could not be confirmed. `--accept` and republish edit the same
+comment. They write the form only on a PR crew can show it opened (`--accept`
+reads the hidden stamp); crew leaves the body of a PR recorded with
+`crew record-pr` as it is. When the form and the report do not fit one body and the last edit
+fails, the report stays there under the first title, and `--accept` refuses with
+`finish-publish` so it can be retried.
 The loop runs fast checks and runs the suite locally or waits for required PR
 checks, according to the lane's gate. For a hand-finished lane it skips proof
 and review, leaves the PR body alone, and stops if CI fails. If that lane's

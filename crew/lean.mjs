@@ -21,6 +21,11 @@ import { loadGuidelines } from '../skills/review-procedure/scripts/load-guidelin
 const MAX_DROPPED = 10
 const LOOP_STAGES = 'The loop proves each test the builder names on the old source and on the build, may reuse a proving old-source result from earlier in the run while its inputs are unchanged, and always runs the build side. It then runs the suite, commits, rebases and opens the PR. Do not run those stages yourself.'
 const stopped = (reason) => ({ status: 'stopped', reason, pr: null })
+// Only a builder turn whose commit holds a recognised pull request template is asked for these parts (issue 3044).
+const PR_FORM_SECTION = Object.freeze(['', '## Pull request form',
+  'This repository has a pull request template. Load the `prose-plain` skill before you write these parts, then return them in `details.prForm`, on every tier and on every builder turn, repairs included, because a turn without them falls back to today\'s pull request body. Describe the whole lane change, not only this turn. Aim for up to 200 visible words.',
+  'Shape: {"title":"<pull request title, one line, at most 256 characters>","why":"<one or two sentences>","needs":"nobody" or {"name":"<who>","question":"<question>"},"kind":"Fix" or "Feature" or "Internal","live":"<when it is live>","rows":[{"where":"","before":"","now":"","tests":[{"file":"","title":""}]}],"notCovered":"<what is not covered>","breakingChanges":"<only when there are any>","uiChanges":"<only when there are any>","notes":[{"touch":"<path>","know":"","do":"<optional>","left_out":"<optional>"}]}',
+  "A row's `tests` are the entries of `details.tests` that show it, or [] when none does. Never write Proof: crew fills it from its own proof."])
 
 function recordState(leanDir, sessionFiles) {
   try {
@@ -94,6 +99,7 @@ function repairPromptFor({ request, spec }) {
     '',
     '## Defects',
     ...repair.defects.map((defect) => `- ${defect}`),
+    ...(request.prForm ? PR_FORM_SECTION : []),
     ...(outwardBatch ? outwardSection(outwardBatch) : []),
     '',
     '## Return',
@@ -221,6 +227,7 @@ export function promptFor({ request, spec, source, charters, body, section }) {
       ...(outwardReview ? [] : ['', '## Do-not-flag list', partPaths ? 'Apply this list before writing findings. Its instructions to read the diff or untracked files apply only to assigned paths.' : 'Apply this list before writing findings.', '', loadGuidelines(spec.cwd).text.trimEnd()]),
     ] : []),
     ...(section ? ['', section] : []),
+    ...(request.prForm ? PR_FORM_SECTION : []),
     ...review.reserve,
     '',
     ...review.assignment,

@@ -471,7 +471,7 @@ const DETAIL_KEYS = Object.freeze({
 // Fields a role may carry beyond its required ones. A planner states the context the builder's arms read.
 const OPTIONAL_DETAIL_KEYS = Object.freeze({
   planner: ['validation_lane', 'judge', 'question'],
-  builder: ['tests', 'notes', 'question', 'subject', 'gap', 'outwardAnswers'],
+  builder: ['tests', 'notes', 'question', 'subject', 'gap', 'outwardAnswers', 'prForm'],
   reviewer: ['question', 'closed', 'findings_omitted'],
   'tech-lead': ['question', 'closed', 'findings_omitted'],
   lead: ['question', 'target', 'instructions'],

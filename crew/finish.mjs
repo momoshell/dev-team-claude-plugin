@@ -1439,18 +1439,21 @@ async function decideLoadedFinish(d, crewRoot, current, choice, file, { chainSto
       const body = notes === null ? ready.body : `${ready.body}\n\n${NOTES_HEADING}\n\n${notes}`
       const prBody = { body, closes: spec.closes ?? [], ...(ready.builderNotes ? { builderNotes: ready.builderNotes } : {}) }
       // The checkout must still be the commit the finish run measured: the body reports that run, not a later commit.
-      // openPullRequest has no expected head, so a HEAD that is unreadable or different publishes nothing.
+      // A HEAD that is unreadable or different here publishes nothing.
       const head = await d.run({ cwd: spec.cwd, command: 'git', args: ['rev-parse', 'HEAD'], timeoutMs: 60_000 })
+      // The form was measured at that head, so openPullRequest refuses a branch that moves after this read.
+      const form = ready.prForm ? { prForm: ready.prForm, head: ready.head } : {}
       if (head?.status !== 'green' || String(head.stdout ?? '').trim() !== ready.head) throw new FinishRefusal('finish-head-moved', `lane ${lane}'s checkout is not measured at the finish run's head ${ready.head}; nothing was published`)
       // crew record-pr takes no decision claim, so it can record a PR while HEAD is read.
       requireUnchanged(d, lane, crewRoot, loaded, 'measuring its head')
       endJournalLine(d, loaded)
-      const published = await d.openPullRequest({ cwd: spec.cwd, branch: spec.branch, base: spec.base, title: ready.subject, ...prBody })
+      const published = await d.openPullRequest({ cwd: spec.cwd, branch: spec.branch, base: spec.base, title: ready.subject, ...prBody, ...form })
       if (published?.status !== 'green' || !isObject(published.pr)) throw new FinishRefusal('finish-publish', `the pull request did not open: ${published?.reason ?? 'unmeasured'}`)
-      // A reused PR has its own text; apply the same issue-token rewriting as openPullRequest.
-      const edited = await d.run({ cwd: spec.cwd, command: 'gh', args: ['pr', 'edit', String(published.pr.number), '--title', withoutIssueTokens(ready.subject), '--body', composeLanePrBody({ ...prBody, refs: [] })], timeoutMs: 60_000 })
+      // A reused PR has its own text; apply the same issue-token rewriting as openPullRequest. With a form, openPullRequest
+      // has already written the title and body of a PR that is crew's.
+      const edited = published.owned && ready.prForm ? { status: 'green' } : await d.run({ cwd: spec.cwd, command: 'gh', args: ['pr', 'edit', String(published.pr.number), '--title', withoutIssueTokens(ready.subject), '--body', composeLanePrBody({ ...prBody, refs: [] })], timeoutMs: 60_000 })
       if (edited?.status !== 'green') throw new FinishRefusal('finish-publish', `the pull request ${published.pr.number} (${published.pr.url ?? 'no url'}) is open but could not be updated with the measured text, and is not recorded: ${edited?.reason ?? 'unmeasured'}`)
-      d.appendFileSync(journal, `${JSON.stringify({ event: 'pr', lane, stage: 'publish', at: d.now(), pr: published.pr })}\n`)
+      d.appendFileSync(journal, `${JSON.stringify({ event: 'pr', lane, stage: 'publish', at: d.now(), pr: published.pr, ...(published.owned ? { owned: true, legacyTitle: ready.subject, ...(ready.prForm ? { body, prForm: ready.prForm } : {}), ...(published.formShown ? { formShown: true } : {}) } : {}), ...(published.reportComment ? { reportComment: published.reportComment } : {}) })}\n`)
       // The PR is recorded, so the card moves even when recording the decision fails; nothing else would move it.
       try { decision() } finally { await finishMove(d, 'review', spec) }
       const failed = await applyWaveLabel({ cwd: spec.cwd, pr: published.pr, wave: spec.wave }, { run: d.run })
@@ -1512,6 +1515,10 @@ function publicationNotes(rows, { rebased }) {
 }
 
 const matchingPublish = (outcome, pr) => outcome?.status === 'green' && outcome.pr?.url === pr.url && outcome.pr.number === pr.number
+
+// The PRs the journal proves crew opened. A hand record or a hand-finished row is no evidence.
+const crewPrUrls = (rows) => rows.filter((row) => row.event === 'pr' && row.actor !== 'operator' && row.handFinished !== true
+  && (row.owned === true || row.prForm !== undefined)).map((row) => row.pr?.url)
 
 // Read lease and build evidence from this publication, not the current remote or an unrelated commit row.
 function publishedBuild(rows, last, prRow, tier) {
@@ -1589,7 +1596,13 @@ function publishedBuild(rows, last, prRow, tier) {
   }
   // A rebased publication records its summary: its build can be a CI repair, which does not describe the change.
   const builderSummary = (explicit && prRow.builderSummary) || prose.reduce((prior, row) => buildHow(row.parsed, prior), '')
-  return { expectedHead: head, onto, reviewed, buildId: build.id, tests: build.parsed.details.tests ?? [], builderSummary }
+  // A republish with no builder turn renders the form again from the parts of the build in force.
+  const { prForm } = build.parsed.details
+  const asked = build.formAsked === true ? { formAsked: true } : {}
+  const owned = crewPrUrls(rows).includes(prRow.pr.url)
+  return { expectedHead: head, onto, reviewed, buildId: build.id, tests: build.parsed.details.tests ?? [], builderSummary, ...(prForm === undefined ? {} : { prForm }), ...asked,
+    // The title the PR was first published under, which a later build's subject must not replace.
+    ...(owned ? { owned: true, ...(prRow.legacyTitle ? { legacyTitle: prRow.legacyTitle } : {}), ...(rows.some((row) => row.formShown === true || typeof row.prForm?.text === 'string') ? { formShown: true } : {}) } : {}) }
 }
 
 function legacyClosureKeys(openEntries, techImports, body) {

@@ -8,6 +8,8 @@ pub struct Run {
     pub lane: str
     pub status: str
     pub latest_stage: Option<str>
+    /// When `latest_stage` last started in the current run, in epoch milliseconds.
+    pub latest_stage_started_ms: Option<i64>
     pub reason: Option<str>
     pub stop_summary: Option<str>
     pub stop_question: Option<str>
@@ -429,7 +431,7 @@ fn read_live(mut s: Source, lane: str) -> Option<Run> needs { std.sys.Fs, crew.r
 
 fn blank(lane: str) -> Run {
     Run {
-        lane: lane.clone(), status: "unknown", latest_stage: .None, reason: .None, stop_summary: .None,
+        lane: lane.clone(), status: "unknown", latest_stage: .None, latest_stage_started_ms: .None, reason: .None, stop_summary: .None,
         stop_question: .None, pr_url: .Null, archived: false, journal_error: .None, skipped: 0, base_ci: .Null,
         base_repository: .None, base_branch: .None, base_red_links: [], timed_out: false, pause_requested: false,
         merge_orders: [], chained: false, active: false, running: false, earlier: .None, unlaunched: false,
@@ -807,6 +809,35 @@ fn latest_stage(rows: Vec<std.json.Value>) -> Option<str> {
     if open.len() > 0 { .Some(open[open.len() - 1].clone()) } else { latest }
 }
 
+/// The time of the last `stage-start` of `stage` in the current run, as that row records it. The run
+/// begins where `crew.lane_view` puts it, except that a returned run whose rows precede the
+/// decision begins at its launch. `lines` and `skipped` are as in `crew.review_size.first_review`.
+fn stage_started_ms(rows: Vec<std.json.Value>, lines: Vec<u64>, skipped: Vec<u64>, stage: str) -> Option<i64> {
+    let floor: u64 = 0
+    let i = rows.len()
+    while i > floor {
+        i -= 1
+        let row = rows[i].clone()
+        if crew.lane_core.is(row, "event", "stage-start") {
+            if crew.lane_core.is(row, "stage", stage) {
+                // A skipped line after this row could hide a later start.
+                for skip in skipped {
+                    if skip > lines[i] { return .None }
+                }
+                return crew.lane_core.journal_ms(row)
+            }
+            if crew.lane_core.is(row, "stage", "republish-checkout") { break }
+        }
+        if crew.lane_core.is(row, "event", "run-start") || crew.lane_core.is(row, "event", "finish-ready")
+            || (crew.lane_core.is(row, "event", "verdict") && crew.lane_core.is(row, "status", "stopped")) { break }
+        if crew.lane_core.is(row, "event", "finish-decision") {
+            if !crew.journal_order.superseded_return(rows, i) { break }
+            if crew.lane_core.safe_uint(row, "launchedAt") is .Some(launched) && launched > floor { floor = launched }
+        }
+    }
+    .None
+}
+
 fn or_null(value: Option<str>) -> std.json.Value {
     if value is .Some(s) { .Str { value: s.clone() } } else { .Null }
 }
@@ -969,6 +1000,7 @@ fn summarize(mut s: Source, found: Found) -> Run needs { std.sys.Fs, crew.run_pi
             if crew.lane_core.text(journal.rows[at], "stage") is .Some(stage) { run.latest_stage = .Some(stage.clone()) }
         }
     }
+    if run.latest_stage is .Some(stage) { run.latest_stage_started_ms = stage_started_ms(journal.rows, journal.lines, journal.skipped_lines, stage) }
     run.status = status
     run.reason = reason
     run

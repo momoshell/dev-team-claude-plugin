@@ -299,7 +299,7 @@ fails { std.sys.IoError } {
     let (ok, said) = git(timeout_ms, cwd, ["rev-parse", "--verify", "--end-of-options", "$full^{commit}"].to_vec())?
     if !ok { return (false, said) }
     let oid = said.trim().clone()
-    if oid.len() != 40 && oid.len() != 64 { return (false, "no commit for $full") }
+    if !crew.lane_core.valid_oid(oid) { return (false, "no commit for $full") }
     (true, oid)
 }
 

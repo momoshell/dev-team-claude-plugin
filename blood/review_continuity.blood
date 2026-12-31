@@ -23,15 +23,6 @@ fn number(n: i64) -> std.json.Value {
     std.json.Value.from_i64(n)
 }
 
-fn oid(value: str) -> bool {
-    if value.len() != 40 && value.len() != 64 { return false }
-    for i in 0..value.len() {
-        let b = value.byte(i)
-        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false }
-    }
-    true
-}
-
 /// The NUL-ended records of an output.
 fn records(out: str) -> Option<Vec<str>> {
     let all: Vec<str> = []
@@ -115,7 +106,7 @@ fn patch_stat(out: str) -> Option<Vec<Edit>> {
         if i + 1 >= entries.len() { return .None }
         let fields = entries[i][1..entries[i].len()].clone().split(" ")
         let path = entries[i + 1].clone()
-        if fields.len() != 5 || fields[0].len() != 6 || fields[1].len() != 6 || !oid(fields[2]) || !oid(fields[3]) { return .None }
+        if fields.len() != 5 || fields[0].len() != 6 || fields[1].len() != 6 || !crew.lane_core.valid_oid(fields[2]) || !crew.lane_core.valid_oid(fields[3]) { return .None }
         if fields[4] != "A" && fields[4] != "D" && fields[4] != "M" && fields[4] != "T" { return .None }
         if path.is_empty() || find(raw.view_of(), path) is .Some(_) { return .None }
         raw.push(Edit { path, added: 0, deleted: 0, binary: false, old_mode: fields[0].clone(), new_mode: fields[1].clone(), old_oid: fields[2].clone(), new_oid: fields[3].clone() })
@@ -444,7 +435,7 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
     let commits: Vec<str> = []
     if !log.is_empty() {
         for line in log[0..log.len() - 1].clone().split("\n") {
-            if !oid(line) { return unmeasured() }
+            if !crew.lane_core.valid_oid(line) { return unmeasured() }
             commits.push(line.clone())
         }
     }

@@ -1282,7 +1282,7 @@ fn finish_for(lane: Loaded, pass: Pass) -> Spec needs { std.sys.Fs } fails { Ref
     let snapped = false
     let base = crew.lane_core.text(snapshot, "base") ?? ""
     let tree = crew.lane_core.text(snapshot, "tree") ?? ""
-    let valid = crew.published_points.valid_oid(base) && crew.published_points.valid_oid(tree)
+    let valid = crew.lane_core.valid_oid(base) && crew.lane_core.valid_oid(tree)
     for (key, value) in carried.members {
         if !snapped && valid && key != "findings" && key != "findingsRole" {
             out.members.push(("reviewerSnapshot", crew.record_json.object([("base", string(base)), ("tree", string(tree))].to_vec())))
@@ -2241,7 +2241,7 @@ fn published_build(rows: Vec<std.json.Value>, lines: Vec<str>, last: u64, pr_at:
         fail unproven()
     }
     let base = onto ?? ""
-    if !crew.published_points.valid_oid(original_head) || !crew.published_points.valid_oid(head) || !crew.published_points.valid_oid(base) || head == base { fail unproven() }
+    if !crew.lane_core.valid_oid(original_head) || !crew.lane_core.valid_oid(head) || !crew.lane_core.valid_oid(base) || head == base { fail unproven() }
     let repaired = head != original_head
     let in_tail = repaired && !explicit
     let tail_commit = last_of(rows, pr_at + 1, last + 1, "commit", "", "")
@@ -2369,7 +2369,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     }
     let dirty = refusal("finish-head-moved", "checkout is not clean on the expected branch and head")
     let head = git_within(cwd, lane.task, ["rev-parse", "HEAD"].to_vec(), 120000) ?? ""
-    if (lease is .Some(want) && want != head) || !crew.published_points.valid_oid(head)
+    if (lease is .Some(want) && want != head) || !crew.lane_core.valid_oid(head)
         || git_within(cwd, lane.task, ["rev-parse", "--abbrev-ref", "HEAD"].to_vec(), 120000) != .Some(branch.clone())
         || git_within(cwd, lane.task, ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"].to_vec(), 120000) != .Some("")
         || git_within(cwd, lane.task, ["ls-files", "--unmerged"].to_vec(), 120000) != .Some("") { fail dirty }

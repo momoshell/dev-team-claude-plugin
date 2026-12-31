@@ -181,10 +181,6 @@ fn one_line(out: str) -> str {
     if out.ends_with("\n") { out[0..out.len() - 1].clone() } else { out.clone() }
 }
 
-fn oid(s: str) -> bool {
-    crew.published_points.valid_oid(s)
-}
-
 fn common_dir(git: Git, prefix: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { crew.run_died.Refused } {
     one_line(ask(git, prefix, ["rev-parse", "--path-format=absolute", "--git-common-dir"].to_vec())?)
 }
@@ -216,7 +212,7 @@ fn worktrees(git: Git, repo: Vec<str>) -> Vec<Entry> needs { std.sys.Fs, std.sys
         let entry = Entry { path: path.clone(), main: out.len() == 0, head: "", locked: false, prunable: false }
         let bare = out.len() == 0 && fields.len() == 2 && fields[1] == "bare"
         let complete = false
-        if fields.len() >= 3 && fields[1].starts_with("HEAD ") && oid(fields[1][5..fields[1].len()].clone()) {
+        if fields.len() >= 3 && fields[1].starts_with("HEAD ") && crew.lane_core.valid_oid(fields[1][5..fields[1].len()].clone()) {
             let branch = fields[2].clone()
             complete = branch == "detached" || (branch.starts_with("branch refs/") && branch.len() > 12 && !branch[7..branch.len()].contains(" "))
             if branch.starts_with("branch ") { entry.head = branch[7..branch.len()].clone() }
@@ -249,7 +245,7 @@ fn branch_at(git: Git, prefix: Vec<str>, ref_name: str) -> Option<str> needs { s
     let out = run_git(git, joined(prefix, ["rev-parse", "--verify", "--quiet", "$ref_name^{commit}"].to_vec()))
     if out.code is .None && out.stderr.is_empty() {
         let found = "${out.stdout.trim()}"
-        if out.status == .Some(0u8) && oid(found) { return .Some(found) }
+        if out.status == .Some(0u8) && crew.lane_core.valid_oid(found) { return .Some(found) }
         if out.status == .Some(1u8) && found.is_empty() { return .None }
     }
     fail refuse("could not check branch ${ref_name[11..ref_name.len()]} in ${prefix[prefix.len() - 1]}")
@@ -524,7 +520,7 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         if approval is .Some(saved) {
             approved = try { std.json.Value.parse(saved)? } catch { std.json.Bad { .. } => { fail refuse("cannot read partial closeout receipt") } }
         }
-        if text(approved, "worktree") != c.worktree || text(approved, "commonDir") != commons || !oid(text(approved, "tip")) {
+        if text(approved, "worktree") != c.worktree || text(approved, "commonDir") != commons || !crew.lane_core.valid_oid(text(approved, "tip")) {
             fail refuse("partial start worktree is absent and has no matching closeout receipt")
         }
         let tip = branch_at(git, repo, lane_ref)?
@@ -539,7 +535,7 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         fail refuse("could not verify branch $lane for partial closeout retry")
     }
     let tip = "${ask(git, repo, ["rev-parse", "--verify", "$lane_ref^{commit}"].to_vec())?.trim()}"
-    if !oid(tip) { fail refuse("could not measure branch $lane") }
+    if !crew.lane_core.valid_oid(tip) { fail refuse("could not measure branch $lane") }
     out.tip = tip.clone()
     if !git.plain {
         let refs: Vec<str> = ["for-each-ref", "--contains", tip.clone(), "--format=%(refname)", "refs/remotes/"].to_vec()
@@ -663,7 +659,7 @@ fn fast_forward(git: Git, c: Check, tip: str) -> str needs { std.sys.Fs, std.sys
     let lane_ref = "refs/heads/${c.lane}"
     try {
         let _ = status_of(git, at, registered, c.worktree, c.recover_dirty)?
-        if !oid(merged) || merged.len() != tip.len() { fail refuse("invalid merged head") }
+        if !crew.lane_core.valid_oid(merged) || merged.len() != tip.len() { fail refuse("invalid merged head") }
         if !have(git, at, merged) {
             let _ = mutate(git, hooks, ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=", "origin", merged.clone()].to_vec(), 60000000000)?
             if !have(git, at, merged) { fail refuse("origin did not supply the merged commit") }
@@ -750,7 +746,7 @@ fn stage_mode(c: Ctx, pr: str, head: str) needs { std.sys.Fs, std.sys.Random, st
     let mode = if c.discard { "discarded" } else { "merged" }
     let row = "{\"lane\":${std.json.encode(c.lane)},\"destination\":${std.json.encode(destination)},\"mode\":\"$mode\""
     if !pr.is_empty() { row = "$row,\"pr\":${std.json.encode(pr)}" }
-    if !c.discard && oid(head) { row = "$row,\"headRefOid\":\"$head\"" }
+    if !c.discard && crew.lane_core.valid_oid(head) { row = "$row,\"headRefOid\":\"$head\"" }
     try {
         let staged = std.path.join(c.task, ".closeout-mode-${std.Uuid.text(std.Uuid.v4()?)}")
         if create_private(staged, "$row}\n") is .Some(code) { fail unrecorded_mode(code) }
@@ -823,7 +819,7 @@ fn delete_ref(git: Git, common: str, lane: str) -> str needs { std.sys.Fs, std.s
     if ref_missing(lookup) { return "none" }
     if lookup.code is .Some(_) || lookup.status != .Some(0u8) || !lookup.stderr.is_empty() { fail refuse("could not check checkpoint ref $name") }
     let found = "${lookup.stdout.trim()}"
-    if !oid(found) { fail refuse("could not measure checkpoint ref $name") }
+    if !crew.lane_core.valid_oid(found) { fail refuse("could not measure checkpoint ref $name") }
     let out = exec("git", ["-c", "core.hooksPath=/dev/null", at, "update-ref", "--no-deref", "-d", name, found.clone()].to_vec(), common, env_of(git), 60000000000)
     let _ = must("git checkpoint deletion", "git", out, false)?
     "deleted $found"

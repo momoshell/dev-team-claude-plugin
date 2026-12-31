@@ -10,15 +10,6 @@ fn missed(step: str, reason: str, onto: str) -> std.json.Value {
     crew.record_json.object([("onto", if onto.is_empty() { std.json.Value.Null } else { string(onto) }), ("result", string("unmeasured")), ("step", string(step)), ("reason", string(reason))].to_vec())
 }
 
-fn oid(s: str) -> bool {
-    if s.len() != 40 && s.len() != 64 { return false }
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
-    }
-    true
-}
-
 /// A merged path Git may name in a conflict: relative, whole and outside `.git`.
 fn plain(path: str) -> bool {
     if path.contains("\u{FFFD}") { return false }
@@ -31,7 +22,7 @@ fn plain(path: str) -> bool {
 /// The fields of the `conflict-prediction` row: `clean`, `conflict` or `unmeasured`.
 pub fn predict(at: crew.publish.Checkout, tree: str) -> std.json.Value
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    if !oid(tree) { return missed("input", "invalid-input", "") }
+    if !crew.lane_core.valid_oid(tree) { return missed("input", "invalid-input", "") }
     let bad = crew.publish.command(at, ["check-ref-format", "--branch", at.base.clone()])
     if bad.status != "green" { return missed("check-ref-format", bad.reason, "") }
     let ref = "refs/remotes/origin/${at.base}"
@@ -47,17 +38,17 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
     let resolved = crew.publish.command(at, ["rev-parse", "--verify", "$ref^{commit}"])
     if resolved.status != "green" { return missed("rev-parse", resolved.reason, "") }
     let onto = resolved.stdout.trim().clone()
-    if !oid(onto) { return missed("rev-parse", "invalid-remote-data", "") }
+    if !crew.lane_core.valid_oid(onto) { return missed("rev-parse", "invalid-remote-data", "") }
     let commit = crew.publish.command(at, ["commit-tree", "--no-gpg-sign", tree.clone(), "-p", "HEAD", "-m", "crew conflict prediction"])
     if commit.status != "green" { return missed("commit-tree", commit.reason, onto) }
     let head = commit.stdout.trim().clone()
-    if !oid(head) { return missed("commit-tree", "invalid-remote-data", onto) }
+    if !crew.lane_core.valid_oid(head) { return missed("commit-tree", "invalid-remote-data", onto) }
     let merge = crew.publish.command(at, ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", onto.clone(), head])
     let conflict = merge.status == "red" && merge.reason == "exit-nonzero" && merge.code == .Some(1) && merge.signal.is_none() && !merge.timed_out
     if merge.status != "green" && !conflict { return missed("merge-tree", merge.reason, onto) }
     let parts = merge.stdout.split("\0")
     // NUL framing ends the last name, so the split leaves one empty part after it.
-    let framed = merge.stdout.ends_with("\0") && parts.len() >= 2 && parts[0].len() == onto.len() && oid(parts[0].clone())
+    let framed = merge.stdout.ends_with("\0") && parts.len() >= 2 && parts[0].len() == onto.len() && crew.lane_core.valid_oid(parts[0].clone())
     let conflicts: Vec<std.json.Value> = []
     let sound = framed
     if framed {

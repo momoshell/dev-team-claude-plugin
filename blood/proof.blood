@@ -1258,7 +1258,7 @@ needs { std.sys.Fs } {
         let mine: Vec<str> = []
         if !path_reason(input, input.cwd, rows[i], claimed[i].is_some()).is_empty() {
             group = -2
-        } else if !crew.published_points.valid_oid(commit) {
+        } else if !crew.lane_core.valid_oid(commit) {
             group = -2
             one.refused = "base-unresolved"
         } else {
@@ -1484,7 +1484,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         let watcher = crew.child.stop_signals()?
         try {
             let found = config(input.spec)?
-            if crew.published_points.valid_oid(input.base) {
+            if crew.lane_core.valid_oid(input.base) {
                 for k in 0..found.entries.len() {
                     if only is .Some(named) && !named.contains(k) { continue }
                     if found.entries[k].build.is_empty() || st.unproven || heard(mut st, watcher) { continue }
@@ -1598,7 +1598,7 @@ fails { std.sys.IoError } {
         let claimed = claims(mut st, found, rows, watcher)?
         // Resolving the revision is no part of the measured output.
         let commit = input.base.clone()
-        if !crew.published_points.valid_oid(commit) {
+        if !crew.lane_core.valid_oid(commit) {
             let resolved = spawned(mut st, "", input.cwd, ["git", "--no-replace-objects", "rev-parse", "--verify", "--end-of-options", "${input.base}^{commit}"].to_vec(), timeout_ms, watcher)
             if resolved.status == "green" { commit = resolved.stdout.trim().clone() }
         }

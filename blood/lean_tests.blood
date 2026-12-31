@@ -1,7 +1,7 @@
 namespace crew.lean
 
 // One run of `testdata/lean-world.mjs`: `all`, or the finish scenarios of one Node test title.
-fn world_run(key: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+fn world_run(key: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let dir = std.test.TempDir.new()?
     defer std.test.TempDir.close(move dir) ?? ()
     let root = std.test.TempDir.path(dir).clone()
@@ -10,6 +10,8 @@ fn world_run(key: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails 
     let world = std.sys.command("node")
     for arg in ["testdata/lean-world.mjs", bin.clone(), "$root/world", key.clone()] { std.sys.arg(mut world, arg) }
     let ran = std.sys.Process.run_status(world)?
+    // The runner reports what a failed test printed.
+    if ran.stderr != "" { std.sys.Stdio.eprintln(ran.stderr) }
     assert ran.stderr == ""
     assert ran.status is .Code
     if ran.status is .Code { code } { assert code == 0 }

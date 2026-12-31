@@ -8,6 +8,8 @@ fn same(number: str) needs { std.sys.Host } fails { std.sys.IoError } {
     let world = std.sys.command("node")
     for arg in ["testdata/closeout-world.mjs", "-", std.test.TempDir.path(dir).clone(), number.clone()] { std.sys.arg(mut world, arg.clone()) }
     let ran = std.sys.Process.run_status(world)?
+    // The runner reports what a failed test printed.
+    if ran.stderr != "" { std.sys.Stdio.eprintln(ran.stderr) }
     assert ran.stderr == ""
     assert ran.status is .Code
     if ran.status is .Code { code } { assert code == 0 }

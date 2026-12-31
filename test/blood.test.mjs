@@ -10,12 +10,15 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+import { availableParallelism, homedir, tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../blood/', import.meta.url))
 const TIMEOUT_MS = 600_000
+// Blood starts as many workers as memory allows, and many of its tests start four processes of their own.
+// Beside `node --test`, which takes nearly every core, that ran tests into their time limits.
+const JOBS = String(Math.max(2, Math.floor(availableParallelism() / 4)))
 
 function bloodBinary() {
   if (process.env.BLOOD_BIN) return process.env.BLOOD_BIN
@@ -33,7 +36,7 @@ function run(args) {
   assert.ok(blood, `blood is not installed (looked at BLOOD_BIN, PATH and ~/.blood/bin). Install Blood ${pinned}.`)
   return spawnSync(blood, args, {
     cwd: root, encoding: 'utf8', timeout: TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024,
-    env: { ...process.env, BLOOD_NO_VERDICT_CACHE: '1' },
+    env: { BLOOD_JOBS: JOBS, ...process.env, BLOOD_NO_VERDICT_CACHE: '1' },
   })
 }
 

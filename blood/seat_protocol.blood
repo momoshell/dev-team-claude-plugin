@@ -642,7 +642,7 @@ fn required_keys(role: str) -> Vec<str> {
 
 fn optional_keys(role: str) -> Vec<str> {
     if role == "planner" { return ["validation_lane", "judge", "question"].to_vec() }
-    if role == "builder" { return ["tests", "notes", "question", "subject", "gap", "outwardAnswers"].to_vec() }
+    if role == "builder" { return ["tests", "notes", "question", "subject", "gap", "outwardAnswers", "prForm"].to_vec() }
     if role == "lead" { return ["question", "target", "instructions"].to_vec() }
     ["question", "closed", "findings_omitted"].to_vec()
 }

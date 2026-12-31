@@ -46,7 +46,10 @@ function act(prompt) {
   appendFileSync(task + '/warned-' + role, (process.env.CREW_CLAUDE_TURN_WARN ?? '-') + '\\n')
   // What a scenario has its planner say.
   const said = role === 'planner' && existsSync(task + '/said.json') ? JSON.parse(readFileSync(task + '/said.json', 'utf8')) : {}
-  const envelope = (details, status = 'done') => writeFileSync(task + '/' + role + '-' + n + '.json', JSON.stringify({ role, id: 'lane.' + role + '.' + n, status, summary: said.summary ?? 'ok', details }))
+  // The parts of a pull request form, which a builder returns only when asked: in its prompt, or in the
+  // request that the Node lanes send in its place.
+  const form = role === 'builder' && !(mode === 'mech-ci-repair' && nth > 1) && /## Pull request form|"prForm":true/.test(prompt) && existsSync(task + '/form.json') ? { prForm: JSON.parse(readFileSync(task + '/form.json', 'utf8')) } : {}
+  const envelope = (details, status = 'done') => writeFileSync(task + '/' + role + '-' + n + '.json', JSON.stringify({ role, id: 'lane.' + role + '.' + n, status, summary: said.summary ?? 'ok', details: { ...details, ...form } }))
   if (role === 'lead') {
     if (mode === 'proof-held-lead') { writeFileSync(task + '/stop.ready', ''); return 'hold' }
     envelope(mode === 'finish-bad-target' ? { decision: 'bounce', target: 'nobody', instructions: 'ask them' } : mode === 'plan-accept' ? { decision: 'accept', instructions: 'build the held plan' } : ['plan-lead', 'finish-planner'].includes(mode) ? { decision: 'bounce', target: 'planner', instructions: 'plan the greeting' } : (mode === 'outward-accept' && nth === 1) || (mode === 'outward-owing' && nth === 2) || (mode === 'republish-refused' && nth === 1) ? { decision: 'accept', instructions: 'leave it' } : ['replan', 'proof-replan', 'proof-beside-replan'].includes(mode) ? { decision: 'bounce', target: 'planner', instructions: 'plan the greeting' } : ['lead-bounce', 'lead-again', 'continue', 'outward-lead', 'outward-accept', 'finish-gap', 'finish-conflict-gap'].includes(mode) || (mode === 'finish-tech-thrice' && existsSync(task + '/finish.json')) || (mode === 'outward-owing' && nth > 2) ? { decision: 'bounce', target: 'builder', instructions: 'say hello properly' } : { decision: 'escalate', question: 'which way?' })
@@ -190,7 +193,7 @@ function act(prompt) {
       const body = ['proof-reuse', 'proof-replan'].includes(mode) ? "appendFileSync(" + JSON.stringify(task + '/runs') + ", existsSync(new URL('./a.txt', import.meta.url)) && readFileSync(new URL('./a.txt', import.meta.url), 'utf8').startsWith('hello') ? 'build\\\\n' : 'old\\\\n'); assert.match(readFileSync(new URL('./a.txt', import.meta.url), 'utf8'), /^hello/)" : mode.startsWith('proof-unproven') ? 'assert.ok(true)' : mode === 'proof-timeout' ? 'return new Promise((done) => setTimeout(done, 60000))' : "assert.match(readFileSync(new URL('./a.txt', import.meta.url), 'utf8'), /^hello/)"
       writeFileSync(work + '/a.test.mjs', "import test from 'node:test'\\nimport assert from 'node:assert/strict'\\nimport { readFileSync, appendFileSync, existsSync } from 'node:fs'\\ntest('greets', () => { " + body + " })\\n" + (mode === 'proof-renamed' ? "test('greets too', () => { " + body + " })\\n" : ''))
       envelope({ summary: 'added', tests: ['proof-mech-dropped', 'proof-dropped'].includes(mode) && nth > 1 ? [] : mode === 'proof-renamed' ? [{ file: 'a.test.mjs', title: 'greets' }, { file: 'a.test.mjs', title: 'greets too' }] : [{ file: 'a.test.mjs', title: 'greets' }], notes: 'built' , ...(mode.startsWith('proof-mech') ? { subject: 'feat(greet): greet by hand' } : {}) })
-    } else envelope({ summary: 'added', tests: [], notes: 'built', ...(mode.startsWith('mech') && !(mode === 'mech-finish-bare' && nth > 2) ? { subject: 'feat(greet): greet by hand' } : {}) })
+    } else envelope({ summary: 'added', tests: [], notes: 'built', ...(mode.startsWith('mech') && !(mode === 'mech-finish-bare' && nth > 2) ? { subject: mode === 'mech-ci-repair' && nth > 1 ? 'fix(greet): repair the greeting' : 'feat(greet): greet by hand' } : {}) })
     if (mode === 'stop-returned') { ready(); return 'hold' }
   } else if (prompt.includes('Use status done for a completed report')) {
     // The outward review and the warm-up each wait for the other's mark.
@@ -327,6 +330,8 @@ if (how === 'contended') {
 const seat = { agent: 'claude', model: 'anthropic/m', effort: 'low', advisor: null }
 
 // `name` and `checkoutName` tell two worlds of one mode apart; a checkpoint wants `dt-<lane>`.
+const FORM = { title: 'Greet the reader', why: 'The reader is greeted.', needs: 'nobody', kind: 'Feature', live: 'after merge', rows: [{ where: 'a.txt | \\| b', before: 'no greeting', now: 'a\ngreeting', tests: [{ file: 'a.test.mjs', title: 'greets' }] }], notCovered: 'other readers', breakingChanges: 'None for #3.\n\nReally.', uiChanges: 'none', notes: [{ touch: 'a.txt', know: 'say "hi"\n```', do: 'keep it' }] }
+
 function world(mode, name = mode, checkoutName = 'work') {
   const root = join(scratch, name)
   const [origin, work, home, bin] = ['origin.git', checkoutName, 'home', 'bin'].map((part) => join(root, part))
@@ -338,6 +343,16 @@ const { appendFileSync, existsSync, readFileSync, writeFileSync } = require('nod
 const args = process.argv.slice(2), open = ${JSON.stringify(join(root, 'pr.json'))}
 // The open pull requests, with their text only where it is asked for.
 const listed = (text) => args[args.indexOf('--json') + 1].split(',').includes('body') ? text : JSON.stringify(JSON.parse(text).map(({ body, ...pr }) => pr))
+// The one comment a form publication keeps the lane's report in.
+if (args[0] === 'api' && args.some((arg) => arg.endsWith('/comments') || arg.includes('/issues/comments/'))) {
+  const kept = ${JSON.stringify(join(root, 'comment'))}
+  if (args.includes('--slurp')) process.stdout.write(JSON.stringify([existsSync(kept) ? [{ id: 1, body: readFileSync(kept, 'utf8') }] : []]))
+  else {
+    appendFileSync(kept + '.log', 'written\\n')
+    writeFileSync(kept, args.at(-1).slice('body='.length))
+  }
+  process.exit(0)
+}
 if (${JSON.stringify(mode.startsWith('republish') && !mode.includes('-ci-'))}) {
   const { execFileSync } = require('node:child_process')
   const root = ${JSON.stringify(root)}, url = 'https://github.com/o/r/pull/1'
@@ -358,7 +373,11 @@ if (${JSON.stringify(/(^|-)ci-/.test(mode))}) {
   appendFileSync(root + '/gh.log', JSON.stringify(args) + '\\n')
   if (args[1] === 'list' && args[0] === 'pr') say(listed(existsSync(open) ? readFileSync(open, 'utf8') : '[]'))
   else if (args[1] === 'create') { writeFileSync(root + '/first', head()); writeFileSync(open, JSON.stringify([{ number: 1, url, state: 'OPEN', headRefName: 'lane', baseRefName: 'trunk', isCrossRepository: false, body: '' }])) }
-  else if (args[1] === 'edit') writeFileSync(root + '/body', args[args.indexOf('--body') + 1])
+  else if (args[1] === 'edit') {
+    // A pull request that was open already is never created here, so its first edit notes the first head.
+    if (!existsSync(root + '/first')) writeFileSync(root + '/first', head())
+    writeFileSync(root + '/body', args[args.indexOf('--body') + 1])
+  }
   else if (args[1] === 'graphql') {
     // GitHub refuses a query whose braces do not close.
     const query = args.find((arg) => arg.startsWith('query='))
@@ -446,6 +465,20 @@ exec '${real}' "$@"
   if (mode.startsWith('late-lock') || ['republish-lock', 'finish-late-review-lock'].includes(mode)) writeFileSync(join(work, 'package-lock.json'), 'one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\n')
   git(work, 'add', '-A')
   git(work, 'commit', '-q', '-m', 'base')
+  // A world named `templated` has a pull request template, and a builder that can fill it.
+  if (name.includes('templated')) {
+    mkdirSync(join(work, '.github'))
+    writeFileSync(join(work, '.github/pull_request_template.md'), name.includes('unrecognized') ? 'Say what changed.\n' : '**Needs:**\n\n| Where | Before | Now | Proof |\n| --- | --- | --- | --- |\n\n**Not covered:**\n')
+    git(work, 'add', '-A')
+    git(work, 'commit', '-q', '-m', 'template')
+    if (!name.includes('unfilled')) writeFileSync(join(task, 'form.json'), JSON.stringify(FORM))
+    // A `git` that cannot read the template's object.
+    if (name.includes('unreadable')) {
+      const real = spawnSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim()
+      writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase "$*" in *'--no-replace-objects cat-file blob'*) exit 128;; esac\nexec '${real}' "$@"\n`)
+      chmodSync(join(bin, 'git'), 0o755)
+    }
+  }
   git(work, 'push', '-q', 'origin', 'trunk')
   git(work, 'checkout', '-q', '-b', 'lane')
 
@@ -456,16 +489,7 @@ exec '${real}' "$@"
     return spawnSync(crew, ['lean', specPath], { cwd: work, env: flag ? { ...env, CREW_BLOOD_LOOP: '1' } : env, encoding: 'utf8', timeout: 90000 })
   }
   const journal = join(task, 'journal.jsonl')
-  // Pending issue 3053: who owns a pull request, which Node writes in its `pr` rows and Blood does not yet.
-  // Only rows a Node run of this world wrote are read without it.
-  const nodeRows = []
-  const lineCount = () => existsSync(journal) ? readFileSync(journal, 'utf8').split('\n').length - 1 : 0
-  const parsed = (line, index) => {
-    const row = JSON.parse(line)
-    if (row.event === 'pr' && nodeRows.some(([from, to]) => index >= from && index < to)) for (const key of ['owned', 'legacyTitle', 'formShown']) delete row[key]
-    return row
-  }
-  const rows = () => existsSync(journal) ? readFileSync(journal, 'utf8').trim().split('\n').map(parsed) : []
+  const rows = () => existsSync(journal) ? readFileSync(journal, 'utf8').trim().split('\n').map((line) => JSON.parse(line)) : []
   // What each runtime's `lanes`, `show` and `steps` print over this lane.
   const read = (program, args) => {
     const ran = spawnSync(program, args, { cwd: work, env, encoding: 'utf8', timeout: 60000 })
@@ -497,10 +521,7 @@ exec '${real}' "$@"
 
   const node = (changes = {}, ...how) => {
     writeFileSync(specPath, JSON.stringify({ ...spec, ...changes }))
-    const from = lineCount()
-    const ran = spawnSync(process.execPath, [join(here, 'node-lane.mjs'), specPath, join(bin, 'claude-agent-acp'), ...how], { cwd: work, env, encoding: 'utf8', timeout: 90000 })
-    nodeRows.push([from, lineCount()])
-    return ran
+    return spawnSync(process.execPath, [join(here, 'node-lane.mjs'), specPath, join(bin, 'claude-agent-acp'), ...how], { cwd: work, env, encoding: 'utf8', timeout: 90000 })
   }
 
   const prompt = (role, n) => JSON.parse(readFileSync(join(task, `lean/${role}/lane.${role}.${n}.jsonl`), 'utf8').split('\n')[0]).text
@@ -639,6 +660,47 @@ if (mine('pr-source')) {
     assert.deepEqual(sourced(blood), sourced(node), name)
     assert.deepEqual(sourced(blood), wanted, name)
     assert.equal(blood.split('\n## Verification').length, 2, blood)
+  }
+
+  // A repository with its own template gets the same form from both runtimes, each with its own report under it.
+  const proved = FORM.rows[0], partly = { ...proved, where: 'partly', tests: [...proved.tests, { file: 'a.test.mjs', title: 'never proved' }] }
+  const [blood, node] = ['blood', 'node'].map((runtime) => {
+    const lane = world('proof', `templated-${runtime}`)
+    writeFileSync(join(lane.task, 'form.json'), JSON.stringify({ ...FORM, rows: [proved, partly] }))
+    const ran = runtime === 'blood' ? lane.lean() : lane.node()
+    assert.ok(lane.rows().some((row) => row.event === 'pr'), `templated ${runtime}: ${ran.stderr}\n${ran.stdout}`)
+    const args = readFileSync(join(lane.root, 'gh.log'), 'utf8').trim().split('\n').map((line) => JSON.parse(line)).findLast((one) => one[1] === 'create')
+    const body = openedBody(lane), [form, report] = body.split('\n\n<details>\n<summary>Crew report</summary>\n\n')
+    return { title: args[args.indexOf('--title') + 1], form, report: report ?? '' }
+  })
+  assert.deepEqual([blood.title, blood.form], [node.title, node.form])
+  assert.match(blood.form, /\| test \|\n\| partly \|[^\n]*\| \*\*none\*\* \|[\s\S]*<!-- crew:pr-form lane -->$/)
+  assert.deepEqual(sourced(blood.report), ['Purpose: Ok', 'Closes issue 7', 'Closes: #7'])
+
+  // A template that is not used costs one line under the report, and no comment. Only a recognised one is asked for.
+  for (const [name, asked, problem, parts] of [
+    ['unrecognized', false, 'is not a form crew recognises'],
+    ['unreadable', false, 'could not be read'],
+    ['unfilled', true, 'the builder returned no `prForm`'],
+    // Too long only once each issue number is written as words.
+    ['long-title', true, '`prForm.title` is missing or invalid', { title: '#1 '.repeat(60) }],
+    ['nul-why', true, '`prForm.why` is missing or invalid', { why: 'a\0b' }],
+    ['surrogate-why', true, '`prForm.why` is missing or invalid', { why: 'a\ud800b' }],
+  ]) {
+    const [blood, node] = ['blood', 'node'].map((runtime) => {
+      const lane = world('pr', `templated-${name}-${runtime}`)
+      if (parts) writeFileSync(join(lane.task, 'form.json'), JSON.stringify({ ...FORM, ...parts }))
+      const ran = runtime === 'blood' ? lane.lean() : lane.node()
+      assert.ok(lane.rows().some((row) => row.event === 'pr'), `${name} ${runtime}: ${ran.stderr}\n${ran.stdout}`)
+      assert.equal(/## Pull request form|"prForm":true/.test(readFileSync(join(lane.task, 'heard-builder'), 'utf8')), asked, `${name} ${runtime}`)
+      assert.ok(!existsSync(join(lane.root, 'comment')), `${name} ${runtime}`)
+      // The parts are recorded as the builder returned them, a lone surrogate as Node writes one.
+      if (name === 'surrogate-why') assert.deepEqual(lane.rows().flatMap((row) => row.parsed?.details?.prForm?.why ?? row.prForm?.parts?.why ?? []), [parts.why, parts.why], runtime)
+      return openedBody(lane).split('\n').filter((line) => line.startsWith('Crew did not use'))
+    })
+    assert.deepEqual(blood, node, name)
+    assert.equal(blood.length, 1, name)
+    assert.ok(blood[0].includes(problem), blood[0])
   }
 }
 
@@ -1007,8 +1069,8 @@ for (const legacy of [false, true]) {
 }
 
 // A held build: Node's verb writes finish.json, and this binary's loop finishes it on the base that moved.
-if (mine('report')) {
-  const lane = world('finish-build')
+if (mine('report')) for (const name of ['finish-build', 'templated-finish']) {
+  const lane = world('finish-build', name)
   const roster = { files: [], overrides: { planner: seat, builder: { ...seat, rounds: 1 }, reviewer: { ...seat, rounds: 1 } } }
   assert.equal(lane.lean({ roster }).status, 1)
   const stopped = lane.rows()
@@ -1031,6 +1093,8 @@ if (mine('report')) {
   const ready = rows.find((row) => row.event === 'finish-ready')
   const report = JSON.parse(readFileSync(join(lane.task, 'finish-report.json'), 'utf8'))
   assert.equal(report.schema, 'finish-report/1', context)
+  // With the repository's template, the measured form stands beside the report.
+  assert.equal(ready.prForm?.title, name === 'templated-finish' ? 'Greet the reader' : undefined, context)
   assert.deepEqual([ready.status, ready.head, ready.reviewRounds, ready.body], ['ready-for-operator', report.head, report.reviewRounds, report.body], context)
   assert.equal(report.reviewRounds, 1, context)
   assert.deepEqual(report.reviews.map((review) => review.verdict), ['pass', 'pass'], context)
@@ -1655,6 +1719,11 @@ exec '${shim}-body' "$@"
   ['republish', 'judge', 'republish-as-judge', 'c.txt', { tier: 'judge', roster: judged }],
   ['republish', 'judge-conflict', 'republish-as-judge', 'a.txt', { tier: 'judge', roster: judged }],
   ['republish', 'mechanical', 'republish-as-mech', 'c.txt', { tier: 'mechanical' }],
+  // With the repository's template, the rebase and the CI repair write the form and keep the report's comment.
+  ['republish', 'templated', 'republish-clean'],
+  ['republish', 'templated-hand', 'republish-hand'],
+  ['republish', 'templated-mechanical', 'republish-as-mech', 'c.txt', { tier: 'mechanical' }],
+  ['republish', 'templated-ci-repaired', 'republish-ci-red', 'b.txt', { suiteGate: 'ci', ciTimeoutMs: 30000 }],
   // The published build named a test, which the republication carries.
   ['republish', 'named-tests', 'republish-as-proof', 'c.txt'],
   ['republish', 'named-tests-conflict', 'republish-as-proof-conflict', 'a.txt'],
@@ -1746,7 +1815,8 @@ exec '${shim}-late' "$@"
       ranged,
       scopes: rows.filter((row) => row.event === 'recheck-scope').map((row) => [row.scope, row.review, row.reason ?? null, row.suite ?? null]),
       verdicts: rows.filter((row) => row.event === 'verdict' && row.status !== 'reviewed').map((row) => [row.status, row.reason ?? null]),
-      prs: rows.filter((row) => row.event === 'pr').map(({ at, ...row }) => JSON.parse(named(JSON.stringify(row)))),
+      // A form's `pr` row also holds the report, which each runtime lays out its own way.
+      prs: rows.filter((row) => row.event === 'pr').map(({ at, body, ...row }) => JSON.parse(named(JSON.stringify(row)))),
       // What the done verdict says was published, and the head the loop's result carries.
       evidence: rows.filter((row) => row.event === 'verdict' && row.status === 'done').map((row) => JSON.parse(named(JSON.stringify(['head', 'onto', 'handFinished', 'buildId', 'builderSummary', 'reviewed'].map((key) => row[key] ?? null))))),
       head: named(JSON.stringify(JSON.parse(ran.stdout.trim().split('\n').at(-1)).head ?? null)),
@@ -1755,6 +1825,7 @@ exec '${shim}-late' "$@"
       points: existsSync(join(lane.root, 'body')) ? normal(readFileSync(join(lane.root, 'body'), 'utf8')).split('\n').filter((line) => /outward-|should-fix|consider/.test(line)).sort() : null,
       edits: lines('gh.log').slice(before.gh).map((line) => JSON.parse(line)).filter((args) => args[1] === 'edit').map((args) => [args.includes('--title'), args.includes('--body')]),
       replaced: lane.git(lane.origin, 'rev-parse', 'lane') !== was,
+      form: name.startsWith('templated') ? [normal(readFileSync(join(lane.root, 'body'), 'utf8')).split('\n<details>\n<summary>Crew report')[0], existsSync(join(lane.root, 'comment'))] : null,
       tree: lane.git(lane.origin, 'ls-tree', '-r', '--name-only', 'lane'),
       // What the run left in the lane's checkout.
       left: [lane.git(lane.work, 'log', '-1', '--format=%s'), lane.git(lane.work, 'status', '--porcelain')],
@@ -2567,6 +2638,42 @@ for (const [mode, reason, turns, actions, changes] of CI_LANES) {
   if (mode === 'ci-repair') assert.match(lane.prompt('builder', 5), /assertion broke/, context())
   lane.readers()
   compare(mode, { suiteGate: 'ci', ...changes }, ran, rows, lane)
+}
+
+// The CI repair of a first publication where the repository has a form, or had one: a mechanical
+// repair that names no parts, a pull request opened by hand, and one an earlier form left stamped
+// after the template went. Both runtimes write the same things.
+for (const [name, mode, tier, open, comment] of [
+  ['templated-ci-dropped', 'mech-ci-repair', 'mechanical'],
+  ['templated-ci-hand', 'ci-repair', 'build', { title: 'By hand', body: 'Written by hand' }],
+  ['ci-left', 'ci-repair', 'build', { title: 'Form title', body: '<!-- crew:pr-form lane -->' }, "<!-- crew:lane-report lane -->\nThe form's report"],
+]) {
+  if (!mine()) continue
+  const [blood, node] = ['blood', 'node'].map((runtime) => {
+    const lane = world(mode, `${name}-${runtime}`)
+    if (open) writeFileSync(join(lane.root, 'pr.json'), JSON.stringify([{ number: 1, url: 'https://github.com/o/r/pull/1', state: 'OPEN', headRefName: 'lane', baseRefName: 'trunk', isCrossRepository: false, ...open }]))
+    if (comment) writeFileSync(join(lane.root, 'comment'), comment)
+    const changes = { tier, suiteGate: 'ci', ciTimeoutMs: 30000 }
+    const ran = runtime === 'blood' ? lane.lean(changes) : lane.node(changes)
+    const rows = lane.rows(), context = `${name} ${runtime}: ${ran.stderr}\n${ran.stdout}\n${JSON.stringify(rows.filter((row) => ['check', 'verdict'].includes(row.event)))}`
+    assert.equal(rows.findLast((row) => row.event === 'verdict').status, 'done', context)
+    const recorded = rows.find((row) => row.event === 'pr')
+    return {
+      writes: readFileSync(join(lane.root, 'gh.log'), 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((args) => ['create', 'edit'].includes(args[1])).map((args) => {
+        const body = args[args.indexOf('--body') + 1]
+        return [args[1], args.includes('--title') ? args[args.indexOf('--title') + 1] : null, body.includes('<!-- crew:pr-form lane -->'), body.includes('| test |'), body.includes('the builder returned no `prForm`')]
+      }),
+      comments: existsSync(join(lane.root, 'comment.log')) ? readFileSync(join(lane.root, 'comment.log'), 'utf8').split('\n').length - 1 : 0,
+      // The one comment holds the report the body now carries, not the earlier one.
+      replaced: existsSync(join(lane.root, 'comment')) ? !readFileSync(join(lane.root, 'comment'), 'utf8').includes("The form's report") : null,
+      recorded: [Boolean(recorded.prForm), recorded.owned ?? null, recorded.formShown ?? null, recorded.legacyTitle ?? null],
+    }
+  })
+  assert.deepEqual(blood, node, name)
+  // What Node's own scenarios of these three expect: the publication's write, then the repair's.
+  if (name === 'templated-ci-dropped') assert.deepEqual([blood.writes.at(-1).slice(1), blood.comments > 0], [['feat(greet): greet by hand', true, false, true], true], name)
+  if (name === 'templated-ci-hand') assert.deepEqual([blood.writes.map(([verb, title, stamped]) => [verb, title, stamped]), blood.comments, blood.recorded], [[['edit', null, false], ['edit', null, false]], 0, [false, null, null, null]], name)
+  if (name === 'ci-left') assert.deepEqual([blood.writes.map(([verb, title]) => [verb, title === blood.recorded[3]]), blood.replaced, blood.recorded.slice(0, 3)], [[['edit', true], ['edit', true]], true, [false, true, true]], name)
 }
 
 for (const [mode, ready, sessions] of [

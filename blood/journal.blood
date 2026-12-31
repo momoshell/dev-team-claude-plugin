@@ -1,11 +1,18 @@
 /// The lane journal: one JSON object per line, appended and never rewritten.
 namespace crew.journal
 
+/// `row` as one journal line. Node reads the parts of a `prForm` and refuses a lone surrogate, so a
+/// row that holds one carries each as its escape.
+pub fn line(row: std.json.Value) -> str {
+    let written = row.encode()
+    if written.contains("\"prForm\":") { crew.show_json.escaped(written) } else { written }
+}
+
 /// Appends `row` as one line to the journal at `path`, creating the file if needed.
 pub fn append(path: str, row: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
     defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, "${row.encode()}\n")?
+    std.sys.Fs.write_all(fd, "${line(row)}\n")?
 }
 
 /// Every row of the journal at `path`, in file order. An empty line is skipped.

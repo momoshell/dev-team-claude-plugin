@@ -470,6 +470,11 @@ fn seeded_publication(mut run: Run) {
     for one in crew.seat_value.items(at(given, "tests")) { run.named.push(one.clone()) }
     run.how = text(given, "builderSummary")
     run.build_id = text(given, "buildId")
+    if crew.seat_value.has(given, "prForm") { run.form_parts = [at(given, "prForm")].to_vec() }
+    run.form_asked = crew.record_json.boolean(at(given, "formAsked"))
+    run.owned = crew.record_json.boolean(at(given, "owned"))
+    run.form_shown = crew.record_json.boolean(at(given, "formShown"))
+    run.legacy_title = crew.lane_core.text(given, "legacyTitle") ?? run.subject.clone()
     run.reviewed = crew.record_json.boolean(at(given, "reviewed"))
     run.report = object([("tests", at(given, "tests")), ("notes", .Null)].to_vec())
     let seed = at(given, "bodySeed")
@@ -705,16 +710,26 @@ fn republish_lines(run: Run) -> Vec<str> {
     said
 }
 
-/// Writes a republished body; `.Some` is the stop when GitHub did not take it.
-fn rewrite_body(mut run: Run, number: u64, url: str, body: str) -> Option<crew.r#loop.Event>
+/// Writes a republished body; `.Some` is the stop when GitHub did not take it. What the `pr` row records
+/// of the write goes to `recorded`.
+fn rewrite_body(mut run: Run, number: u64, url: str, body: str, mut recorded: Vec<(str, std.json.Value)>) -> Option<crew.r#loop.Event>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    let repo = "github.com/${crew.ci_wait.repository(url, number) ?? ""}"
-    let edited = crew.publish.edit_body(run.checkout, number, repo, body)
-    let result = object([("status", string(if edited is .None { "green" } else { "unmeasured" })), ("reason", if edited is .None { .Null } else { string("pr-unmeasured") })].to_vec())
-    crew.lean_turn.row(mut run.lane, "check", .Some("publish"), [("check", string("pr-body")), ("result", result)].to_vec())
-    let .Some(found) = edited else { return .None }
-    run.observation = object([("detail", string(found.1))].to_vec())
-    .Some(failed(found.0))
+    let form = form_at(run, run.sha)
+    let record = form_record(run, body, form)
+    let wrote = write_body(mut run, number, url, body, form)
+    let edited = wrote.reason.is_empty()
+    let result: Vec<(str, std.json.Value)> = [("status", string(if edited { "green" } else { "unmeasured" })), ("reason", if edited { .Null } else { string("pr-unmeasured") })].to_vec()
+    if !wrote.comment.is_empty() { result.push(("reportComment", string(wrote.comment))) }
+    let fields: Vec<(str, std.json.Value)> = [("check", string("pr-body")), ("result", object(result))].to_vec()
+    for (key, value) in record {
+        fields.push((key.clone(), value.clone()))
+        recorded.push((key.clone(), value.clone()))
+    }
+    if !wrote.comment.is_empty() { recorded.push(("reportComment", string(wrote.comment))) }
+    crew.lean_turn.row(mut run.lane, "check", .Some("publish"), fields)
+    if edited { return .None }
+    run.observation = object([("detail", string(wrote.detail))].to_vec())
+    .Some(failed(.PrFailed))
 }
 
 /// Once the required checks are green, a republished body says so.
@@ -723,7 +738,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
 {
     let line = "\n- Required PR checks on ${run.published}: "
     let body = body_of(mut run).replace("${line}awaiting confirmation.", "${line}green.")
-    rewrite_body(mut run, run.pr_number, run.pr.clone(), body)
+    let recorded: Vec<(str, std.json.Value)> = []
+    rewrite_body(mut run, run.pr_number, run.pr.clone(), body, mut recorded)
 }
 
 /// Replaces the PR's head under its lease, rewrites the body, then records the publication.
@@ -746,7 +762,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         run.observation = object([("detail", string(found.1))].to_vec())
         return failed(found.0)
     }
-    if !by_hand(run.lane.spec) && rewrite_body(mut run, number, url, body) is .Some(event) { return event }
+    let recorded: Vec<(str, std.json.Value)> = []
+    if !by_hand(run.lane.spec) && rewrite_body(mut run, number, url, body, mut recorded) is .Some(event) { return event }
     run.pr = url.clone()
     run.pr_number = number
     run.published = run.sha.clone()
@@ -758,6 +775,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     crew.lean_turn.row(mut run.lane, "stage-end", .Some("publish"), [("outcome", object(opened))].to_vec())
     run.ended = true
     let fields: Vec<(str, std.json.Value)> = [("pr", named), ("rebased", .Bool { value: true })].to_vec()
+    for (key, value) in recorded { fields.push((key.clone(), value.clone())) }
+    for (key, value) in ownership(run) { fields.push((key.clone(), value.clone())) }
     for (key, value) in publication_evidence(run) { fields.push((key.clone(), value.clone())) }
     if ci_gate(run) { fields.push(("awaitingCi", .Bool { value: true })) }
     crew.lean_turn.row(mut run.lane, "pr", .None, fields)
@@ -822,10 +841,14 @@ fails { std.sys.IoError } {
     // The head the run measured: a later one in the checkout is not ready.
     let head = run.sha.clone()
     let body = body_of(mut run, true)
+    let form = form_at(run, head)
     let rounds = std.json.Value.from_u64(prior_rounds(run.lane.spec) + run.ledger.reviewer.used)
-    let report = object([("schema", string("finish-report/1")), ("lane", string(run.lane.id)), ("stop", object([("reason", at(stop, "reason")), ("observation", at(stop, "observation"))].to_vec())), ("subject", string(run.subject)), ("body", string(body)), ("head", string(head)), ("reviewRounds", rounds.clone()), ("reviews", std.json.Value.List { items: copies(run.finish_reviews).items }), ("measurements", listed(measurements(run)))].to_vec())
-    std.sys.write_text("${run.lane.task_dir}/finish-report.json", "${std.json.encode(report)}\n")?
+    let report: Vec<(str, std.json.Value)> = [("schema", string("finish-report/1")), ("lane", string(run.lane.id)), ("stop", object([("reason", at(stop, "reason")), ("observation", at(stop, "observation"))].to_vec())), ("subject", string(run.subject)), ("body", string(body))].to_vec()
+    if !form.is_null() { report.push(("prForm", form.clone())) }
+    for one in [("head", string(head)), ("reviewRounds", rounds.clone()), ("reviews", std.json.Value.List { items: copies(run.finish_reviews).items }), ("measurements", listed(measurements(run)))] { report.push((one.0.clone(), one.1.clone())) }
+    std.sys.write_text("${run.lane.task_dir}/finish-report.json", "${std.json.encode(object(report))}\n")?
     let fields: Vec<(str, std.json.Value)> = [("status", string("ready-for-operator")), ("head", string(head)), ("subject", string(run.subject)), ("body", string(body)), ("reviewRounds", rounds)].to_vec()
+    if !form.is_null() { fields.push(("prForm", form.clone())) }
     if crew.seat_value.has(run.lane.spec, "onboarded") { fields.push(("proofChecked", .Bool { value: run.named.len() > 0 })) }
     if !run.notes.is_empty() { fields.push(("builderNotes", object([("text", string(run.notes)), ("file", string(notes_file(run)))].to_vec()))) }
     crew.lean_turn.row(mut run.lane, "finish-ready", .None, fields)

@@ -393,8 +393,10 @@ pub struct Pr {
 }
 
 pub enum Published {
-    /// `confirmed_ms` is when the pushed head was read back from origin.
-    Open { pr: Pr, confirmed_ms: u64 }
+    /// `confirmed_ms` is when the pushed head was read back from origin. `owned` is a PR that carries
+    /// evidence crew opened it, `shown` one the form was or may have been on, and `comment` is why the
+    /// report comment is not proven, empty otherwise.
+    Open { pr: Pr, confirmed_ms: u64, owned: bool, shown: bool, comment: str }
     Refused { why: crew.r#loop.Stop, detail: str }
 }
 
@@ -407,21 +409,23 @@ fn member(v: std.json.Value, key: str) -> str {
     crew.record_json.text(value) ?? ""
 }
 
-/// The open PRs of the lane branch, each with its base. `.None` is unknown, never "no PR".
-pub fn open_prs(at: Checkout) -> Option<Vec<(Pr, str)>>
+/// The open PRs of the lane branch, each with its base and the body where one was listed. `.None` is
+/// unknown, never "no PR".
+pub fn open_prs(at: Checkout) -> Option<Vec<(Pr, str, Option<str>)>>
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    let listed = run(at, at.gh, ["pr", "list", "--state", "open", "--head", at.branch.clone(), "--json", "number,url,state,headRefName,baseRefName,isCrossRepository"], crew.ci_checks.command_env())
+    let listed = run(at, at.gh, ["pr", "list", "--state", "open", "--head", at.branch.clone(), "--json", "number,url,state,headRefName,baseRefName,isCrossRepository,body"], crew.ci_checks.command_env())
     if listed.status != "green" { return .None }
     let .Some(value) = crew.record_json.parse(listed.stdout) else { return .None }
     let .Some(records) = crew.record_json.list(value) else { return .None }
-    let out: Vec<(Pr, str)> = []
+    let out: Vec<(Pr, str, Option<str>)> = []
     for record in records {
         let .Some(n) = crew.record_json.get(record, "number") else { return .None }
         let .Some(number) = crew.record_json.integer(n) else { return .None }
         let .Some(cross) = crew.record_json.get(record, "isCrossRepository") else { return .None }
         let url = member(record, "url")
         if number <= 0 || !url.starts_with("https://") || member(record, "state") != "OPEN" || member(record, "headRefName") != at.branch || crew.record_json.boolean(cross) != .Some(false) { return .None }
-        out.push((Pr { number: number.to_u64(), url }, member(record, "baseRefName")))
+        let body: Option<str> = if crew.record_json.get(record, "body") is .Some(said) { crew.record_json.text(said) } else { .None }
+        out.push((Pr { number: number.to_u64(), url }, member(record, "baseRefName"), body))
     }
     .Some(out)
 }
@@ -430,33 +434,254 @@ fn unconfirmed(pushed: crew.checks.Run) -> str {
     if pushed.status == "green" { "the pushed head was not confirmed on origin" } else { pushed.stderr.trim().clone() }
 }
 
+// With the repository's form (issue 3044) the body crew writes today moves to one marked comment on the
+// PR. The hidden stamp on a body says crew wrote it, so a later run may write the form there.
+const BODY_LIMIT: u64 = 65536
+// Linux refuses one argument of 131,072 bytes, terminator included, and the comment call sends `body=<text>`.
+const ARG_LIMIT: u64 = 131072
+
+fn fits(text: str) -> bool { crew.pr_template.points(text) <= BODY_LIMIT && "body=".len() + text.len() + 1 < ARG_LIMIT }
+
+fn stamp(lane: str) -> str { "<!-- crew:pr-form $lane -->" }
+fn marker(lane: str) -> str { "<!-- crew:lane-report $lane -->" }
+fn form_body(form: std.json.Value) -> str { "${member(form, "text")}\n\n${stamp(member(form, "lane"))}" }
+fn folded(form: std.json.Value, report: str) -> str { "${form_body(form)}\n\n<details>\n<summary>Crew report</summary>\n\n$report\n\n</details>" }
+
+/// The line is left out when it would push a report that publishes today over a limit.
+fn with_line(report: str, line: str) -> str {
+    let full = if report.is_empty() { line.clone() } else { "$report\n\n$line" }
+    if fits(full) { full } else { report.clone() }
+}
+
+fn legacy_body(report: str, form: std.json.Value) -> str {
+    let problem = member(form, "problem")
+    if problem.is_empty() { report.clone() } else { with_line(report, "$problem ${stamp(member(form, "lane"))}") }
+}
+
+fn unused(report: str, lane: str, why: str) -> str { with_line(report, "Crew did not use the repository's pull request template: $why. ${stamp(lane)}") }
+
+/// How the form and the report fit: in one body, in a body and a comment, or not at all.
+@derive(Eq, Copy)
+enum Fit { Folded, Split, Neither }
+
+fn form_fit(form: std.json.Value, report: str) -> Fit {
+    let lane = member(form, "lane")
+    if !fits(form_body(form)) || !fits("${marker(lane)}\n$report") { return .Neither }
+    if fits(folded(form, report)) { .Folded } else { .Split }
+}
+
+/// What the body holds until the comment is confirmed.
+fn first_body(fit: Fit, form: std.json.Value, report: str) -> str {
+    match fit {
+        .Folded => folded(form, report),
+        .Split => with_line(report, stamp(member(form, "lane"))),
+        .Neither => unused(report, member(form, "lane"), "the form or the report is too long for GitHub"),
+    }
+}
+
+/// What writing an open PR came to. `reason` is empty when the body is confirmed, and `comment` is
+/// "unconfirmed" or "unexplained" where the report comment is not proven, which never stops a lane.
+pub struct Wrote {
+    pub reason: str = ""
+    pub detail: str = ""
+    pub comment: str = ""
+}
+
+/// `confirmPrBody`: edits the body, with `title` unless it is empty, and reads the body back.
+fn confirm_body(at: Checkout, target: Vec<str>, body: str, title: str) -> Wrote
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let edit: Vec<str> = ["pr", "edit"].to_vec()
+    let view: Vec<str> = ["pr", "view"].to_vec()
+    for one in target {
+        edit.push(one.clone())
+        view.push(one.clone())
+    }
+    if !title.is_empty() {
+        edit.push("--title")
+        edit.push(title.clone())
+    }
+    edit.push("--body")
+    edit.push(body.clone())
+    view.push("--json")
+    view.push("body")
+    let edited = gh(at, edit)
+    if edited.status != "green" {
+        return Wrote { reason: if edited.status == "red" || edited.reason.is_empty() { "pr-unmeasured" } else { edited.reason.clone() }, detail: "the PR body was not updated" }
+    }
+    let viewed = gh(at, view)
+    let found: Option<std.json.Value> = if viewed.status == "green" { crew.record_json.parse(viewed.stdout) } else { .None }
+    if found is .Some(record) && crew.record_json.get(record, "body") is .Some(said) && crew.record_json.text(said) == .Some(body.clone()) { return Wrote {} }
+    Wrote { reason: "pr-unmeasured", detail: "the PR body was not confirmed" }
+}
+
+/// The ids and bodies of the comments that open with the lane's marker. `.None` when the list cannot be
+/// read whole.
+fn marked(at: Checkout, path: str, lane: str) -> Option<Vec<(i64, str)>>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let listed = gh(at, ["api", "--hostname", "github.com", "--paginate", "--slurp", path.clone()])
+    if listed.status != "green" { return .None }
+    let .Some(value) = crew.record_json.parse(listed.stdout) else { return .None }
+    let .Some(pages) = crew.record_json.list(value) else { return .None }
+    let out: Vec<(i64, str)> = []
+    let sound = true
+    for page in pages {
+        let .Some(comments) = crew.record_json.list(page) else { return .None }
+        for comment in comments {
+            let .Some(said) = crew.record_json.get(comment, "body") else { return .None }
+            let .Some(body) = crew.record_json.text(said) else { return .None }
+            if !body.starts_with(marker(lane)) { continue }
+            let id: i64 = 0
+            if crew.record_json.get(comment, "id") is .Some(n) && crew.record_json.integer(n) is .Some(found) { id = found } else { sound = false }
+            out.push((id, body))
+        }
+    }
+    if sound { .Some(out) } else { .None }
+}
+
+/// `writeReport`: true when the one marked comment is read back with exactly this text, `.None` when
+/// there is none to edit, false when neither is confirmed. An unknown or ambiguous list writes nothing,
+/// and a create is never retried.
+fn write_report(at: Checkout, pr: Pr, lane: str, report: str, create: bool) -> Option<bool>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let .Some(repo) = pr_repo(pr) else { return .Some(false) }
+    let path = "repos/$repo/issues"
+    let list = "$path/${pr.number}/comments"
+    let body = "${marker(lane)}\n$report"
+    let .Some(found) = marked(at, list, lane) else { return .Some(false) }
+    if found.len() > 1 { return .Some(false) }
+    if found.len() == 0 && !create { return .None }
+    let method = if found.len() == 0 { "POST" } else { "PATCH" }
+    let target = if found.len() == 0 { list.clone() } else { "$path/comments/${found[0].0}" }
+    let _ = gh(at, ["api", "--hostname", "github.com", "--method", method, target, "-f", "body=$body"])
+    let .Some(read) = marked(at, list, lane) else { return .Some(false) }
+    .Some(read.len() == 1 && read[0].1 == body)
+}
+
+/// `publishForm`. The form's title is on a PR only with the form body; `title` is today's, sent with
+/// every other body. The report stays in the body until the comment is confirmed.
+fn publish_form(at: Checkout, target: Vec<str>, pr: Pr, form: std.json.Value, report: str, written: bool, title: str) -> Wrote
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let fit = form_fit(form, report)
+    let lane = member(form, "lane")
+    let formed = member(form, "title")
+    if !written {
+        let first = confirm_body(at, target.clone(), first_body(fit, form, report), if fit == .Folded { formed.clone() } else { title.clone() })
+        if !first.reason.is_empty() { return first }
+    }
+    // A report the form does not replace still updates an earlier comment, and never creates one.
+    let commented = write_report(at, pr, lane, report, fit != .Neither)
+    let done = Wrote { comment: if commented == .Some(false) { "unconfirmed" } else { "" } }
+    if fit != .Neither && commented == .Some(true) {
+        let last = confirm_body(at, target, form_body(form), formed)
+        // A folded body already holds the form and the report. A split one gets the form here and nowhere else.
+        if fit == .Split { return last }
+    } else if fit == .Split {
+        let explained = confirm_body(at, target, unused(report, lane, "the report comment could not be confirmed"), "")
+        // The report is then the body, and nothing on the PR says why there is no form.
+        if !explained.reason.is_empty() { return Wrote { comment: "unexplained" } }
+    }
+    done
+}
+
+/// `writeOpenPr`: writes a PR that is already open. `form` is not null only for a PR that is crew's: the
+/// form, or today's body, which an earlier marked comment then repeats on a best-effort basis.
+fn write_open(at: Checkout, target: Vec<str>, pr: Pr, form: std.json.Value, report: str, title: str) -> Wrote
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if !member(form, "text").is_empty() { return publish_form(at, target, pr, form, report, false, title) }
+    let written = confirm_body(at, target, legacy_body(report, form), title)
+    if !written.reason.is_empty() || form.is_null() { return written }
+    if write_report(at, pr, member(form, "lane"), report, false) == .Some(false) { return Wrote { comment: "unconfirmed" } }
+    written
+}
+
+/// Writes the open PR `number` of `repo`, `owner/name`, on a later publication.
+pub fn update_body(at: Checkout, number: u64, repo: str, report: str, form: std.json.Value, title: str) -> Wrote
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    write_open(at, ["$number", "--repo", "github.com/$repo"].to_vec(), Pr { number, url: "https://github.com/$repo/pull/$number" }, form, report, title)
+}
+
+/// Whether a listed body carries the lane's stamp. `.None` when it could not be read.
+fn stamped(body: Option<str>, lane: str) -> Option<bool> {
+    if body is .Some(said) { .Some(said.contains(stamp(lane))) } else { .None }
+}
+
+fn lane_of(at: Checkout, form: std.json.Value) -> str {
+    let named = member(form, "lane")
+    if named.is_empty() { at.branch.clone() } else { named }
+}
+
+/// Why an open PR cannot be written, asked before the push: nothing says whether crew opened it.
+pub fn unreadable(at: Checkout, existing: Vec<(Pr, str, Option<str>)>, form: std.json.Value) -> Option<str> {
+    if existing.len() == 1 && stamped(existing[0].2.clone(), lane_of(at, form)).is_none() { .Some("the open PR body could not be read, so crew cannot tell whether it opened it") } else { .None }
+}
+
+/// The PR a publication wrote, or why there is none.
+pub enum Opened {
+    Put { pr: Pr, owned: bool, shown: bool, comment: str }
+    Unput { reason: str, detail: str }
+}
+
+fn unput(reason: str, detail: str) -> Opened { .Unput { reason: reason.clone(), detail: detail.clone() } }
+
+/// Writes a PR that this call did not create. One that someone opened by hand keeps today's path.
+fn reuse(at: Checkout, move pr: Pr, body: Option<str>, title: str, report: str, form: std.json.Value) -> Opened
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let lane = lane_of(at, form)
+    let owned = stamped(body, lane) == .Some(true)
+    let sent: std.json.Value = .Null
+    if owned { sent = if form.is_null() { crew.record_json.object([("lane", std.json.Value.Str { value: lane.clone() })].to_vec()) } else { form.clone() } }
+    let wrote = write_open(at, ["${pr.number}"].to_vec(), Pr { number: pr.number, url: pr.url.clone() }, sent, report, if owned { without_issue_tokens(title) } else { "" })
+    if !wrote.reason.is_empty() { return .Unput { reason: wrote.reason.clone(), detail: wrote.detail.clone() } }
+    .Put { pr, owned, shown: owned, comment: wrote.comment.clone() }
+}
+
+/// The effects of `openPullRequest` after the push: writes the PR `existing` lists, or creates one with
+/// `report` as its body, or with the repository's `form`. Every claim is read back.
+pub fn open(at: Checkout, existing: Vec<(Pr, str, Option<str>)>, title: str, report: str, form: std.json.Value) -> Opened
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if existing.len() == 1 {
+        return reuse(at, move Pr { number: existing[0].0.number, url: existing[0].0.url.clone() }, existing[0].2.clone(), title, report, form)
+    }
+    let shaped = !member(form, "text").is_empty()
+    let fit: Fit = if shaped { form_fit(form, report) } else { .Neither }
+    let today = without_issue_tokens(title)
+    let body = if shaped { first_body(fit, form, report) } else { legacy_body(report, form) }
+    let created = gh(at, ["pr", "create", "--base", at.base.clone(), "--head", at.branch.clone(), "--title", if fit == .Folded { member(form, "title") } else { today.clone() }, "--body", body])
+    let .Some(confirmed) = open_prs(at) else { return unput("pr-unmeasured", "pr-unmeasured") }
+    if confirmed.len() != 1 || confirmed[0].1 != at.base { return unput("pr-unmeasured", "the PR was not confirmed") }
+    let pr = Pr { number: confirmed[0].0.number, url: confirmed[0].0.url.clone() }
+    // After a create that did not come back green, the stamp says whose the PR is, not that this text is on
+    // it. A stamped one is written like a reused one. Without the stamp it can be someone else's.
+    if created.status != "green" {
+        if stamped(confirmed[0].2.clone(), lane_of(at, form)) == .Some(true) { return reuse(at, move pr, confirmed[0].2.clone(), title, report, form) }
+        return .Put { pr, owned: false, shown: false, comment: "" }
+    }
+    let wrote = if shaped { publish_form(at, ["${pr.number}"].to_vec(), Pr { number: pr.number, url: pr.url.clone() }, form, report, true, today) } else { Wrote {} }
+    if !wrote.reason.is_empty() { return .Unput { reason: wrote.reason.clone(), detail: wrote.detail.clone() } }
+    .Put { pr, owned: true, shown: shaped, comment: wrote.comment.clone() }
+}
+
 /// Pushes `sha` to the lane branch, never forced, and opens its PR or updates the one already open.
-pub fn publish(at: Checkout, sha: str, title: str, body: str) -> Published
+pub fn publish(at: Checkout, sha: str, title: str, body: str, form: std.json.Value = .Null) -> Published
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     if at.branch == at.base { return unpublished(.PushFailed, "the lane branch is its own base") }
+    // A form was measured at `sha`, so a branch that has moved is Node's refused push.
+    if !form.is_null() && head(at) != .Some(sha.clone()) { return unpublished(.PushFailed, "local head differs from the checked commit") }
     if head(at) != .Some(sha.clone()) || read(at, ["symbolic-ref", "--short", "HEAD"]) != .Some(at.branch.clone()) || !clean(at) {
         return unpublished(.DirtyWorktree, "the checkout is not clean on the expected branch and head")
     }
     let .Some(existing) = open_prs(at) else { return unpublished(.PrFailed, "pr-unmeasured") }
     if existing.len() > 1 || existing.len() == 1 && existing[0].1 != at.base { return unpublished(.PrFailed, "an open PR of this branch targets another base") }
+    if unreadable(at, existing, form) is .Some(why) { return unpublished(.PrFailed, why) }
     let ref = "refs/heads/${at.branch}"
     let pushed = git(at, ["push", "origin", "$sha:$ref"])
     // As Node, the remote says whether the push landed, not the command's own exit.
     if read(at, ["ls-remote", "origin", ref.clone()]) != .Some("$sha\t$ref") { return unpublished(.PushFailed, unconfirmed(pushed)) }
     let confirmed_ms = std.sys.Clock.now() / 1000000
-    if existing.len() == 1 {
-        let number = "${existing[0].0.number}"
-        if run(at, at.gh, ["pr", "edit", number.clone(), "--body", body.clone()], crew.ci_checks.command_env()).status != "green" { return unpublished(.PrFailed, "the PR body was not updated") }
-        let viewed = run(at, at.gh, ["pr", "view", number.clone(), "--json", "body"], crew.ci_checks.command_env())
-        let found: Option<std.json.Value> = if viewed.status == "green" { crew.record_json.parse(viewed.stdout) } else { .None }
-        let .Some(record) = found else { return unpublished(.PrFailed, "the PR body was not confirmed") }
-        if member(record, "body") != body { return unpublished(.PrFailed, "the PR body was not confirmed") }
-    } else {
-        let _ = run(at, at.gh, ["pr", "create", "--base", at.base.clone(), "--head", at.branch.clone(), "--title", without_issue_tokens(title), "--body", body.clone()], crew.ci_checks.command_env())
+    match open(at, existing, title, body, form) {
+        .Put { pr, owned, shown, comment } => .Open { pr, confirmed_ms, owned, shown, comment },
+        .Unput { detail, .. } => unpublished(.PrFailed, detail),
     }
-    let .Some(confirmed) = open_prs(at) else { return unpublished(.PrFailed, "pr-unmeasured") }
-    if confirmed.len() != 1 || confirmed[0].1 != at.base { return unpublished(.PrFailed, "the PR was not confirmed") }
-    .Open { pr: Pr { number: confirmed[0].0.number, url: confirmed[0].0.url.clone() }, confirmed_ms }
 }
 
 fn wave_name(name: str) -> bool {
@@ -527,14 +752,12 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
     .Some(label_failure(label, "add", unconfirmed))
 }
 
-/// `pushCiRepair` and the body update: pushes `sha`, one checked commit on the published head, to
-/// the lane branch, then rewrites the body of the PR at `url` and reads it back. `gh`'s default
-/// repository can change after the PR opened, so both calls name the PR's own.
-pub fn push_repair(at: Checkout, sha: str, parent: str, tree: str, pr: Pr, body: str) -> Option<(crew.r#loop.Stop, str)>
+/// `pushCiRepair`: pushes `sha`, one checked commit on the published head, to the lane branch. The body
+/// update of the PR at `pr` is the caller's.
+pub fn push_checked(at: Checkout, sha: str, parent: str, tree: str, pr: Pr) -> Option<(crew.r#loop.Stop, str)>
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let number = pr.number
-    let .Some(named) = crew.ci_wait.repository(pr.url, number) else { return .Some((.PrFailed, "the PR URL names no repository")) }
-    let repo = "github.com/$named"
+    if crew.ci_wait.repository(pr.url, number).is_none() { return .Some((.PrFailed, "the PR URL names no repository")) }
     if head(at) != .Some(sha.clone()) || read(at, ["symbolic-ref", "--short", "HEAD"]) != .Some(at.branch.clone()) || !clean(at) {
         return .Some((.DirtyWorktree, "the checkout is not clean on the expected branch and head"))
     }
@@ -545,17 +768,6 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
     if read(at, ["ls-remote", "origin", ref.clone()]) != .Some("$parent\t$ref") { return .Some((.PushFailed, "remote branch no longer names the published head")) }
     let pushed = git(at, ["push", "origin", "$sha:$ref"])
     if read(at, ["ls-remote", "origin", ref.clone()]) != .Some("$sha\t$ref") { return .Some((.PushFailed, unconfirmed(pushed))) }
-    edit_body(at, number, repo, body)
-}
-
-/// Rewrites the body of PR `number` of `repo` and reads it back.
-pub fn edit_body(at: Checkout, number: u64, repo: str, body: str) -> Option<(crew.r#loop.Stop, str)>
-needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    if gh(at, ["pr", "edit", "$number", "--repo", repo.clone(), "--body", body.clone()]).status != "green" { return .Some((.PrFailed, "the PR body was not updated")) }
-    let viewed = gh(at, ["pr", "view", "$number", "--repo", repo.clone(), "--json", "body"])
-    let found: Option<std.json.Value> = if viewed.status == "green" { crew.record_json.parse(viewed.stdout) } else { .None }
-    let .Some(record) = found else { return .Some((.PrFailed, "the PR body was not confirmed")) }
-    if member(record, "body") != body { return .Some((.PrFailed, "the PR body was not confirmed")) }
     .None
 }
 

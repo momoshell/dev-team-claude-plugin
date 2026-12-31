@@ -35,7 +35,17 @@ fn with_gh(at: Checkout, root: str, body: str) -> Checkout needs { std.sys.Fs, s
 }
 
 fn record(number: u64, branch: str, base: str) -> str {
-    "[{\"number\":$number,\"url\":\"https://example.invalid/pr/$number\",\"state\":\"OPEN\",\"headRefName\":\"$branch\",\"baseRefName\":\"$base\",\"isCrossRepository\":false}]"
+    "[{\"number\":$number,\"url\":\"https://example.invalid/pr/$number\",\"state\":\"OPEN\",\"headRefName\":\"$branch\",\"baseRefName\":\"$base\",\"isCrossRepository\":false,\"body\":\"\"}]"
+}
+
+/// The repair push and the body update after it, as the loop's CI repair makes them without a template.
+fn push_repair(at: Checkout, sha: str, parent: str, tree: str, pr: Pr, body: str) -> Option<(crew.r#loop.Stop, str)>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let number = pr.number
+    let named = crew.ci_wait.repository(pr.url, number) ?? ""
+    if push_checked(at, sha, parent, tree, pr) is .Some(why) { return .Some((why.0, why.1.clone())) }
+    let wrote = update_body(at, number, named, body, .Null, "")
+    if wrote.reason.is_empty() { .None } else { .Some((.PrFailed, wrote.detail.clone())) }
 }
 
 fn detail(made: Made) -> str {
@@ -640,4 +650,57 @@ test "the credit of a checkout's commands is summed, reported once, and null whe
     add_credit(at, crew.checks.Run { status: "green", reason: "", code: .None, stdout: "", stderr: "", timed_out: false, unproven: false, stopped: false, clock_lost: true })
     assert crew.record_json.encode(crew.record_json.object(take_credit(at)), 0) == "{\"sleep_credited_s\":null,\"sleep_credit_reason\":\"clock-unavailable\"}"
     assert take_credit(at).len() == 0
+}
+
+test "a pull request one runtime opened keeps one report comment with the text of the runtime that republished it" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        for first in ["node", "blood"] {
+            let dir = std.test.TempDir.new()?
+            defer std.test.TempDir.close(move dir) ?? ()
+            let root = std.test.TempDir.path(dir).clone()
+            let at = checkout(root)?
+            // Both runtimes call the same `gh`, over one host.
+            let oracle = "node '${sh(".", "pwd")?}/testdata/publish-form-oracle.mjs' '$root'"
+            script("$root/gh", "exec $oracle \"$$@\"")?
+            let hosted = Checkout { cwd: at.cwd.clone(), task_dir: at.task_dir.clone(), branch: "lane", base: "trunk", gh: "$root/gh" }
+            let second = if first == "node" { "blood" } else { "node" }
+            for runtime in [first.clone(), second.clone()] {
+                if runtime == "node" {
+                    let _ = sh(root, "$oracle node 'node report' 'node title' 'node form'")?
+                } else {
+                    let form = crew.record_json.parse("{\"lane\":\"lane\",\"title\":\"blood title\",\"text\":\"blood form\"}") ?? .Null
+                    assert publish(hosted, head(hosted) ?? "", "feat: x", "blood report", form) is .Open
+                }
+            }
+            assert sh(root, "$oracle show")? == "[[[1,\"<!-- crew:lane-report lane -->\\n$second report\"]],\"$second title\",\"$second form\\n\\n<!-- crew:pr-form lane -->\"]"
+        }
+    } }
+}
+
+test "the form and report writes of a publication are Node's, call for call" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let script_path = "${sh(".", "pwd")?}/testdata/publish-form-oracle.mjs"
+        for scenario in ["folded", "split", "multibyte", "oversize", "split reused", "split, comment lost", "split, comment id unreadable", "two comments", "split, last edit fails", "split, last edit dropped", "opened by hand", "template gone", "no parts", "no parts, new", "body unreadable", "body unreadable, no form", "create fails, ours listed", "create fails, another listed"] {
+            let outcomes: Vec<str> = []
+            for runtime in ["node", "blood"] {
+                let dir = std.test.TempDir.new()?
+                defer std.test.TempDir.close(move dir) ?? ()
+                let root = std.test.TempDir.path(dir).clone()
+                let at = checkout(root)?
+                let oracle = "node '$script_path' '$root'"
+                script("$root/gh", "exec $oracle \"$$@\"")?
+                let _ = sh(root, "$oracle seed '$scenario'")?
+                let ended = if runtime == "node" { sh(root, "$oracle node")? } else {
+                    let hosted = Checkout { cwd: at.cwd.clone(), task_dir: at.task_dir.clone(), branch: "lane", base: "trunk", gh: "$root/gh" }
+                    let form = crew.record_json.parse(std.sys.Fs.read_text("$root/form.json")?) ?? .Null
+                    match publish(hosted, head(hosted) ?? "", "feat: x", std.sys.Fs.read_text("$root/report.txt")?, form) {
+                        .Open { owned, shown, comment, .. } => "open $owned $shown $comment",
+                        _ => "unopened",
+                    }
+                }
+                outcomes.push("$scenario: ${ended.trim()} ${sh(root, "$oracle show calls")?}")
+            }
+            assert outcomes[1] == outcomes[0]
+        }
+    } }
 }

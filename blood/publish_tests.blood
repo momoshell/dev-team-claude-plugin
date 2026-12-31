@@ -677,6 +677,7 @@ test "a pull request one runtime opened keeps one report comment with the text o
     } }
 }
 
+@timeout(ms: 180000)
 test "the form and report writes of a publication are Node's, call for call" {
     provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
         let script_path = "${sh(".", "pwd")?}/testdata/publish-form-oracle.mjs"

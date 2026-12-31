@@ -293,12 +293,6 @@ fn citation(value: str, outward: bool) -> bool {
     natural(b) && (a.len() < b.len() || (a.len() == b.len() && !(a > b)))
 }
 
-fn path_line(v: std.json.Value, key: str) -> bool {
-    let .Some(got) = non_blank(v, key) else { return false }
-    let parts = got.split(":")
-    natural(parts[parts.len() - 1].clone()) && citation(got, true)
-}
-
 // ---- the outward report ----
 
 fn item_defect(item: std.json.Value) -> Option<str> {
@@ -315,14 +309,6 @@ fn item_defect(item: std.json.Value) -> Option<str> {
     .None
 }
 
-fn outward_reason(r: str) -> bool {
-    ["turn-failed", "turn-refused", "turn-timeout", "authentication-failed", "integrity-check-failed", "return-unreadable", "return-empty", "return-invalid-json", "return-wrong-id", "return-not-done", "report-refused"].to_vec().contains(r)
-}
-
-fn run_reason(r: str) -> bool {
-    ["cleanup-unproven", "unsupported-runner", "unsafe-path", "setup-failed", "runner-failed", "no-report", "named-test-unmeasured", "artifact-failed", "pre-fix-tree-unknown"].to_vec().contains(r)
-}
-
 fn exact(v: std.json.Value, keys: Vec<str>) -> bool {
     if !v.is_object() || keys_of(v).len() != keys.len() { return false }
     for key in keys {
@@ -335,173 +321,9 @@ fn has(v: std.json.Value, key: str) -> bool {
     v.get_view(key) is .Some(_)
 }
 
-fn setup_detail(v: std.json.Value) -> bool {
-    let .Some(detail) = non_blank(v, "detail") else { return false }
-    // `length` counts UTF-16 units.
-    let units: u64 = 0
-    for c in detail.chars() {
-        units += if c > 65535 { 2 } else { 1 }
-    }
-    is(v, "reason", "setup-failed") && units <= 160 && crew.lane_core.printable(detail) == detail
-}
-
 fn null_member(v: std.json.Value, key: str) -> bool {
     let .Some(got) = v.get_view(key) else { return false }
     got.is_null()
-}
-
-fn valid_run(v: std.json.Value) -> bool {
-    let keys: Vec<str> = ["state", "reason"].to_vec()
-    if has(v, "detail") {
-        if !setup_detail(v) { return false }
-        keys.push("detail")
-    }
-    if !exact(v, keys) { return false }
-    if null_member(v, "state") { return run_reason(text(v, "reason") ?? "") }
-    (is(v, "state", "red") || is(v, "state", "green")) && null_member(v, "reason")
-}
-
-fn valid_rerun(v: std.json.Value) -> bool {
-    if !has(v, "tree") { return valid_run(v) }
-    oid_member(v, "tree") is .Some(_) && valid_run(with_member(v, "tree", .None))
-}
-
-fn valid_repro(v: std.json.Value) -> bool {
-    let .Some(file) = non_blank(v, "file") else { return false }
-    let .Some(title) = non_blank(v, "title") else { return false }
-    if non_blank(v, "input") is .None { return false }
-    crew.onboard_record.literal_relative(file) && !has_control(file) && !file.contains("\u{FFFD}") && !title.contains("\0")
-        && (null_member(v, "writer") || path_line(v, "writer"))
-}
-
-fn left_reason(r: str) -> bool {
-    r == "no-writer" || r == "item-wrong" || r == "unreachable-by-test"
-}
-
-/// The number after the last `.` of a turn ID.
-fn last_part(s: str) -> str {
-    let parts = s.split(".")
-    parts[parts.len() - 1].clone()
-}
-
-fn sha(v: std.json.Value) -> bool {
-    let .Some(got) = text(v, "sha256") else { return false }
-    got.len() == 64 && is_hex(got)
-}
-
-/// `outward-repro-<digits>(-<digits>).bin`.
-fn artifact_name(s: str) -> bool {
-    if !s.starts_with("outward-repro-") || !s.ends_with(".bin") { return false }
-    let parts = s[14..s.len() - 4].clone().split("-")
-    parts.len() == 2 && natural(parts[0].clone()) && natural(parts[1].clone())
-}
-
-fn valid_answer(check: std.json.Value) -> bool {
-    let .Some(turn) = non_blank(check, "turnId") else { return false }
-    let turn_parts = turn.split(".builder.")
-    if turn_parts.len() < 2 || !natural(turn_parts[turn_parts.len() - 1].clone()) { return false }
-    let answer = text(check, "answer") ?? ""
-    let reason = text(check, "reason") ?? ""
-    if answer == "left" {
-        return exact(check, ["answer", "turnId", "reason", "citation"].to_vec()) && left_reason(reason) && path_line(check, "citation")
-    }
-    if answer == "untested" {
-        return exact(check, ["answer", "turnId", "reason", "writer"].to_vec()) && non_blank(check, "reason") is .Some(_) && path_line(check, "writer")
-    }
-    if answer != "fixed" || !exact(check, ["answer", "turnId", "repro"].to_vec()) { return false }
-    let .Some(repro) = get(check, "repro") else { return false }
-    if !repro.is_object() { return false }
-    let treeless = member(get(repro, "initial"), "reason") is .Some(.Str { value }) && value == "pre-fix-tree-unknown"
-    let keys: Vec<str> = ["file", "title", "input", "writer"].to_vec()
-    if has(repro, "artifact") {
-        keys.push("artifact")
-        keys.push("sha256")
-        if !treeless {
-            keys.push("tree")
-            keys.push("base")
-        }
-    }
-    if has(repro, "initial") { keys.push("initial") }
-    if has(repro, "rerun") { keys.push("rerun") }
-    if !exact(repro, keys) || !valid_repro(repro) || null_member(repro, "writer") { return false }
-    if has(repro, "artifact") {
-        if !artifact_name(text(repro, "artifact") ?? "") || !sha(repro) { return false }
-        if !treeless && (oid_member(repro, "tree") is .None || oid_member(repro, "base") is .None) { return false }
-    }
-    if get(repro, "initial") is .Some(initial) {
-        if !valid_run(initial) { return false }
-    }
-    if get(repro, "rerun") is .Some(rerun) {
-        if !has(repro, "artifact") || !has(repro, "initial") || !valid_rerun(rerun) { return false }
-    }
-    true
-}
-
-/// `/\.reviewer\.[1-9]\d*$/`.
-fn checker_turn(turn: str) -> bool {
-    let parts = turn.split(".")
-    parts.len() > 2 && parts[parts.len() - 2] == "reviewer" && natural(last_part(turn))
-}
-
-fn valid_check(check: std.json.Value) -> bool {
-    if !check.is_object() { return false }
-    if has(check, "answer") { return valid_answer(check) }
-    let verdict = text(check, "verdict") ?? ""
-    let issued = has(check, "turnId")
-    let turn = text(check, "turnId") ?? ""
-    let keys: Vec<str> = ["verdict"].to_vec()
-    if issued {
-        if non_blank(check, "turnId") is .None { return false }
-        keys.push("turnId")
-    }
-    if issued && !checker_turn(turn) { return false }
-    if verdict == "refuted" {
-        keys.push("citation")
-        keys.push("evidence")
-        return issued && exact(check, keys) && path_line(check, "citation") && non_blank(check, "evidence") is .Some(_)
-    }
-    let reproduced = verdict == "reproduced"
-    let ran = has(check, "repro")
-    let cited = has(check, "evidence")
-    let detailed = has(check, "detail")
-    if !reproduced { keys.push("reason") }
-    if cited { keys.push("evidence") }
-    if ran { keys.push("repro") }
-    if detailed { keys.push("detail") }
-    if !exact(check, keys) || (detailed && (reproduced || !setup_detail(check))) { return false }
-    if cited && (!issued || non_blank(check, "evidence") is .None) { return false }
-    let initial_state: Option<str> = .None
-    let initial_reason: Option<str> = .None
-    let initial_detail: Option<std.json.Value> = .None
-    if ran {
-        let .Some(repro) = get(check, "repro") else { return false }
-        if !repro.is_object() { return false }
-        let reran = has(repro, "rerun")
-        let want: Vec<str> = ["file", "title", "input", "writer", "artifact", "sha256", "initial"].to_vec()
-        if reran { want.push("rerun") }
-        if !issued || !cited || !exact(repro, want) || !valid_repro(repro) { return false }
-        if text(repro, "artifact") != .Some("outward-repro-${last_part(turn)}.bin") || !sha(repro) { return false }
-        let .Some(initial) = get(repro, "initial") else { return false }
-        if !valid_run(initial) { return false }
-        if reran {
-            let .Some(rerun) = get(repro, "rerun") else { return false }
-            if !reproduced || null_member(repro, "writer") || !valid_rerun(rerun) { return false }
-        }
-        initial_state = text(initial, "state")
-        initial_reason = text(initial, "reason")
-        initial_detail = get(initial, "detail")
-    }
-    if reproduced { return ran && initial_state == .Some("red") }
-    let reason = text(check, "reason") ?? ""
-    if verdict != "unverified" || !(outward_reason(reason) || run_reason(reason) || ["over-limit", "not-reached", "extra-changes", "test-passed"].to_vec().contains(reason)) { return false }
-    if ran {
-        let want = initial_reason
-        if initial_state == .Some("green") { want = .Some("test-passed") }
-        if initial_state == .Some("red") || want != .Some(reason.clone()) || !same_opt(get(check, "detail"), initial_detail) { return false }
-    } else if reason == "test-passed" || reason == "no-report" || reason == "named-test-unmeasured" {
-        return false
-    }
-    reason != "over-limit" || !issued
 }
 
 fn docs_ids(report: std.json.Value) -> Vec<str> {
@@ -512,63 +334,14 @@ fn docs_ids(report: std.json.Value) -> Vec<str> {
     out
 }
 
-pub fn valid_report(report: std.json.Value) -> bool {
-    if !report.is_object() || !is_list(get(report, "docsIds")) { return false }
-    let partial = has(report, "dropped")
-    let checked = has(report, "checks")
-    let unreadable = has(report, "checksUnreadable")
-    let want: u64 = 3
-    if partial { want += 1 }
-    if checked { want += 1 }
-    if unreadable { want += 1 }
-    if keys_of(report).len() != want { return false }
-    if unreadable && (checked || !is_true(report, "checksUnreadable")) { return false }
-    let ids = docs_ids(report)
-    let .Some(raw) = get(report, "items") else { return false }
-    if raw.is_null() {
-        return !partial && !checked && !unreadable && outward_reason(text(report, "reason") ?? "") && ids.len() == 0
+/// `crew.seat_protocol.valid_report` of a report `std.json` read. That check counts text as
+/// `show_json` holds it, so the report is read again.
+pub fn sound_report(report: std.json.Value) -> bool {
+    try {
+        crew.seat_protocol.valid_report(crew.show_json.parse_seat(report.encode())?)
+    } catch {
+        crew.show_json.Bad { .. } => false,
     }
-    if partial {
-        let .Some(dropped) = get(report, "dropped") else { return false }
-        if !dropped.is_object() || keys_of(dropped).len() != 2 { return false }
-        let .Some(count) = crew.lane_core.safe_uint(dropped, "count") else { return false }
-        let reasons = items_of(get(dropped, "reasons"))
-        if count == 0 || reasons.len() != count { return false }
-        for why in reasons {
-            if !["item must have exactly six nonblank string fields", "kind is not supported", "location is not path:line", "other is not path:line"].to_vec().contains(why.as_str() ?? "") { return false }
-        }
-        if !raw.is_array() || raw.len() == 0 { return false }
-    }
-    if !null_member(report, "reason") || !raw.is_array() { return false }
-    let docs: u64 = 0
-    let items = items_of(.Some(raw.clone()))
-    for item in items {
-        if item_defect(item) is .Some(_) { return false }
-        if is(item, "kind", "docs") { docs += 1 }
-    }
-    if ids.len() != docs { return false }
-    if checked {
-        let .Some(list) = get(report, "checks") else { return false }
-        if !list.is_array() || list.len() != items.len() - docs { return false }
-        let answered: u64 = 0
-        let turns: Vec<str> = []
-        let issued: u64 = 0
-        for check in items_of(.Some(list.clone())) {
-            if !valid_check(check) { return false }
-            if truthy(get(check, "answer")) { answered += 1 }
-            if text(check, "turnId") is .Some(turn) {
-                issued += 1
-                if !turns.contains(turn) { turns.push(turn) }
-            }
-        }
-        if answered != list.len() && !(answered == 0 && turns.len() == issued && issued <= 5) { return false }
-    }
-    let seen: Vec<str> = []
-    for id in ids {
-        if seen.contains(id) || !id.starts_with("outward-doc-") || !natural(id[12..id.len()].clone()) || id.len() > 64 { return false }
-        seen.push(id.clone())
-    }
-    true
 }
 
 struct Record {
@@ -609,7 +382,7 @@ fn matches_return(parsed: Option<std.json.Value>, report: std.json.Value) -> boo
 fn review_record(row: std.json.Value) -> Record fails { Refused } {
     let report = get(row, "report") ?? .Null
     let checked = member(.Some(report.clone()), "items") is .Some(items) && !items.is_null()
-    let ok = is(row, "role", "reviewer") && get(row, "counted") is .Some(.Bool { value }) && !value && valid_report(report)
+    let ok = is(row, "role", "reviewer") && get(row, "counted") is .Some(.Bool { value }) && !value && sound_report(report)
     if ok && checked {
         ok = same_opt(get(row, "id"), member(get(row, "parsed"), "id")) && !truthy(get(row, "error")) && !truthy(get(row, "turnError"))
             && is_list(get(row, "defects")) && items_of(get(row, "defects")).len() == 0 && matches_return(get(row, "parsed"), report)
@@ -646,7 +419,7 @@ fn fold(report: std.json.Value, id: Option<std.json.Value>, update: std.json.Val
     // `{ checks: undefined }` is still a member, which no valid report has.
     let .Some(list) = checks else { return .None }
     let next = with_member(readable, "checks", .Some(list.clone()))
-    if !valid_report(next) { return .None }
+    if !sound_report(next) { return .None }
     let new_checks = items_of(.Some(list))
     if !rerun {
         for check in new_checks {

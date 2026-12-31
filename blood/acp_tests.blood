@@ -1,9 +1,5 @@
 namespace crew.acp
 
-fn frame(text: str) -> std.json.Value fails { std.json.Bad } {
-    std.json.Value.parse(text)?
-}
-
 test "lines split on LF and keep a partial tail" {
     let l = Lines.new()
     l.feed("one\ntw")?
@@ -14,97 +10,11 @@ test "lines split on LF and keep a partial tail" {
     assert l.pop() == .Some("three") && l.pop() is .None
 }
 
-test "a response to another id is not the result" {
-    assert result_for(frame(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#)?, 1)? is .None
-    assert result_for(frame(r#"{"jsonrpc":"2.0","method":"session/update","params":{}}"#)?, 1)? is .None
-    assert result_for(frame(r#"{"jsonrpc":"2.0","id":1,"method":"session/request_permission"}"#)?, 1)? is .None
-}
-
-test "an error response refuses the call" {
-    let refused = try {
-        let _ = result_for(frame(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"no"}}"#)?, 1)?
-        false
-    } catch {
-        CallError.Refused => true,
-        _ => ?,
-    }
-    assert refused
-}
-
-test "only an agent message chunk carries text" {
-    assert chunk_text(frame(r#"{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}"#)?) == .Some("hi")
-    assert chunk_text(frame(r#"{"method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":1}}}"#)?) is .None
-    assert chunk_text(frame(r#"{"id":1,"result":{}}"#)?) is .None
-}
-
-fn replay(fixture: str) -> std.sys.Command {
-    let cmd = std.sys.command("node")
-    std.sys.arg(mut cmd, "testdata/replay-agent.mjs")
-    std.sys.arg(mut cmd, "../test/fixtures/acp/$fixture")
-    cmd
-}
-
-test "handshake with the recorded claude agent" {
-    provide { std.sys.Host } {
-        let result = handshake(replay("claude-handshake.ndjson"), 20000000000)?
-        assert result.get("protocolVersion")?.as_u64() == .Some(1)
-        assert result.get("agentInfo")?.get("name")?.as_str() == .Some("@agentclientprotocol/claude-agent-acp")
-    }
-}
-
-test "handshake with the recorded pi agent" {
-    provide { std.sys.Host } {
-        let result = handshake(replay("pi-handshake.ndjson"), 20000000000)?
-        assert result.get("protocolVersion")?.as_u64() == .Some(1)
-    }
-}
-
-test "an agent that exits before answering closes the call" {
-    provide { std.sys.Host } {
-        let closed = try {
-            let _ = handshake(std.sys.command("true"), 20000000000)?
-            false
-        } catch {
-            CallError.Closed => true,
-            _ => ?,
-        }
-        assert closed
-    }
-}
-
-test "one recorded claude turn: session, mode, prompt and the streamed answer" {
-    provide { std.sys.Host } {
-        let child = std.sys.spawn_io(replay("claude-turn.ndjson"), std.sys.SpawnOptions.piped())?
-        defer std.sys.IoChild.abort(move child)
-        let lines = Lines.new()
-        let deadline = std.sys.Clock.now() + 20000000000
-        let _ = call(mut child, mut lines, 1, "initialize", INITIALIZE, deadline)?
-        let session = call(mut child, mut lines, 2, "session/new", r#"{"cwd":"/tmp","mcpServers":[]}"#, deadline)?
-        let sid = session.result.get("sessionId")?.as_str() ?? ""
-        assert sid == "fa675f14-dad9-4af4-93ea-e22f3bb00965"
-        let mode = call(mut child, mut lines, 3, "session/set_mode", "{\"sessionId\":\"$sid\",\"modeId\":\"acceptEdits\"}", deadline)?
-        assert mode.updates == 2 && mode.text == ""
-        let turn = call(mut child, mut lines, 4, "session/prompt", "{\"sessionId\":\"$sid\",\"prompt\":[{\"type\":\"text\",\"text\":\"go\"}]}", deadline)?
-        assert turn.result.get("stopReason")?.as_str() == .Some("end_turn")
-        assert turn.result.get("usage")?.get("totalTokens")?.as_u64() == .Some(50309)
-        assert turn.text == "ENVELOPE: done"
-        assert turn.updates == 14
-    }
-}
-
-test "a request to an agent that already exited is closed, not a broken pipe" {
+test "a write to an agent that already exited is closed, not a broken pipe" {
     provide { std.sys.Host } {
         let child = std.sys.spawn_io(std.sys.command("true"), std.sys.SpawnOptions.piped())?
         defer std.sys.IoChild.abort(move child)
         assert child.wait_within(20000000000)? is .Some(_)
-        let lines = Lines.new()
-        let closed = try {
-            let _ = call(mut child, mut lines, 1, "initialize", INITIALIZE, std.sys.Clock.now() + 20000000000)?
-            false
-        } catch {
-            CallError.Closed => true,
-            _ => ?,
-        }
-        assert closed
+        assert !write_open(mut child, "{}\n")?
     }
 }

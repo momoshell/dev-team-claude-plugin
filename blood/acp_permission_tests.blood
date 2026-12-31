@@ -366,22 +366,6 @@ test "RD5 sed -n refuses a file argument that starts with a dash" {
     }
 }
 
-test "permissionHandler allows only what permit approves and has no lead path" {
-    let offered: Vec<Choice> = [
-        Choice { kind: "reject_once", option_id: "reject" },
-        Choice { kind: "allow_once", option_id: "allow" },
-        Choice { kind: "allow_always", option_id: "always" },
-    ]
-    assert select_option(offered.view_of(), true) == .Some("allow")
-    assert select_option(offered.view_of(), false) == .Some("reject")
-    let once: Vec<Choice> = [Choice { kind: "reject_once", option_id: "no" }, Choice { kind: "allow_always", option_id: "all" }]
-    assert select_option(once.view_of(), true) == .Some("no")
-    let always: Vec<Choice> = [Choice { kind: "reject_always", option_id: "no" }]
-    assert select_option(always.view_of(), false) == .Some("no")
-    let none: Vec<Choice> = []
-    assert select_option(none.view_of(), true) is .None
-}
-
 test "jq filters are read with JavaScript whitespace skipped a whole character at a time" {
     provide { std.sys.Host } {
         let spaces = [

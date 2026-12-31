@@ -243,7 +243,8 @@ test "P2 malformed roots and common fields are refused without throwing" {
     for role in roles_all() {
         for input in ["null", "[]", "'json'", "7"].to_vec() {
             let result = validate(role, j(input), options())
-            assert encode(result) == "{\"envelope\":null,\"defects\":[\"envelope is a JSON object\"]}"
+            assert result.envelope is .Null && result.defects.len() == 1 && result.defects[0] == "envelope is a JSON object"
+            assert result.dropped is .None && result.outward_drops is .None
         }
         for status in ["done", "insufficient", "escalate"].to_vec() {
             let all = crew.seat_value.entries(seed(role, status))

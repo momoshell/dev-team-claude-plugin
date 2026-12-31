@@ -4,15 +4,6 @@ namespace crew.acp
 /// The `params` of the `initialize` request crew sends first.
 pub const INITIALIZE: str = r#"{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}"#
 
-/// Why a request ended without a result.
-@derive(Copy, std.Eq, std.Show)
-pub enum CallError {
-    /// The agent closed stdout before it answered.
-    Closed
-    /// The agent answered with a JSON-RPC error.
-    Refused
-}
-
 /// Splits a byte stream into LF-terminated lines and keeps the partial tail.
 pub struct Lines {
     pending: std.bytes.Bytes
@@ -48,36 +39,6 @@ pub fn Lines.pop(mut l: Lines) -> Option<str> {
     .Some(line)
 }
 
-/// What one request collected while it ran.
-pub struct Reply {
-    /// The `result` of the response.
-    result: std.json.Value
-    /// The agent's message text, joined from its `agent_message_chunk` updates.
-    text: str
-    /// How many `session/update` notifications arrived before the response.
-    updates: u64
-}
-
-/// The `result` of the response to request `id` in `frame`, or `.None` when `frame` is another frame.
-pub fn result_for(frame: std.json.Value, id: u64) -> Option<std.json.Value> fails { CallError } {
-    let .Some(got) = frame.get_view("id") else { return .None }
-    if got.as_u64() != .Some(id) { return .None }
-    if frame.get_view("method") is .Some(_) { return .None }
-    let .Some(result) = frame.get_view("result") else { fail .Refused }
-    .Some(result.to_owned())
-}
-
-/// The text of `frame` when it is an `agent_message_chunk` update, else `.None`.
-pub fn chunk_text(frame: std.json.Value) -> Option<str> {
-    let .Some(params) = frame.get_view("params") else { return .None }
-    let .Some(update) = params.get_view("update") else { return .None }
-    let .Some(kind) = update.get_view("sessionUpdate") else { return .None }
-    if kind.as_str() != .Some("agent_message_chunk") { return .None }
-    let .Some(content) = update.get_view("content") else { return .None }
-    let .Some(text) = content.get_view("text") else { return .None }
-    text.as_str()
-}
-
 /// Writes `bytes` to `child`. Returns false when the child has closed its stdin, as an exited child has.
 pub fn write_open(mut child: std.sys.IoChild, bytes: str) -> bool fails { std.sys.IoError } {
     try {
@@ -87,42 +48,4 @@ pub fn write_open(mut child: std.sys.IoChild, bytes: str) -> bool fails { std.sy
         std.sys.IoError { kind: .BrokenPipe, .. } => false,
         _ => ?,
     }
-}
-
-/// Sends request `id` to `child` and reads frames until its response arrives or `deadline_ns` passes.
-/// Lines read after the response stay in `lines` for the next call.
-pub fn call(mut child: std.sys.IoChild, mut lines: Lines, id: u64, method: str, params: str, deadline_ns: u64) -> Reply
-needs { std.sys.Clock }
-fails { std.sys.IoError, std.json.Bad, std.Malformed, CallError } {
-    let request = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${std.json.encode(method)},\"params\":$params}\n"
-    if !write_open(mut child, request)? { fail .Closed }
-    let chunk = std.bytes.Bytes.new()
-    let text = ""
-    let updates: u64 = 0
-    loop {
-        while lines.pop() is .Some(line) {
-            let frame = std.json.Value.parse(line)?
-            if result_for(frame, id)? is .Some(result) { return Reply { result, text, updates } }
-            if frame.get_view("method") is .Some(m) {
-                if m.as_str() == .Some("session/update") { updates += 1 }
-            }
-            if chunk_text(frame) is .Some(more) { text.push(more) }
-        }
-        let now = std.sys.Clock.now()
-        let left = if now < deadline_ns { deadline_ns - now } else { 0 }
-        chunk.clear()
-        if child.read_stdout_within(mut chunk, left)? == 0 { fail .Closed }
-        lines.feed(chunk)?
-    }
-}
-
-/// Starts the agent `cmd` names, sends `initialize` and returns the agent's `result`.
-/// The child and its process group are killed on every exit.
-pub fn handshake(cmd: std.sys.Command, timeout_ns: u64) -> std.json.Value
-needs { std.sys.Process, std.sys.Clock }
-fails { std.sys.IoError, std.json.Bad, std.Malformed, CallError } {
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
-    defer std.sys.IoChild.abort(move child)
-    let lines = Lines.new()
-    call(mut child, mut lines, 1, "initialize", INITIALIZE, std.sys.Clock.now() + timeout_ns)?.result
 }

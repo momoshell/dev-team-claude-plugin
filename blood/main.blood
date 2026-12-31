@@ -60,8 +60,8 @@ fn help() -> u8 needs { std.sys.Stdio } {
         std.sys.Stdio.write_out("${help_text()}\n")?
         0
     } catch {
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("crew help: io error at '$path'")
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("crew help: ${crew.onboard_record.io_text(path, kind)}")
             1
         },
     }
@@ -132,8 +132,8 @@ fn pass_through(verb: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs,
         std.sys.exec_replace("/usr/bin/env", argv, std.sys.Env.snapshot())?
         1
     } catch {
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("crew $verb: cannot find bin/crew.mjs: io error at '$path'")
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("crew $verb: cannot find bin/crew.mjs: ${crew.onboard_record.io_text(path, kind)}")
             1
         },
         std.Malformed { .. } => {
@@ -205,8 +205,8 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
     try {
         crew.lean.verb(args, seat_host()?.home.clone())
     } catch {
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("crew lean: io error at '$path'")
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("crew lean: ${crew.onboard_record.io_text(path, kind)}")
             1
         },
         crew.claude.Refused { message, .. } => {
@@ -241,17 +241,17 @@ fails { std.sys.IoError } {
         std.sys.Stdio.write_out("${ran.result}\n")?
         0
     } catch {
-        crew.seat.Failure { reason, message, usage_partial, detail, teardown, left } => {
+        crew.seat.Failure { reason, message, usage_partial, detail, teardown, left, io } => {
             report_teardown(teardown.clone(), left.clone())
-            std.sys.Stdio.write_out(refusal_line(reason.clone(), message.clone(), detail.clone(), usage_partial.clone()))?
+            std.sys.Stdio.write_out(refusal_line(reason.clone(), if io == "" { message.clone() } else { io.clone() }, detail.clone(), usage_partial.clone()))?
             1
         },
         crew.claude.Refused { reason, message, detail } => {
             std.sys.Stdio.write_out(refusal_line(reason.clone(), message.clone(), detail.clone(), .None))?
             1
         },
-        std.sys.IoError { path: at, .. } => {
-            std.sys.Stdio.write_out(refusal_line("", "io error at '$at'", "", .None))?
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.write_out(refusal_line("", crew.onboard_record.io_text(path, kind), "", .None))?
             1
         },
         std.json.Bad { at, .. } => {
@@ -348,8 +348,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         std.sys.Stdio.write_out("{\"text\":${std.json.encode(t.text)},\"allowed\":${t.allowed},\"blocked\":${t.blocked},\"totalTokens\":${t.total_tokens},\"aborted\":${t.aborted}}\n")?
         0
     } catch {
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("crew $verb: io error at '$path'")
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("crew $verb: ${crew.onboard_record.io_text(path, kind)}")
             1
         },
         std.json.Bad { at, .. } => {

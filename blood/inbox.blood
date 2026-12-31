@@ -954,8 +954,8 @@ needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, 
         std.sys.Stdio.write_out(if json { to_json(result) } else { render(result) })?
         0
     } catch {
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("crew inbox: io error at '$path'")
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("crew inbox: ${crew.onboard_record.io_text(path, kind)}")
             1
         },
     }

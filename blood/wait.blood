@@ -94,8 +94,8 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs,
         std.sys.Stdio.write_out(report(samples))?
         0
     } catch {
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("crew wait: io error at '$path'")
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("crew wait: ${crew.onboard_record.io_text(path, kind)}")
             1
         },
     }

@@ -417,7 +417,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stoppe
             std.num.parse_u64("${ran.stdout.trim()}")?
         }
     } catch {
-        std.sys.IoError { .. } => fail stopped("cannot read the parent process"),
+        std.sys.IoError { path, kind } => fail stopped("cannot read the parent process: ${crew.onboard_record.io_text(path, kind)}"),
         std.Malformed { .. } => fail stopped("cannot read the parent process"),
         std.Overflow { .. } => fail stopped("cannot read the parent process"),
         _ => ?,
@@ -667,7 +667,9 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stoppe
             fail stopped("$shown: ${if said.is_empty() { "it failed and printed nothing" } else { said }}")
         }
         if broken(host, home, staged) is .Some(why) { fail stopped("$shown: the new binary does not run: $why") }
-        let .Some(hash) = hash_of(staged) else { fail stopped("$shown: the new binary cannot be read") }
+        let hash = try { crew.readgate.sha256_hex(file_bytes(staged)?) } catch {
+            std.sys.IoError { path, kind } => fail stopped("$shown: the new binary cannot be read: ${crew.onboard_record.io_text(path, kind)}"),
+        }
         std.sys.write_text("$folder/crew.commit", "$commit $hash\n")?
         if !force {
             let started = still_busy(host, home)?
@@ -873,8 +875,8 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, 
         let host = Host { env, cwd: std.sys.Fs.resolve(".")?, program: std.sys.Process.self_path()?, budgets: Budgets {} }
         run(name, args, host)
     } catch {
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("crew $name: io error at '$path'")
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("crew $name: ${crew.onboard_record.io_text(path, kind)}")
             1
         },
     }

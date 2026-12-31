@@ -819,8 +819,8 @@ pub fn run_at(home: str, args: Vec<str>, now: i64) -> u8 needs { std.sys.Stdio, 
             std.sys.Stdio.eprintln("crew steps: lean root $root unreadable: $code")
             1
         },
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("crew steps: io error at '$path'")
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("crew steps: ${crew.onboard_record.io_text(path, kind)}")
             1
         },
         std.json.Bad { .. } => {
@@ -842,8 +842,8 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs,
         try {
             base = std.path.join(std.sys.Fs.resolve(".")?, found)
         } catch {
-            std.sys.IoError { path, .. } => {
-                std.sys.Stdio.eprintln("crew steps: io error at '$path'")
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("crew steps: ${crew.onboard_record.io_text(path, kind)}")
                 return 1
             },
         }

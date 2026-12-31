@@ -368,7 +368,7 @@ fn write_manifest(role: str, task_dir: Option<str>, cell: Cell) needs { std.sys.
         std.sys.Fs.rename("$target.tmp", target)?
         if oversized { fail lane_refusal(role, "the advisor cannot read the lane's planner return") }
     } catch {
-        std.sys.IoError { path, .. } => fail lane_refusal(role, "the advisor manifest could not be written: $path"),
+        std.sys.IoError { path, kind } => fail lane_refusal(role, "the advisor manifest could not be written: ${crew.onboard_record.io_text(path, kind)}"),
         _ => ?,
     }
 }
@@ -385,7 +385,7 @@ fn write_agent_dir(role: str, dir: str, config: AgentConfig, fff: str) needs { s
             let name = config.names[i].clone()
             if name != "settings.json" && name != "mcp.json" { std.sys.Fs.symlink("${config.base_dir}/$name", "$dir/$name")? }
         }
-    } catch { std.sys.IoError { path, .. } => fail refused("grant-unsupported", "$failed cannot write $path") }
+    } catch { std.sys.IoError { path, kind } => fail refused("grant-unsupported", "$failed cannot write ${crew.onboard_record.io_text(path, kind)}") }
 }
 
 /// Writes the runtime's files and returns the launch.

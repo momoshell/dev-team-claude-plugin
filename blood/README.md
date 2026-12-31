@@ -144,7 +144,3 @@ Each line is a compile error or a failed run from writing the first 11 tests.
 - **In a Node test double, read standard input with a `line` handler**, not `for await`. A loop body that waits for the next line never gets it.
 
 - **`Vec.take(mut v, i)` does not shrink the vector.** It leaves the type's default value at `i`. To drop an element, use `std.Vec.remove(mut v, i)`.
-
-## Not known yet
-
-- `pkg/verify` is untried in this folder.

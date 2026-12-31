@@ -1,9 +1,48 @@
 /// The rules of the thin loop, written from the #2963 list and not from the stage table, checked
-/// against the real dispatcher.
+/// against the real dispatcher. Beside the order of the stages they remember what a commit and a
+/// publication rest on: the proof, the suite, each seat's must-fix and the outward items. The model
+/// runs no handler, so each `Input` says what a stage found and `told` turns it into the events the
+/// driver in `lean.blood` would give the dispatcher.
 namespace crew.r#loop
 
+/// Which run is walked: a lane, a finish of a held build, or a `--rebase` of a published one.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+enum Kind { Start, Finish, Rebased }
+
+/// Where the suite of a run is: in the lane, on the required checks (`suiteGate: ci`), or nowhere.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+enum Gate { Local, Ci, Unset }
+
+/// A change to what a stage tells the loop, which one rule has to notice.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+enum Mutant {
+    Unchanged
+    /// The proof, or the suite, of a rebuild passes without running.
+    StaleProof, StaleSuite
+    /// A disjoint recheck does not repeat the proof.
+    NoReproof
+    /// Two reviews side by side go on with the one that ended first, or rank two stops backwards.
+    FirstOnly, LastStop
+    /// A seat's request for changes, or found outward items below the cap, go on as a pass.
+    Forwarded, Undelivered
+    /// A build that names no test, although its plan asks for one, goes on.
+    NoTest
+}
+
+/// What a check came to for the candidate in force. `NotOwed` is a proof with no test to run, and
+/// `Unnamed` a finish, or a `--rebase` of what it published, that names none although its plan asks
+/// for one.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+enum Seen { Missing, Red, Green, NotOwed, Unnamed }
+
+/// The outward scan's items: no scan yet, a scan that was not measured, none found, not sent to the
+/// builder, sent and waiting for its answer, or answered.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+enum Items { Unscanned, Unmeasured, Clear, Unsent, Sent, Answered }
+
 /// What the rules remember about a run. `tree` counts the builds, `passed` and `second` are the
-/// builds the reviewer and the tech-lead passed, `committed` the one that was committed.
+/// builds the reviewer and the tech-lead passed, `committed` the one that was committed. The rest is
+/// about the candidate in force, and only a new build or a moved base takes its proof and suite away.
 @derive(Copy, std.Eq, std.Hash, std.Show)
 struct Rules {
     at: Stage
@@ -14,11 +53,73 @@ struct Rules {
     committed: u64
     ending: Ending
     repaired: bool
+    proof: Seen = .Missing
+    suite: Seen = .Missing
+    /// A `--rebase` of a publication that names no test its plan asks for, until a build replaces it.
+    unnamed: bool = false
+    /// The reviewer, or the tech-lead, has a must-fix open. Only its own pass closes it.
+    blocked: bool = false
+    second_blocked: bool = false
+    items: Items = .Unscanned
+    /// Open-findings turns taken, and whether their cap ended a batch.
+    turns: u64 = 0
+    capped: bool = false
+    /// The next build is an open-findings turn.
+    fixing: bool = false
+    /// A lock-file recheck is under way.
+    lock: bool = false
+    /// A commit was made, and the PR is open.
+    made: bool = false
+    published: bool = false
 }
 
-/// One step of a run: how the stage ends, and the tier the lane was raised to during it.
-@derive(Copy, std.Eq, std.Hash, std.Show)
-struct Act { event: Event, raise: Option<Tier> }
+/// A seat's review. `Spent` is a request for changes that used the last reserve round.
+@derive(Copy, std.Eq, std.Show)
+enum Verdict { Pass, Changes, Halt, Spent }
+
+@derive(Copy, std.Eq, std.Show)
+enum Tested { Green, Red, Unmeasured }
+
+@derive(Copy, std.Eq, std.Show)
+enum Proved { Green, NotOwed, Unproven, Halt }
+
+/// What the outward stage has to send: nothing new, the scan's items, or later review findings.
+/// `Unmeasured` is a scan that was refused, timed out or could not be read.
+@derive(Copy, std.Eq, std.Show)
+enum Scan { Clear, Unmeasured, Found, Findings }
+
+/// What a publication rebase left. `Old` is the head a `--rebase` started from, `Locks` shares only
+/// lock files with the base and `Dirtied` is `Locks` with a red or writing fast check.
+@derive(Copy, std.Eq, std.Show)
+enum Moved { Old, Same, Disjoint, Resolved, Locks, Dirtied, Shared, Unmeasured }
+
+/// What one stage found.
+@derive(Copy)
+enum Input {
+    Done
+    Rework
+    Again
+    Halt
+    Proof { saw: Proved }
+    Suite { saw: Tested }
+    Review { saw: Verdict }
+    /// Two reviews side by side, in either order of ending.
+    Reviews { first: Verdict, second: Verdict, second_first: bool }
+    /// A suite beside its review, in either order of ending.
+    Beside { suite: Tested, review: Verdict, review_first: bool }
+    Outward { saw: Scan }
+    /// `spent`: the lane has had its rechecks. `proved` and `tested` are what a repeat would find.
+    Recheck { moved: Moved, spent: bool, proved: Proved, tested: Tested }
+}
+
+/// One step of a run: what the stage found, and the tier the lane was raised to during it.
+@derive(Copy)
+struct Act { input: Input, raise: Option<Tier> = .None }
+
+/// The rules' memory beside the dispatcher's state. `astray` is where the two parted on the way here,
+/// and `split` a side by side pair that did not end where the rules say.
+@derive(std.Eq, std.Hash)
+struct World { rules: Rules, real: State, astray: str = "", split: bool = false }
 
 /// The order of a clean run, as the plan states it.
 fn after(stage: Stage) -> Option<Stage> {
@@ -103,171 +204,684 @@ fn passes_raised(s: Rules) -> bool {
     s.at != .Rebase && (s.tier != .Mechanical || s.at != .Predict)
 }
 
-/// `finish` is a finish of a held build: reviewed before its suite, with no plan and no commit.
-struct Lane { tier: Tier, rows: Vec<Row>, finish: bool = false }
+/// The run to walk. `rows` is the table under test. `order` also holds the dispatcher to the order of
+/// the stages; without it only what a commit and a publication rest on is judged.
+struct Lane {
+    tier: Tier
+    rows: Vec<Row>
+    kind: Kind = .Start
+    gate: Gate = .Local
+    /// A `--rebase` of a lane finished by hand: no seat reads it and no test is named.
+    hand: bool = false
+    /// False for a finish of a mechanical lane, which gets reviews and no outward scan.
+    scans: bool = true
+    /// The plan asks every build for a named test (`tests_required`).
+    required: bool = true
+    order: bool = true
+    mutant: Mutant = .Unchanged
+}
 
-impl verify.Model<Rules, Act> for Lane {
-    fn init(m: Self, mut out: Vec<Rules>) {
-        // A mechanical lane has no planner.
-        let first: Stage = if m.tier == .Mechanical || m.finish { .BaseFetch } else { .Plan }
-        out.push(Rules { at: first, tier: m.tier, built: 0, passed: 0, second: 0, committed: 0, repaired: false, ending: .Open })
-    }
+/// Whether a candidate on `tier` has to have a named test. `untested` sends a build that names none
+/// back, and exempts a mechanical lane, a finish and a hand rebase. A `--rebase` of a mechanical lane
+/// is reviewed as a build one and its spec still asks for none (`plan_for`).
+fn owes_test(m: Lane, tier: Tier) -> bool {
+    m.required && tier != .Mechanical && !(m.kind == .Rebased && m.tier == .Mechanical) && m.kind != .Finish && !m.hand
+}
 
-    fn actions(m: Self, s: Rules, mut out: Vec<Act>) {
-        if s.ending != .Open { return }
-        out.push(Act { event: .Passed, raise: .None })
-        if may_rework(s.at) { out.push(Act { event: .Rework, raise: .None }) }
-        out.push(Act { event: .Failed { why: .RunnerThrew }, raise: .None })
-        if again(s.at) is .Some(_) { out.push(Act { event: .Again, raise: .None }) }
-        // A finish is reviewed by its one reviewer whatever the lane is raised to.
-        if m.finish { return }
-        for tier in raises(s) {
-            if passes_raised(s) { out.push(Act { event: .Passed, raise: .Some(tier) }) }
-            if may_rework(s.at) { out.push(Act { event: .Rework, raise: .Some(tier) }) }
-        }
-    }
+/// The tier the dispatcher starts on. `reviewed_tier` has a `--rebase` of a mechanical lane
+/// reviewed as a build one, while `side_by_side` still runs its suite alone.
+fn started(m: Lane) -> Tier {
+    if m.kind == .Rebased && m.tier == .Mechanical { .Build } else { m.tier }
+}
 
-    fn step(m: Self, was: Rules, a: Act) -> Option<Rules> {
-        if was.ending != .Open { return .None }
-        let s = was
-        if a.raise is .Some(tier) { s.tier = tier }
-        match a.event {
-            .Passed => {
-                let n = s
-                if s.at == .Review { n.passed = s.built }
-                if s.at == .SecondReview {
-                    n.second = s.built
-                    // The first seat asked for changes, so this build is not committed.
-                    if s.passed != s.built { return .Some(goto(n, .Build)) }
-                }
-                if m.finish && s.at == .Review { return .Some(goto(n, .Suite)) }
-                if m.finish && s.at == .Suite { return .Some(goto(n, .OutwardCheck)) }
-                if m.finish && s.at == .Predict { return .Some(goto(n, .Review)) }
-                if m.finish && s.at == .Recheck {
+/// The order rules' state after `event`, or `.None` when they do not allow it.
+fn ordered(m: Lane, was: Rules, event: Event, raise: Option<Tier>) -> Option<Rules> {
+    if was.ending != .Open { return .None }
+    let s = was
+    if raise is .Some(tier) { s.tier = tier }
+    match event {
+        .Passed => {
+            let n = s
+            if s.at == .Review { n.passed = s.built }
+            if s.at == .SecondReview {
+                n.second = s.built
+                // The first seat asked for changes, so this build is not committed.
+                if s.passed != s.built { return .Some(goto(n, .Build)) }
+            }
+            if m.kind == .Finish {
+                if s.at == .Review && s.tier != .Judge || s.at == .SecondReview { return .Some(goto(n, .Suite)) }
+                if s.at == .Suite { return .Some(goto(n, .OutwardCheck)) }
+                if s.at == .Predict { return .Some(goto(n, .Review)) }
+                if s.at == .Recheck {
                     n.ending = .Pr
                     return .Some(n)
                 }
-                if s.at == .Commit { n.committed = s.built }
-                if s.at == .Suite && s.tier == .Mechanical {
-                    // No review: the suite's tree is the one committed.
-                    n.passed = s.built
-                    return .Some(goto(n, .Commit))
-                }
-                if s.at == .Review && s.tier != .Judge { return .Some(goto(n, .OutwardCheck)) }
-                if after(s.at) is .Some(stage) { return .Some(goto(n, stage)) }
-                n.ending = .Pr
-                .Some(n)
-            },
-            .Rework => {
-                if !may_rework(s.at) { return .None }
-                if s.at == .Review && s.tier == .Judge { return .Some(goto(s, .SecondReview)) }
-                if s.at == .Suite && s.tier == .Mechanical {
-                    let n = s
-                    if s.repaired {
-                        n.ending = .Stopped { why: .ExitNonzero }
-                        return .Some(n)
-                    }
-                    n.repaired = true
-                    return .Some(goto(n, .Build))
-                }
-                .Some(goto(s, .Build))
-            },
-            .Again => {
-                let .Some(stage) = again(s.at) else { return .None }
+            }
+            // A `--rebase` checks out the publication, and runs no outward scan.
+            if m.kind == .Rebased {
+                if s.at == .BaseFetch { return .Some(goto(n, .Fetch)) }
+                if s.at == .Review && s.tier != .Judge || s.at == .SecondReview { return .Some(goto(n, .Commit)) }
+            }
+            if s.at == .Commit { n.committed = s.built }
+            if s.at == .Suite && s.tier == .Mechanical {
+                // No review: the suite's tree is the one committed.
+                n.passed = s.built
+                return .Some(goto(n, .Commit))
+            }
+            if s.at == .Review && s.tier != .Judge { return .Some(goto(n, .OutwardCheck)) }
+            if after(s.at) is .Some(stage) { return .Some(goto(n, stage)) }
+            n.ending = .Pr
+            .Some(n)
+        },
+        .Rework => {
+            if !may_rework(s.at) { return .None }
+            if s.at == .Review && s.tier == .Judge { return .Some(goto(s, .SecondReview)) }
+            if s.at == .Suite && s.tier == .Mechanical {
                 let n = s
-                // The build sits on another base, or is replaced: every seat reads it again.
-                n.passed = 0
-                n.second = 0
-                n.committed = 0
-                .Some(goto(n, stage))
-            },
-            .Failed { why } => {
-                let n = s
-                n.ending = .Stopped { why }
-                .Some(n)
-            },
-        }
-    }
-
-    fn check(m: Self, s: Rules, mut broken: Vec<verify.FailureId>) {
-        if (s.at == .Commit || s.at == .Publish) && (s.passed != s.built || (s.tier == .Judge && s.second != s.built)) {
-            broken.push(verify.FailureId.invariant("commit", .Custom("commit of a tree a seated reviewer did not pass")))
-        }
-        if s.tier == .Mechanical && (s.at == .Review || s.at == .SecondReview) {
-            broken.push(verify.FailureId.invariant("mechanical", .Custom("a mechanical lane was reviewed")))
-        }
-        if m.finish {
-            if s.ending == .Pr && (s.built == 0 || s.passed != s.built) { broken.push(verify.FailureId.invariant("ready", .Custom("ready with a build the reviewer did not pass"))) }
-            if s.ending == .Pr && s.committed != s.passed { broken.push(verify.FailureId.invariant("ready", .Custom("ready without a commit"))) }
-            if s.at == .Publish { broken.push(verify.FailureId.invariant("finish", .Custom("a finish published"))) }
-        } else if (s.at == .Publish || s.ending == .Pr) && (s.committed == 0 || s.committed != s.passed) {
-            broken.push(verify.FailureId.invariant("publish", .Custom("publish without a commit")))
-        }
+                if s.repaired {
+                    n.ending = .Stopped { why: .ExitNonzero }
+                    return .Some(n)
+                }
+                n.repaired = true
+                return .Some(goto(n, .Build))
+            }
+            .Some(goto(s, .Build))
+        },
+        .Again => {
+            let .Some(stage) = again(s.at) else { return .None }
+            let n = s
+            // The build sits on another base, or is replaced: every seat reads it again.
+            n.passed = 0
+            n.second = 0
+            n.committed = 0
+            .Some(goto(n, stage))
+        },
+        .Failed { why } => {
+            let n = s
+            n.ending = .Stopped { why }
+            .Some(n)
+        },
     }
 }
 
-/// Runs every event the dispatcher could be offered in every state the rules reach, side by side
-/// with the dispatcher over `rows`. Returns the first disagreement, or "".
-fn disagreement(tier: Tier, rows: Vec<Row>, finish: bool = false) -> str {
-    let model = Lane { tier, rows: rows.clone(), finish }
-    let queue: Vec<(Rules, State)> = []
-    let inits: Vec<Rules> = []
-    verify.Model.init(model, mut inits)
-    let first = start(if tier == .Mechanical { "mechanical" } else if tier == .Judge { "judge" } else { "build" })
-    if finish { first.at = .BaseFetch }
-    queue.push((inits[0], first))
-    let seen: Set<Rules> = Set.new()
-    let at: u64 = 0
-    while at < queue.len() {
-        let (rule, real) = queue[at]
-        at += 1
-        if !seen.insert(rule) { continue }
-        let broken: Vec<verify.FailureId> = []
-        verify.Model.check(model, rule, mut broken)
-        if !ends(rows, real) { return "${rule.at}: no ending is reachable" }
-        if !broken.is_empty() { return "rule broken at ${rule.at}: ${verify.FailureId.text(broken[0].clone())}" }
-        let acts: Vec<Act> = [Act { event: .Passed, raise: .None }, Act { event: .Rework, raise: .None }, Act { event: .Again, raise: .None }, Act { event: .Failed { why: .RunnerThrew }, raise: .None }]
-        if rule.ending == .Open && !finish {
-            for tier in raises(rule) {
-                if passes_raised(rule) { acts.push(Act { event: .Passed, raise: .Some(tier) }) }
-                acts.push(Act { event: .Rework, raise: .Some(tier) })
-            }
+/// Where the dispatcher and the order rules part, here or on any event either could take from here,
+/// or "".
+fn probe(m: Lane, rules: Rules, real: State) -> str {
+    if real.at != rules.at || real.ending != rules.ending || real.tier != rules.tier {
+        return "${rules.at}: the dispatcher is at ${real.at} ${real.ending}, the rules at ${rules.at} ${rules.ending}"
+    }
+    let acts: Vec<(Event, Option<Tier>)> = [(Event.Passed, Option<Tier>.None), (.Rework, .None), (.Again, .None), (.Failed { why: .RunnerThrew }, .None)].to_vec()
+    // A finish is reviewed by its one reviewer whatever the lane is raised to.
+    if rules.ending == .Open && m.kind != .Finish {
+        for tier in raises(rules) {
+            if passes_raised(rules) { acts.push((.Passed, .Some(tier))) }
+            acts.push((.Rework, .Some(tier)))
         }
-        for act in acts {
-            let event = act.event
-            let want = verify.Model.step(model, rule, act)
-            // The driver hands the dispatcher the tier the stage left the lane on.
-            let now = real
-            if act.raise is .Some(tier) { now.tier = tier }
-            let got = step(rows, now, event)
-            if want is .None {
-                if got is .Some(_) { return "${rule.at}: the dispatcher allows $event" }
-                continue
-            }
-            let .Some(w) = want else { continue }
-            let .Some(g) = got else { return "${rule.at}: the dispatcher refuses $event" }
-            if g.at != w.at || g.ending != w.ending || g.tier != w.tier {
-                return "${rule.at} on $event: the dispatcher goes to ${g.at} ${g.ending}, the rules to ${w.at} ${w.ending}"
-            }
-            queue.push((w, g))
+    }
+    for (event, raise) in acts {
+        let want = ordered(m, rules, event, raise)
+        // The driver hands the dispatcher the tier the stage left the lane on.
+        let now = real
+        if raise is .Some(tier) { now.tier = tier }
+        let got = step(m.rows, now, event)
+        if want is .None {
+            if got is .Some(_) { return "${rules.at}: the dispatcher allows $event" }
+            continue
+        }
+        let .Some(w) = want else { continue }
+        let .Some(g) = got else { return "${rules.at}: the dispatcher refuses $event" }
+        // `owed` decides only the second review's pass: the first seat did not pass this build.
+        let owed = g.at == .SecondReview && g.owed != (w.passed != w.built)
+        if g.at != w.at || g.ending != w.ending || g.tier != w.tier || g.repaired != w.repaired || owed {
+            return "${rules.at} on $event: the dispatcher goes to ${g.at} ${g.ending}, the rules to ${w.at} ${w.ending}"
         }
     }
     ""
 }
 
-test "thin lane dispatcher conforms to the independent model" {
-    for tier in [Tier.Mechanical, Tier.Build, Tier.Judge] {
-        assert disagreement(tier, table()) == ""
-        // Every reachable state is explored, and each can still reach an ending.
-        let found = verify.Spec.try_explore(verify.spec(Lane { tier, rows: table() }), verify.ExploreOptions { name: "lane" })
-        assert found.space.is_exhausted()
+fn answer(saw: Verdict) -> Event {
+    match saw {
+        .Pass => .Passed,
+        .Changes => .Rework,
+        .Halt => .Failed { why: .RunnerThrew },
+        .Spent => .Failed { why: .RoundBound },
     }
 }
 
+/// A seat's verdict opens or closes its own must-fix. A seat that stopped says nothing.
+fn heard(mut s: Rules, second: bool, saw: Verdict) {
+    if saw != .Pass && saw != .Changes { return }
+    if second { s.second_blocked = saw == .Changes } else { s.blocked = saw == .Changes }
+}
+
+fn seen(m: Lane, unnamed: bool, saw: Proved) -> Seen {
+    match saw {
+        .Green => .Green,
+        .NotOwed => if m.kind == .Finish && m.required || unnamed { .Unnamed } else { .NotOwed },
+        .Unproven => .Red,
+        .Halt => .Red,
+    }
+}
+
+fn ran(saw: Tested) -> Seen {
+    if saw == .Green { .Green } else { .Red }
+}
+
+/// The events the driver gives the dispatcher for one stage, and the rules' memory of what ran.
+struct Told { rules: Rules, events: Vec<Event> }
+
+fn one(rules: Rules, event: Event) -> Told {
+    Told { rules, events: [event].to_vec() }
+}
+
+fn told(m: Lane, at: Stage, tier: Tier, was: Rules, input: Input) -> Told {
+    let s = was
+    // A new build has no proof and no suite yet, and an open-findings turn sends the owed items.
+    if at == .Build {
+        s.proof = if m.hand { .NotOwed } else { .Missing }
+        s.suite = .Missing
+        s.lock = false
+        s.unnamed = false
+        if s.fixing && s.items == .Unsent { s.items = .Sent }
+        // `fixed` takes the answers before `linked` or `untested` can ask for a rework.
+        if s.fixing && s.items == .Sent && (input is .Done || input is .Rework) { s.items = .Answered }
+        s.fixing = false
+    }
+    match input {
+        .Done => {
+            if at == .Commit { s.made = true }
+            if at == .Publish { s.published = true }
+            one(s, .Passed)
+        },
+        .Rework => one(s, .Rework),
+        .Again => {
+            // The base moved under the build before its review.
+            if at == .Predict {
+                s.proof = if m.hand { .NotOwed } else { .Missing }
+                s.suite = .Missing
+                s.lock = false
+            }
+            one(s, .Again)
+        },
+        .Halt => one(s, .Failed { why: .RunnerThrew }),
+        .Proof { saw } => {
+            if m.mutant == .StaleProof && s.built > 1 { return one(s, .Passed) }
+            s.proof = seen(m, s.unnamed, saw)
+            // The driver asks at the build (`untested`); the walk asks here, where the names count.
+            let back = saw == .NotOwed && owes_test(m, s.tier) && !s.unnamed && m.mutant != .NoTest
+            one(s, match saw {
+                .Green => .Passed,
+                .NotOwed => if back { .Rework } else { .Passed },
+                .Unproven => .Rework,
+                .Halt => .Failed { why: .RunnerThrew },
+            })
+        },
+        .Suite { saw } => {
+            if m.mutant == .StaleSuite && s.built > 1 { return one(s, .Passed) }
+            s.suite = ran(saw)
+            one(s, match saw {
+                .Green => .Passed,
+                .Red => .Rework,
+                .Unmeasured => .Failed { why: .RunnerThrew },
+            })
+        },
+        .Review { saw } => {
+            heard(mut s, at == .SecondReview, saw)
+            if m.mutant == .Forwarded && saw == .Changes { return one(s, .Passed) }
+            one(s, answer(saw))
+        },
+        .Reviews { first, second, second_first } => {
+            heard(mut s, false, first)
+            heard(mut s, true, second)
+            if m.mutant == .FirstOnly {
+                if second_first { return Told { rules: s, events: [Event.Passed, answer(second)].to_vec() } }
+                return one(s, answer(first))
+            }
+            let order = if m.mutant == .LastStop { !second_first } else { second_first }
+            Told { rules: s, events: both(answer(first), answer(second), order) }
+        },
+        // As `suite_beside_review`: a review that does not pass cancels a suite still running.
+        .Beside { suite, review, review_first } => {
+            let event = answer(review)
+            let cancelled = review_first && review != .Pass
+            let half = review_half(event, review == .Spent, !cancelled && suite == .Unmeasured)
+            let tested: Event = .Passed
+            if !(cancelled && half != .Passed) && !(half is .Failed { .. }) {
+                tested = match suite {
+                    .Green => .Passed,
+                    .Red => .Rework,
+                    .Unmeasured => .Failed { why: .RunnerThrew },
+                }
+            }
+            if !cancelled { s.suite = ran(suite) }
+            heard(mut s, false, review)
+            Told { rules: s, events: beside(tested, half) }
+        },
+        .Outward { saw } => {
+            // `scan` passes a report with no measured items (`crew.outward.outcome`).
+            if saw == .Clear || saw == .Unmeasured {
+                if s.items == .Unscanned { s.items = if saw == .Clear { .Clear } else { .Unmeasured } }
+                return one(s, .Passed)
+            }
+            if saw == .Found { s.items = .Unsent }
+            if m.mutant == .Undelivered && s.turns < crew.outward.MAX_TURNS { return one(s, .Passed) }
+            // The cap ends the batch: nothing more is sent.
+            if s.turns == crew.outward.MAX_TURNS {
+                s.capped = true
+                return one(s, .Passed)
+            }
+            s.turns += 1
+            s.fixing = true
+            one(s, .Rework)
+        },
+        .Recheck { moved, spent, proved, tested } => rechecked(m, tier, s, moved, spent, proved, tested),
+    }
+}
+
+/// `recheck` and `republished`: what a publication rebase runs again, and what it lets stand. The
+/// events follow the driver and `crew.recheck.route`; what may stand is the rules' own.
+fn rechecked(m: Lane, tier: Tier, was: Rules, moved: Moved, spent: bool, proved: Proved, tested: Tested) -> Told {
+    let s = was
+    if moved == .Old { return one(s, .Failed { why: .PushFailed }) }
+    if moved == .Same { return one(s, .Passed) }
+    let holds = proved == .Green || proved == .NotOwed
+    let owes = m.gate == .Local
+    let stop: Event = .Failed { why: .RunnerThrew }
+    let bound: Event = .Failed { why: .RecheckBound }
+    let proof: Option<Seen> = .None
+    let suite: Option<Seen> = .None
+    let lock = false
+    let event: Event = .Again
+    match m.kind {
+        // A finish whose commit moved proves, reviews and runs the suite again.
+        .Finish => { if spent { event = bound } },
+        .Rebased => {
+            if m.hand {
+                if owes { suite = .Some(ran(tested)) }
+                proof = .Some(.NotOwed)
+                event = if owes && tested != .Green { stop } else { .Passed }
+            } else if moved == .Disjoint && proved != .Unproven {
+                proof = .Some(seen(m, s.unnamed, proved))
+                if holds && owes { suite = .Some(ran(tested)) }
+                event = if !holds || owes && tested != .Green { stop } else { .Passed }
+            } else if (moved == .Locks || moved == .Dirtied) && !spent && proved == .Halt {
+                // `lock_checks` proves ahead of its fast checks, and ends where the proof stops.
+                event = stop
+            } else if moved == .Locks && !spent && holds {
+                proof = .Some(seen(m, s.unnamed, proved))
+                lock = true
+            } else if spent {
+                event = bound
+            }
+        },
+        .Start => {
+            let route = crew.recheck.route(crew.recheck.Facts {
+                mechanical: tier == .Mechanical, ci: m.gate == .Ci,
+                scope: if moved == .Disjoint || moved == .Resolved { .Disjoint } else if moved == .Unmeasured { .Unmeasured } else { .Shared },
+                head_changed: true, rechecks: if spent { crew.recheck.MAX_RECHECKS } else { 0 },
+                resolved: moved == .Resolved, lock_only: moved == .Locks || moved == .Dirtied,
+            })
+            if !route.row {
+                proof = .Some(seen(m, s.unnamed, proved))
+                if proved == .Unproven {
+                    event = .Failed { why: .ProofUnproven }
+                } else if !holds {
+                    event = stop
+                } else {
+                    if route.suite && m.gate != .Unset { suite = .Some(ran(tested)) }
+                    event = if suite is .Some(_) && tested != .Green { stop } else { .Passed }
+                }
+            } else if route.review is .Skipped && proved != .Unproven {
+                if m.mutant != .NoReproof { proof = .Some(seen(m, s.unnamed, proved)) }
+                event = if holds { .Passed } else { stop }
+            } else if route.fast && proved == .Halt {
+                event = stop
+            } else if route.fast && moved == .Locks && holds {
+                proof = .Some(seen(m, s.unnamed, proved))
+                lock = true
+            } else if spent {
+                event = bound
+            }
+        },
+    }
+    // What the rules let stand from before the move: a lane's clean disjoint or lock-file recheck
+    // keeps the earlier suite (`recheck`), and a disjoint one the reviews, as a `--rebase` does
+    // (`republished`), which reads a lane finished by hand not at all.
+    let reviewed = tier == .Mechanical || m.hand || m.kind != .Finish && moved == .Disjoint && holds
+    let tree = m.kind == .Start && tier != .Mechanical && holds && (moved == .Disjoint || moved == .Locks && !spent)
+    s.proof = proof ?? .Missing
+    s.suite = suite ?? (if tree { s.suite } else { .Missing })
+    s.lock = lock
+    if !reviewed && event == .Passed {
+        s.passed = 0
+        s.second = 0
+    }
+    one(s, event)
+}
+
+impl verify.Model<World, Act> for Lane {
+    fn init(m: Self, mut out: Vec<World>) {
+        // A mechanical lane has no planner.
+        let first: Stage = if m.tier == .Mechanical || m.kind != .Start { .BaseFetch } else { .Plan }
+        let tier = started(m)
+        let real = start(if tier == .Mechanical { "mechanical" } else if tier == .Judge { "judge" } else { "build" })
+        real.at = first
+        let rules = Rules { at: first, tier, built: 0, passed: 0, second: 0, committed: 0, repaired: false, ending: .Open }
+        match m.kind {
+            .Start => out.push(World { rules, real }),
+            // A held build brings no proof and no suite, maybe open findings, and the outward report
+            // with its turns (`seeded_fixing`).
+            .Finish => {
+                let carried: Vec<(Items, u64)> = [(Items.Unscanned, 0u64)].to_vec()
+                if m.scans { for seed in [(Items.Unsent, 0u64), (.Unsent, crew.outward.MAX_TURNS), (.Answered, 1)] { carried.push(seed) } }
+                for (items, turns) in carried {
+                    for blocked in [false, true] {
+                        let held = rules
+                        held.items = items
+                        held.turns = turns
+                        held.blocked = blocked
+                        held.second_blocked = blocked && m.tier == .Judge
+                        out.push(World { rules: held, real })
+                    }
+                }
+            },
+            // A publication was committed with its proof and suite, its findings closed.
+            .Rebased => {
+                rules.built = 1
+                rules.passed = 1
+                rules.second = 1
+                rules.committed = 1
+                rules.made = true
+                rules.proof = if m.hand { .NotOwed } else { .Green }
+                rules.suite = if m.gate == .Local { .Green } else { .Missing }
+                // A finish may publish without the name its plan asks for (`untested`), and
+                // `published_build` hands the `--rebase` its empty `tests`.
+                let names: Vec<bool> = [false].to_vec()
+                if owes_test(m, tier) { names.push(true) }
+                for (items, turns) in [(Items.Clear, 0u64), (.Answered, 1), (.Unsent, crew.outward.MAX_TURNS)] {
+                    for unnamed in names {
+                        let published = rules
+                        published.items = items
+                        published.turns = turns
+                        published.capped = items == .Unsent
+                        published.unnamed = unnamed
+                        if unnamed { published.proof = .Unnamed }
+                        out.push(World { rules: published, real })
+                    }
+                }
+            },
+        }
+    }
+
+    fn actions(m: Self, w: World, mut out: Vec<Act>) {
+        if w.real.ending != .Open { return }
+        let s = w.rules
+        let at = w.real.at
+        let verdicts = [Verdict.Pass, .Changes, .Halt]
+        let ended = [Tested.Green, .Red, .Unmeasured]
+        match at {
+            .Proof => {
+                // A lock-file recheck has proved its commit, and a hand lane names no test (`proof`).
+                if s.lock || m.hand {
+                    out.push(Act { input: .Done })
+                } else if s.unnamed {
+                    out.push(Act { input: .Proof { saw: .NotOwed } })
+                } else {
+                    for saw in [Proved.Green, .NotOwed, .Unproven, .Halt] { out.push(Act { input: .Proof { saw } }) }
+                }
+            },
+            .Suite => {
+                // No suite runs on the ci gate, without one, or on a lane's lock-file recheck (`suite`).
+                if m.gate != .Local || s.lock && m.kind != .Rebased {
+                    out.push(Act { input: .Done })
+                } else if w.real.tier == .Build && m.kind != .Finish && !(m.kind == .Rebased && m.tier == .Mechanical) {
+                    for suite in ended {
+                        for review in [Verdict.Pass, .Changes, .Halt, .Spent] {
+                            for review_first in [false, true] { out.push(Act { input: .Beside { suite, review, review_first } }) }
+                        }
+                    }
+                } else {
+                    for saw in ended { out.push(Act { input: .Suite { saw } }) }
+                }
+            },
+            .Review => {
+                if w.real.tier == .Judge {
+                    for first in verdicts {
+                        for second in verdicts {
+                            for second_first in [false, true] { out.push(Act { input: .Reviews { first, second, second_first } }) }
+                        }
+                    }
+                } else {
+                    for saw in verdicts { out.push(Act { input: .Review { saw } }) }
+                }
+            },
+            .SecondReview => { for saw in verdicts { out.push(Act { input: .Review { saw } }) } },
+            // A commit ends the open-findings turns, and a mechanical lane takes none (`outward`).
+            .OutwardCheck => {
+                if s.made || w.real.tier == .Mechanical || !m.scans {
+                    out.push(Act { input: .Done })
+                } else {
+                    if s.items != .Unsent { out.push(Act { input: .Outward { saw: .Clear } }) }
+                    if s.items == .Unscanned { out.push(Act { input: .Outward { saw: .Unmeasured } }) }
+                    if s.items == .Unscanned || s.items == .Unsent { out.push(Act { input: .Outward { saw: .Found } }) }
+                    if s.items != .Unscanned && s.items != .Unsent { out.push(Act { input: .Outward { saw: .Findings } }) }
+                }
+            },
+            .Recheck => {
+                // An open PR's repair is pushed with no recheck (`recheck`).
+                if s.published {
+                    out.push(Act { input: .Done })
+                } else {
+                    let moves: Vec<Moved> = [Moved.Same, .Disjoint, .Resolved, .Locks, .Dirtied, .Shared, .Unmeasured].to_vec()
+                    if m.kind == .Rebased { moves.push(.Old) }
+                    for moved in moves {
+                        for spent in [false, true] {
+                            for proved in [Proved.Green, .NotOwed, .Unproven, .Halt] {
+                                // A lane that owes a test has one to repeat, unless it was published unnamed.
+                                if owes_test(m, w.real.tier) && s.unnamed != (proved == .NotOwed) { continue }
+                                for tested in [Tested.Green, .Red] { out.push(Act { input: .Recheck { moved, spent, proved, tested } }) }
+                            }
+                        }
+                    }
+                }
+            },
+            _ => {
+                out.push(Act { input: .Done })
+                out.push(Act { input: .Halt })
+                if may_rework(at) { out.push(Act { input: .Rework }) }
+                // Only the ci gate waits for checks that can send the lane back.
+                if again(at) is .Some(_) && at != .Recheck && (at != .Ci || m.gate == .Ci) { out.push(Act { input: .Again }) }
+                if m.kind != .Finish {
+                    let here = s
+                    here.at = at
+                    here.tier = w.real.tier
+                    for tier in raises(here) {
+                        if passes_raised(here) { out.push(Act { input: .Done, raise: .Some(tier) }) }
+                        if may_rework(at) { out.push(Act { input: .Rework, raise: .Some(tier) }) }
+                    }
+                }
+            },
+        }
+    }
+
+    fn step(m: Self, w: World, a: Act) -> Option<World> {
+        if w.real.ending != .Open { return .None }
+        let now = w.real
+        let memory = w.rules
+        if a.raise is .Some(tier) {
+            now.tier = tier
+            memory.tier = tier
+        }
+        let got = told(m, w.real.at, now.tier, memory, a.input)
+        let rules = got.rules
+        let astray = w.astray.clone()
+        for i in 0..got.events.len() {
+            // A state between two events of a pair is not one of the walk's own.
+            if m.order && i > 0 && astray.is_empty() { astray = probe(m, rules, now) }
+            let event = got.events[i]
+            let .Some(next) = crew.r#loop.step(m.rows, now, event) else {
+                if !m.order { return .None }
+                astray = "${now.at}: the dispatcher refuses $event"
+                break
+            }
+            now = next
+            if ordered(m, rules, event, .None) is .Some(followed) { rules = followed }
+        }
+        .Some(World { rules, real: now, astray, split: w.split || !joined(m, a.input, now) })
+    }
+
+    fn check(m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        let s = w.rules
+        if m.order {
+            if !w.astray.is_empty() || !probe(m, s, w.real).is_empty() { rule(mut broken, "order") }
+            if w.split { rule(mut broken, "join") }
+            if !ends(m.rows, w.real) { rule(mut broken, "ending") }
+            if (s.at == .Commit || s.at == .Publish) && (s.passed != s.built || (s.tier == .Judge && s.second != s.built)) { rule(mut broken, "commit") }
+            if s.tier == .Mechanical && (s.at == .Review || s.at == .SecondReview) { rule(mut broken, "mechanical") }
+            if m.kind == .Finish {
+                if s.ending == .Pr && (s.built == 0 || s.passed != s.built) { rule(mut broken, "ready") }
+                if s.ending == .Pr && s.committed != s.passed { rule(mut broken, "ready") }
+                if s.at == .Publish { rule(mut broken, "finish") }
+            } else if (s.at == .Publish || s.ending == .Pr) && (s.committed == 0 || s.committed != s.passed) {
+                rule(mut broken, "publish")
+            }
+        }
+        // What a commit, a publication and a finish that is ready rest on.
+        let ready = m.kind == .Finish && w.real.ending == .Pr
+        if w.real.at != .Commit && w.real.at != .Publish && !ready { return }
+        // A proof with no test to run is not owed where none has to be named (`proof`, `reprove`). A
+        // finish goes on without the name its plan asks for (`untested`), and so does a `--rebase` of
+        // what it published: `proof` and `reprove` pass when no test is named.
+        let proved = s.proof == .Green || s.proof == .NotOwed && !owes_test(m, s.tier) || s.proof == .Unnamed
+        if !proved { rule(mut broken, "proof") }
+        // With `suiteGate: ci` or no `suite` the lane runs none (`suite`).
+        if m.gate == .Local && s.suite != .Green { rule(mut broken, "suite") }
+        if s.blocked || s.second_blocked { rule(mut broken, "blocker") }
+        // The cap on open-findings turns ends a batch unsent (`outward`). A scan that was not
+        // measured has no item to send: `scan` passes it, as `crew.outward.outcome` reports none.
+        if s.items == .Unsent && !s.capped { rule(mut broken, "outward") }
+    }
+}
+
+fn rule(mut broken: Vec<verify.FailureId>, name: str) {
+    broken.push(verify.FailureId.invariant(name, .Custom(name.clone())))
+}
+
+/// Whether a pair that ended left the run where the rules say: a stop over the other result, of two
+/// reviews the one that came first, else a rebuild if either asked for one.
+fn joined(m: Lane, input: Input, got: State) -> bool {
+    // A `--rebase` commits what its reviews passed, a finish runs its suite, a lane scans outward.
+    let onward: Stage = if m.kind == .Rebased { .Commit } else if m.kind == .Finish { .Suite } else { .OutwardCheck }
+    match input {
+        .Reviews { first, second, second_first } => {
+            if first == .Halt || second == .Halt {
+                let winner: Stage = if first == .Halt && (second != .Halt || !second_first) { .Review } else { .SecondReview }
+                got.ending != .Open && got.at == winner
+            } else {
+                got.ending == .Open && got.at == (if first == .Changes || second == .Changes { Stage.Build } else { onward })
+            }
+        },
+        .Beside { suite, review, review_first } => {
+            let counts = !(review_first && review != .Pass)
+            let own = counts && suite == .Unmeasured
+            // A review that stops wins, but a spent reserve yields to a suite unmeasured by itself.
+            if review == .Halt || review == .Spent && !own {
+                got.ending != .Open && got.at == .Review
+            } else if own {
+                got.ending != .Open && got.at == .Suite
+            } else {
+                got.ending == .Open && got.at == (if counts && suite == .Red || review == .Changes { Stage.Build } else { onward })
+            }
+        },
+        _ => true,
+    }
+}
+
+/// Every state `lane` reaches.
+fn explore(lane: Lane) -> verify.Explored<World, Act, verify.Exact<Lane, World>> {
+    verify.Spec.try_explore(verify.spec(lane.clone()), verify.ExploreOptions { name: "lane" })
+}
+
+/// "" when the whole space keeps every rule. Else where the dispatcher left the order, or the rules
+/// broken and the stage, at the end of a shortest run that breaks one.
+fn disagreement(lane: Lane) -> str {
+    let found = explore(lane)
+    match found.verdict {
+        .Proved { .. } => "",
+        .Violated { witness, .. } => {
+            let .Trace { steps, root } = witness else { return "a violation with no trace" }
+            let inits: Vec<World> = []
+            verify.Model.init(lane, mut inits)
+            let w = inits[root ?? 0].clone()
+            for act in steps {
+                let .Some(next) = verify.Model.step(lane, w, act) else { return "the trace does not replay" }
+                w = next
+            }
+            let broken: Vec<verify.FailureId> = []
+            verify.Model.check(lane, w, mut broken)
+            let names: Vec<str> = []
+            for one in broken { names.push(one.op.clone()) }
+            if names.contains("order") { return if w.astray.is_empty() { probe(lane, w.rules, w.real) } else { w.astray.clone() } }
+            "${std.text.join(names, "+")} at ${w.real.at}"
+        },
+        _ => "the space was not exhausted",
+    }
+}
+
+/// Whether some state `lane` reaches satisfies `want`, so that a path cannot drop out unseen.
+fn reaches(lane: Lane, want: fn(World) -> bool) -> bool {
+    let found = explore(lane)
+    for i in 0..found.space.states_len() {
+        if found.space.get_cloned(i) is .Some(w) && want(w) { return true }
+    }
+    false
+}
+
+test "thin lane dispatcher conforms to the independent model" {
+    for gate in [Gate.Local, .Ci, .Unset] {
+        for tier in [Tier.Mechanical, .Build, .Judge] { assert disagreement(Lane { tier, rows: table(), gate }) == "" }
+        // A `--rebase` of a lane on each tier, and of one finished by hand.
+        for tier in [Tier.Mechanical, .Build, .Judge] { assert disagreement(Lane { tier, rows: republish_table(), kind: .Rebased, gate }) == "" }
+        assert disagreement(Lane { tier: .Build, rows: republish_table(), kind: .Rebased, gate, hand: true }) == ""
+        // A plan that asks for no test.
+        for tier in [Tier.Build, .Judge] {
+            assert disagreement(Lane { tier, rows: table(), gate, required: false }) == ""
+            assert disagreement(Lane { tier, rows: republish_table(), kind: .Rebased, gate, required: false }) == ""
+        }
+    }
+    // A suite beside its review is cancelled when the review ends first, and counts when it does.
+    let beside = Lane { tier: .Build, rows: table() }
+    assert reaches(beside, { w => w.real.at == .Review && w.real.ending != .Open && w.rules.suite == .Missing })
+    assert reaches(beside, { w => w.real.at == .Review && w.real.ending != .Open && w.rules.suite == .Red })
+    // The commits and publications the rules let through are reached.
+    let judge = Lane { tier: .Judge, rows: table() }
+    assert reaches(judge, { w => w.real.at == .Publish && w.rules.lock })
+    assert reaches(judge, { w => w.real.at == .Publish && w.rules.items == .Answered })
+    assert reaches(judge, { w => w.real.at == .Commit && w.rules.items == .Unmeasured })
+    assert reaches(judge, { w => w.real.at == .Commit && w.rules.capped })
+    assert reaches(Lane { tier: .Judge, rows: table(), gate: .Ci }, { w => w.real.at == .Commit && w.rules.published })
+    assert reaches(Lane { tier: .Mechanical, rows: table() }, { w => w.real.at == .Publish && w.rules.repaired })
+    let rebased = Lane { tier: .Build, rows: republish_table(), kind: .Rebased }
+    assert reaches(rebased, { w => w.real.at == .Publish && w.rules.lock })
+    assert reaches(rebased, { w => w.real.at == .Publish && w.rules.built > 1 })
+    assert reaches(rebased, { w => w.real.at == .Publish && w.rules.capped && w.rules.items == .Unsent })
+    // A finish's unnamed publication and a mechanical lane's are republished with no named test.
+    assert reaches(rebased, { w => w.real.at == .Publish && w.rules.proof == .Unnamed })
+    assert reaches(Lane { tier: .Mechanical, rows: republish_table(), kind: .Rebased }, { w => w.real.at == .Publish && w.rules.proof == .NotOwed })
+}
+
 test "a finish of a held build is reviewed before its suite and ends committed, unpublished" {
-    assert disagreement(.Build, finish_table(), true) == ""
-    let found = verify.Spec.try_explore(verify.spec(Lane { tier: .Build, rows: finish_table(), finish: true }), verify.ExploreOptions { name: "finish" })
-    assert found.space.is_exhausted()
+    for gate in [Gate.Local, .Ci, .Unset] {
+        for tier in [Tier.Build, .Judge] {
+            // The second is a finish of a mechanical lane, reviewed on either tier.
+            for scans in [true, false] { assert disagreement(Lane { tier, rows: finish_table(), kind: .Finish, gate, scans }) == "" }
+            assert disagreement(Lane { tier, rows: finish_table(), kind: .Finish, gate, required: false }) == ""
+        }
+    }
+    let finish = Lane { tier: .Judge, rows: finish_table(), kind: .Finish }
+    assert reaches(finish, { w => w.real.ending == .Pr && w.rules.capped && w.rules.items == .Unsent })
+    assert reaches(finish, { w => w.real.ending == .Pr && w.rules.items == .Answered })
+    assert reaches(finish, { w => w.real.ending == .Pr && w.rules.proof == .Unnamed })
 }
 
 test "a spent seat takes no third turn until its bound is widened once" {
@@ -286,7 +900,44 @@ test "a stage transition changed to one the rules do not allow fails the model c
     let rows = table()
     let review = find(rows, .Review)
     rows[review].rework = .Some(.Commit)
-    assert disagreement(.Build, rows).starts_with("Stage.Review on Event.Rework")
+    assert disagreement(Lane { tier: .Build, rows }).starts_with("Stage.Review on Event.Rework")
+}
+
+test "a commit or a publication without what it rests on fails the model check under its rule" {
+    assert disagreement(Lane { tier: .Judge, rows: table(), order: false }) == ""
+    // The fast checks pass straight to the prediction.
+    let unproved = table()
+    let checks = find(unproved, .FastCheck)
+    unproved[checks].next = .Some(.Predict)
+    assert disagreement(Lane { tier: .Judge, rows: unproved, order: false }) == "proof at Stage.Commit"
+    // The prediction passes straight to the review.
+    let untested = table()
+    let predict = find(untested, .Predict)
+    untested[predict].next = .Some(.Review)
+    assert disagreement(Lane { tier: .Judge, rows: untested, order: false }) == "suite at Stage.Commit"
+    // The tech-lead's changes go on to the outward check.
+    let blocked = table()
+    let second = find(blocked, .SecondReview)
+    blocked[second].rework = .Some(.OutwardCheck)
+    assert disagreement(Lane { tier: .Judge, rows: blocked, order: false }) == "blocker at Stage.Commit"
+    // The outward items go to the commit and not to the builder.
+    let unsent = table()
+    let outward = find(unsent, .OutwardCheck)
+    unsent[outward].rework = .Some(.Commit)
+    assert disagreement(Lane { tier: .Judge, rows: unsent, order: false }) == "outward at Stage.Commit"
+    // A rebuild takes the earlier proof and suite with it.
+    assert disagreement(Lane { tier: .Judge, rows: table(), mutant: .StaleProof }) == "proof at Stage.Commit"
+    assert disagreement(Lane { tier: .Judge, rows: table(), mutant: .StaleSuite }) == "suite at Stage.Commit"
+    // A moved commit is proved again before it is published.
+    assert disagreement(Lane { tier: .Judge, rows: table(), mutant: .NoReproof }) == "proof at Stage.Publish"
+    // A build that names no required test goes back.
+    assert disagreement(Lane { tier: .Judge, rows: table(), mutant: .NoTest }) == "proof at Stage.Commit"
+    // A must-fix left open, and found items never sent, with the order rules still holding.
+    assert disagreement(Lane { tier: .Build, rows: table(), gate: .Ci, mutant: .Forwarded }) == "blocker at Stage.Commit"
+    assert disagreement(Lane { tier: .Judge, rows: table(), mutant: .Undelivered }) == "outward at Stage.Commit"
+    // Two reviews join only when both have ended, and the first of two stops wins.
+    assert disagreement(Lane { tier: .Judge, rows: table(), mutant: .FirstOnly }).starts_with("join at ")
+    assert disagreement(Lane { tier: .Judge, rows: table(), mutant: .LastStop }).starts_with("join at ")
 }
 
 test "a pause is taken before any stage of an open run but the CI wait, and spends no round" {

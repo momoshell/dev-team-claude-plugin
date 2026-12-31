@@ -1,6 +1,7 @@
 /// `crew pause <lane>`: asks a running lane to stop after its current stage, as `crew/pause.mjs`
 /// does. The loop takes the request between stages. No process is signalled, and a refused request
-/// writes nothing.
+/// writes nothing. Unlike Node, which says `was not found`, a lane that is there but cannot be read is
+/// reported as `cannot be read`.
 namespace crew.pause
 
 fn refuse(lane: str, why: str) -> u8 needs { std.sys.Stdio } {
@@ -64,7 +65,12 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs,
         return 1
     }
     let source = crew.lane_source.Source.new(home, false)
-    let .Some(found) = crew.lane_source.resolve(source, lane) else { return refuse(lane, "was not found") }
+    let looked = try {
+        crew.lane_source.resolve_for_pause(source, lane)?
+    } catch {
+        crew.lane_source.Denied { path, code } => return refuse(lane, "cannot be read: $path: $code"),
+    }
+    let .Some(found) = looked else { return refuse(lane, "was not found") }
     if found.archived { return refuse(lane, "is archived") }
     let journal = crew.journal.read(found.dir)
     if journal.error is .Some(why) { return refuse(lane, "cannot be read: $why") }

@@ -232,6 +232,56 @@ pub fn resolve(s: Source, lane: str) -> Option<Found> needs { std.sys.Fs } {
     resolve_in(s, lane, .Some(crew.lane_core.dirs(s.archive)))
 }
 
+/// Why a copy of a lane that may be there could not be read.
+pub struct Denied {
+    pub path: str
+    pub code: str
+}
+
+/// What of the lane folder `dir`, or of the files `valid` reads there, cannot be read. Nothing being
+/// there, the wrong kind of thing and whatever else `valid` refuses are all `.None`.
+fn denied(lane: str, base: str, dir: str) -> Option<Denied> needs { std.sys.Fs } {
+    let at = dir.clone()
+    try {
+        if !crew.lane_core.inside(base, at)? { return .None }
+        // A folder can be statted, and its files read, without the right to list it.
+        let _ = std.sys.Fs.list(at)?
+        at = std.path.join(dir, "task/lean.json")
+        if !crew.lane_core.inside(dir, at)? { return .None }
+        let spec = std.json.Value.parse(crew.lane_core.read_lossy(at)?)?
+        if !crew.lane_core.is(spec, "id", lane) { return .None }
+        at = std.path.join(dir, "crew.json")
+        if !crew.lane_core.inside(dir, at)? { return .None }
+        let _ = crew.lane_core.read_lossy(at)?
+        .None
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        std.sys.IoError { kind: .NotDir, .. } => .None,
+        std.sys.IoError { kind: .IsDir, .. } => .None,
+        std.sys.IoError { kind, .. } => .Some(Denied { path: at.clone(), code: crew.journal.error_code(kind) }),
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// `resolve` for `crew pause`: a copy that cannot be read is reported, not passed over.
+pub fn resolve_for_pause(s: Source, lane: str) -> Option<Found> needs { std.sys.Fs } fails { Denied } {
+    if !name_like(lane, false) { return .None }
+    for copy in candidates(s, lane, crew.lane_core.dirs(s.archive), true) {
+        if denied(lane, copy.base, copy.dir) is .Some(why) { fail why }
+        if valid(lane, copy.base, copy.dir) is .Some(_) { return .Some(Found { lane: lane.clone(), dir: copy.dir.clone(), archived: copy.archived }) }
+    }
+    // `candidates` takes a folder it cannot list for an empty one, which hides the archives beside the live copy.
+    let holder = std.path.join(s.root, "dt-$lane")
+    try {
+        let _ = std.sys.Fs.list(holder)?
+        .None
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        std.sys.IoError { kind: .NotDir, .. } => .None,
+        std.sys.IoError { kind, .. } => fail Denied { path: holder.clone(), code: crew.journal.error_code(kind) },
+    }
+}
+
 /// Why a lane root could not be listed.
 pub struct Unreadable {
     pub root: str

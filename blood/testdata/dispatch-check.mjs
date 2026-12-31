@@ -746,7 +746,13 @@ async function moveGate(built, gate) {
   const ended = new Promise((done) => child.on('exit', (code, signal) => done(signal)))
   for (const until = Date.now() + 10_000; !calls().includes('updateProjectV2ItemFieldValue') && Date.now() < until;) await new Promise((done) => setTimeout(done, 20))
   // Once that `gh` is gone, only the settle is left before the next one.
-  while (spawnSync('pgrep', ['-P', String(child.pid)]).status === 0) await new Promise((done) => setTimeout(done, 20))
+  assert.ok(calls().includes('updateProjectV2ItemFieldValue'), 'the column was not written')
+  let left = 0
+  for (const until = Date.now() + 5000; left === 0 && Date.now() < until;) {
+    left = spawnSync('pgrep', ['-P', String(child.pid)]).status
+    if (left === 0) await new Promise((done) => setTimeout(done, 20))
+  }
+  assert.equal(left, 1, 'gh is not known to have ended')
   await new Promise((done) => setTimeout(done, 300))
   const [before, sent] = [calls(), Date.now()]
   child.kill('SIGTERM')

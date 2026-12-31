@@ -852,32 +852,53 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, 
     move_with_limits(event, spec, task_dir, BUDGET_MS, ADDED_CARD_SETTLE_MS)
 }
 
-/// The most bytes one write to `fd` takes whole once `poll` says it is writable: a pipe has room for
-/// 512, while a socket or terminal may take only a part of anything longer than one.
-fn whole_part(fd: i32) -> u64 needs { std.os.Libc } {
+fn is_socket(fd: i32) -> bool needs { std.os.Libc } {
     try {
         let found = std.sys.zero_stat()
         let _ = std.os.Libc.fstat(fd, mut found)?
-        let kind = std.sys.stat_mode(found) & 61440u16
-        if kind == 4096u16 || kind == 32768u16 { 512 } else { 1 }
+        (std.sys.stat_mode(found) & 61440u16) == 49152u16
     } catch {
-        std.os.Errno { .. } => 1,
+        std.os.Errno { .. } => false,
     }
 }
 
+/// Sends what the socket `raw` takes of `bytes` and returns how much that was, 0 when it has no room now.
+/// `.None` when nobody can read it.
+fn send_some(raw: i32, bytes: [u8]) -> Option<u64> needs { std.os.Libc } {
+    // Linux suppresses SIGPIPE on each send, and macOS on the socket.
+    if !std.os.linux() {
+        let _ = try std.os.Libc.setsockopt(raw, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, std.os.SockOpt { value: 1 }, 4)
+    }
+    let fd = std.os.from_raw(raw)
+    let sent: Option<u64> = try { .Some(std.os.send(fd, bytes)?) } catch {
+        std.os.Errno { code } => if code == std.os.EAGAIN { .Some(0) } else { .None },
+    }
+    // The descriptor stays open: it is only borrowed here.
+    let _ = std.os.into_raw(move fd)
+    sent
+}
+
 /// Writes `text` from byte `from`, without a SIGPIPE. Returns where it got to, or `.None` when nobody
-/// can read it. A pipe that takes no more is waited for, or with `wait` off ends the write there.
-/// Each part goes out whole or not at all, so none is written twice.
+/// can read it. Output that takes no more is waited for, or with `wait` off ends the write there.
+/// `poll` promises a pipe room for 512 bytes, so no part is written twice. A socket gets no such
+/// promise: it is left alone with `wait` off, and else goes on from what it took.
 pub fn put_from(text: str, from: u64, err: bool, wait: bool) -> Option<u64> needs { std.sys.Stdio, std.os.Libc } {
     let bytes = std.bytes.of_str(text)
     let all = bytes.view_of()
-    let size = whole_part(if err { 2i32 } else { 1i32 })
+    let fd = if err { 2i32 } else { 1i32 }
+    let socket = is_socket(fd)
+    if socket && !wait { return .Some(from) }
     let at = from
     while at < all.len() {
-        let to = if all.len() - at > size { at + size } else { all.len() }
-        let ready = std.os.poll_batch(if err { 2i32 } else { 1i32 }, std.os.POLLOUT)
+        let ready = std.os.poll_batch(fd, std.os.POLLOUT)
         let room = try { std.os.Libc.poll(mut ready, std.ffi.CNfds.from_u64(1), if wait { -1i32 } else { 0i32 })? } catch { std.os.Errno { .. } => 0i32 }
         if room == 0i32 && !wait { return .Some(at) }
+        if socket {
+            let .Some(took) = send_some(fd, all[at..all.len()]) else { return .None }
+            at += took
+            continue
+        }
+        let to = if all.len() - at > 512 { at + 512 } else { all.len() }
         try {
             if err { std.sys.Stdio.write_err_bytes_no_sigpipe(all[at..to])? } else { std.sys.Stdio.write_out_no_sigpipe(all[at..to])? }
             at = to

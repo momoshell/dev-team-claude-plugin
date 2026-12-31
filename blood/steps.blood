@@ -60,11 +60,52 @@ struct Kind {
     first_at: Option<i64>
     last_at: Option<i64>
     buckets: Tally
+    /// No lane of the period before stopped here.
+    new: bool
 }
 
 struct PathCount {
     path: str
     lanes: u64
+}
+
+enum Outcome {
+    Excluded { why: str }
+    Counted { started_at: str, steps: Summary }
+}
+
+/// One run as the report lists it.
+struct Listed {
+    lane: str
+    archived: bool
+    outcome: Outcome
+}
+
+/// A recorded stop of a counted run.
+struct Stopped {
+    lane: str
+    at: Option<i64>
+    stop: Stop
+}
+
+/// What the listed runs add up to, before it is written as text or JSON.
+struct Totals {
+    lanes: Vec<Listed>
+    stops: Vec<Stopped>
+    kinds: Vec<Kind>
+    paths: Vec<PathCount>
+    lanes_with_stops: u64
+    lanes_with_repeat_stops: u64
+    lanes_with_conflicts: u64
+    minimal: u64
+    with_pr: u64
+    by_trigger: Tally
+    builder_turns: u64
+    red_suites: u64
+    suite_runs: u64
+    red_ci: u64
+    ci_checks: u64
+    excluded: u64
 }
 
 fn tally() -> Tally {
@@ -460,13 +501,11 @@ fn js_order(a: str, b: str) -> std.Ordering {
     if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
 }
 
-/// Reads the lanes and returns what the verb prints.
-fn report(home: str, since: i64, now: i64, json: bool) -> str
-needs { std.sys.Fs, std.sys.Clock } fails { crew.lane_source.Unreadable, std.json.Bad } {
-    let lanes: Vec<str> = []
-    let stops: Vec<str> = []
-    let text = std.bytes.Bytes.new()
-    let died = std.bytes.Bytes.new()
+/// Goes over the lanes and counts them.
+fn totals(home: str, since: i64, now: i64) -> Totals
+needs { std.sys.Fs, std.sys.Clock } fails { crew.lane_source.Unreadable } {
+    let lanes: Vec<Listed> = []
+    let stops: Vec<Stopped> = []
     let kinds: Vec<Kind> = []
     let previous_kinds: Vec<str> = []
     let paths: Vec<PathCount> = []
@@ -519,37 +558,14 @@ needs { std.sys.Fs, std.sys.Clock } fails { crew.lane_source.Unreadable, std.jso
             }
             continue
         }
-        let head: Vec<str> = [field("lane", std.json.encode(found.lane.clone())), field("archived", "${found.archived}")].to_vec()
-        let name = "${found.lane}${if found.archived { " (archived)" } else { "" }}"
         if reason is .Some(why) {
-            head.push(field("reason", std.json.encode(why.clone())))
-            lanes.push(object(head))
-            text.push_str("$name | excluded: $why\n")
+            lanes.push(Listed { lane: found.lane.clone(), archived: found.archived, outcome: .Excluded { why: why.clone() } })
             excluded += 1
             continue
         }
         let lane_stops: u64 = 0
-        let lane_json = field("lane", std.json.encode(found.lane.clone()))
         for stop in stopped_verdicts(journal.rows) {
-            let time = journal_time(stop.row.clone())
-            let observation = member(stop.row, "observation")
-            let entry: Vec<str> = [
-                lane_json.clone(), field("at", time_json(time)),
-                field("reason", stop.reason.encode()), field("stage", stop.stage.encode()), field("role", stop.role.encode()),
-            ].to_vec()
-            if observation.get_view("question") is .Some(question) { entry.push(field("question", question.to_owned().encode())) }
-            if stop.reason.as_str() == .Some("run-died") {
-                let spent = "null"
-                if member(observation, "unattributedMs").as_f64() is .Some(ms) && ms >= 0.0 && ms <= 1.7976931348623157e308 {
-                    spent = if ms == 0.0 { "0" } else { member(observation, "unattributedMs").encode() }
-                }
-                entry.push(field("found_at", time_json(time)))
-                entry.push(field("unattributed_ms", spent.clone()))
-                let found_at = if time is .Some(ms) { crew.lane_core.iso_text(ms) } else { "unknown" }
-                let spent_text = if spent == "null" { "unknown" } else { "$spent ms" }
-                died.push_str("${found.lane} | run-died found at: $found_at | unattributed: $spent_text\n")
-            }
-            stops.push(object(entry))
+            let time = journal_time(stop.row)
             let group: Option<u64> = .None
             for i in 0..kinds.len() {
                 if kinds[i].key == stop.key { group = .Some(i) }
@@ -558,7 +574,7 @@ needs { std.sys.Fs, std.sys.Clock } fails { crew.lane_source.Unreadable, std.jso
                 group = .Some(kinds.len())
                 kinds.push(Kind {
                     key: stop.key.clone(), reason: stop.reason.clone(), stage: stop.stage.clone(), role: stop.role.clone(), stops: 0,
-                    lanes: [], first_at: .None, last_at: .None, buckets: tally(),
+                    lanes: [], first_at: .None, last_at: .None, buckets: tally(), new: false,
                 })
             }
             let i = group ?? 0
@@ -569,15 +585,16 @@ needs { std.sys.Fs, std.sys.Clock } fails { crew.lane_source.Unreadable, std.jso
                 if kinds[i].first_at is .None || ms < (kinds[i].first_at ?? 0) { kinds[i].first_at = .Some(ms) }
                 if kinds[i].last_at is .None || ms > (kinds[i].last_at ?? 0) { kinds[i].last_at = .Some(ms) }
             }
-            if member(observation, "checks") is .List { items } {
+            if member(member(stop.row, "observation"), "checks") is .List { items } {
                 let seen: Vec<str> = []
                 for j in 0..items.len() {
                     if crew.lane_core.text(items[j].clone(), "bucket") is .Some(bucket) && bucket != "pass" && !seen.contains(bucket.clone()) {
                         seen.push(bucket.clone())
-                        let _ = add(mut kinds[i].buckets, bucket.clone())
+                        let _ = add(mut kinds[i].buckets, bucket)
                     }
                 }
             }
+            stops.push(Stopped { lane: found.lane.clone(), at: time, stop: stop.clone() })
         }
         if lane_stops > 0 { lanes_with_stops += 1 }
         if lane_stops > 1 { lanes_with_repeat_stops += 1 }
@@ -595,28 +612,9 @@ needs { std.sys.Fs, std.sys.Clock } fails { crew.lane_source.Unreadable, std.jso
             }
         }
         let steps = summarize(journal.rows, found.spec)
-        let started = crew.lane_core.iso_text(at ?? 0)
-        let repeats: Vec<str> = []
-        let repeats_text: Vec<str> = []
         for repeat in steps.repeats {
-            repeats.push(object([field("turn", "${repeat.turn}"), field("trigger", std.json.encode(repeat.trigger.clone()))].to_vec()))
-            repeats_text.push("#${repeat.turn} ${repeat.trigger}")
-            let _ = add(mut by_trigger, repeat.trigger.clone())
+            let _ = add(mut by_trigger, repeat.trigger)
         }
-        head.push(field("started_at", std.json.encode(started.clone())))
-        head.push(field("seat_turns", tally_json(steps.seat_turns)))
-        head.push(field("suite_runs", "${steps.suite_runs}"))
-        head.push(field("red_suites", "${steps.red_suites}"))
-        head.push(field("ci_checks", "${steps.ci_checks}"))
-        head.push(field("red_ci_checks", "${steps.red_ci_checks}"))
-        head.push(field("proof_runs", "${steps.proof_runs}"))
-        head.push(field("finish_decisions", tally_json(steps.finish_decisions)))
-        head.push(field("has_pr", "${steps.has_pr}"))
-        head.push(field("minimal", "${steps.minimal}"))
-        head.push(field("repeat_builders", list(repeats)))
-        lanes.push(object(head))
-        let repeated = if repeats_text.is_empty() { "none" } else { std.text.join(repeats_text, ", ") }
-        text.push_str("$name | $started | ${if steps.has_pr { "PR recorded" } else { "no PR" }} | ${if steps.minimal { "minimal" } else { "not minimal" }} | turns: ${tally_text(steps.seat_turns)} | suites: ${steps.red_suites} red of ${steps.suite_runs} | proofs: ${steps.proof_runs} | hand decisions: ${tally_text(steps.finish_decisions)} | builder repeats: $repeated\n")
         if steps.has_pr {
             with_pr += 1
             if steps.minimal { minimal += 1 }
@@ -626,75 +624,160 @@ needs { std.sys.Fs, std.sys.Clock } fails { crew.lane_source.Unreadable, std.jso
         red_suites += steps.red_suites
         ci_checks += steps.ci_checks
         red_ci += steps.red_ci_checks
+        let started_at = crew.lane_core.iso_text(at ?? 0)
+        lanes.push(Listed { lane: found.lane.clone(), archived: found.archived, outcome: .Counted { started_at, steps } })
+    }
+    for i in 0..kinds.len() {
+        kinds[i].new = !previous_kinds.contains(kinds[i].key)
     }
     paths.sort_by { a, b => if a.lanes > b.lanes { .Less } else if a.lanes < b.lanes { .Greater } else { js_order(a.path, b.path) } }
+    Totals {
+        lanes, stops, kinds, paths, lanes_with_stops, lanes_with_repeat_stops, lanes_with_conflicts, minimal, with_pr, by_trigger,
+        builder_turns, red_suites, suite_runs, red_ci, ci_checks, excluded,
+    }
+}
+
+/// What a run that died left unattributed, as JSON, or `.None` where the row has no usable number.
+fn unattributed(row: std.json.Value) -> Option<str> {
+    let spent = member(member(row, "observation"), "unattributedMs")
+    let .Some(ms) = spent.as_f64() else { return .None }
+    if !(ms >= 0.0 && ms <= 1.7976931348623157e308) { return .None }
+    .Some(if ms == 0.0 { "0" } else { spent.encode() })
+}
+
+fn text_report(all: Totals) -> str {
+    let text = std.bytes.Bytes.new()
+    for found in all.lanes {
+        let name = "${found.lane}${if found.archived { " (archived)" } else { "" }}"
+        match found.outcome {
+            .Excluded { why } => text.push_str("$name | excluded: $why\n"),
+            .Counted { started_at, steps } => {
+                let repeats: Vec<str> = []
+                for repeat in steps.repeats {
+                    repeats.push("#${repeat.turn} ${repeat.trigger}")
+                }
+                let repeated = if repeats.is_empty() { "none" } else { std.text.join(repeats, ", ") }
+                text.push_str("$name | $started_at | ${if steps.has_pr { "PR recorded" } else { "no PR" }} | ${if steps.minimal { "minimal" } else { "not minimal" }} | turns: ${tally_text(steps.seat_turns)} | suites: ${steps.red_suites} red of ${steps.suite_runs} | proofs: ${steps.proof_runs} | hand decisions: ${tally_text(steps.finish_decisions)} | builder repeats: $repeated\n")
+            },
+        }
+    }
     let triggers: Vec<str> = []
-    let triggers_text: Vec<str> = []
     for i in 0..TRIGGERS.len() {
-        let n = count(by_trigger, TRIGGERS[i])
-        triggers.push(field(TRIGGERS[i], "$n"))
-        triggers_text.push("${TRIGGERS[i]}: $n of $builder_turns")
+        triggers.push("${TRIGGERS[i]}: ${count(all.by_trigger, TRIGGERS[i])} of ${all.builder_turns}")
     }
-    if !json {
-        text.push_str("Minimal path: $minimal of $with_pr lanes with a PR\n")
-        text.push_str("Builder repeats: ${std.text.join(triggers_text, ", ")} builder turns\n")
-        text.push_str("Red suites: $red_suites of $suite_runs suite runs\nRed CI checks: $red_ci of $ci_checks CI checks\nExcluded lanes: $excluded\n")
-        text.push_str("Stops by kind: $lanes_with_stops of ${lanes.len()} lanes stopped; $lanes_with_repeat_stops of ${lanes.len()} lanes stopped more than once\n")
-    }
-    let kinds_json: Vec<str> = []
-    for kind in kinds {
-        let new = !previous_kinds.contains(kind.key.clone())
-        let buckets_text: Vec<str> = []
+    text.push_str("Minimal path: ${all.minimal} of ${all.with_pr} lanes with a PR\n")
+    text.push_str("Builder repeats: ${std.text.join(triggers, ", ")} builder turns\n")
+    text.push_str("Red suites: ${all.red_suites} of ${all.suite_runs} suite runs\nRed CI checks: ${all.red_ci} of ${all.ci_checks} CI checks\nExcluded lanes: ${all.excluded}\n")
+    text.push_str("Stops by kind: ${all.lanes_with_stops} of ${all.lanes.len()} lanes stopped; ${all.lanes_with_repeat_stops} of ${all.lanes.len()} lanes stopped more than once\n")
+    for kind in all.kinds {
+        let buckets: Vec<str> = []
         for i in crew.show_json.order(kind.buckets.keys) {
-            buckets_text.push("${kind.buckets.keys[i]}: ${kind.buckets.counts[i]} of ${kind.stops} stops")
+            buckets.push("${kind.buckets.keys[i]}: ${kind.buckets.counts[i]} of ${kind.stops} stops")
         }
-        kinds_json.push(object([
-            field("reason", kind.reason.encode()), field("stage", kind.stage.encode()), field("role", kind.role.encode()),
-            field("stops", "${kind.stops}"), field("lanes", "${kind.lanes.len()}"), field("first_at", time_json(kind.first_at)),
-            field("last_at", time_json(kind.last_at)), field("buckets", tally_json(kind.buckets)), field("new", "$new"),
-        ].to_vec()))
-        if !json {
-            let label: Vec<str> = [
-                if kind.reason.is_null() { "unknown reason" } else { shown(kind.reason) },
-                if kind.stage.is_null() { "unknown stage" } else { shown(kind.stage) },
-            ].to_vec()
-            if !kind.role.is_null() { label.push(shown(kind.role)) }
-            let first = if kind.first_at is .Some(ms) { crew.lane_core.iso_text(ms) } else { "unknown" }
-            let last = if kind.last_at is .Some(ms) { crew.lane_core.iso_text(ms) } else { "unknown" }
-            let tail = if buckets_text.is_empty() { "" } else { " | ${std.text.join(buckets_text, ", ")}" }
-            text.push_str("${std.text.join(label, " / ")}${if new { " (new)" } else { "" }} | ${kind.stops} stops in ${kind.lanes.len()} lanes | first: $first, last: $last$tail\n")
-        }
+        let label: Vec<str> = [
+            if kind.reason.is_null() { "unknown reason" } else { shown(kind.reason) },
+            if kind.stage.is_null() { "unknown stage" } else { shown(kind.stage) },
+        ].to_vec()
+        if !kind.role.is_null() { label.push(shown(kind.role)) }
+        let first = if kind.first_at is .Some(ms) { crew.lane_core.iso_text(ms) } else { "unknown" }
+        let last = if kind.last_at is .Some(ms) { crew.lane_core.iso_text(ms) } else { "unknown" }
+        let tail = if buckets.is_empty() { "" } else { " | ${std.text.join(buckets, ", ")}" }
+        text.push_str("${std.text.join(label, " / ")}${if kind.new { " (new)" } else { "" }} | ${kind.stops} stops in ${kind.lanes.len()} lanes | first: $first, last: $last$tail\n")
     }
-    let paths_json: Vec<str> = []
-    for found in paths {
-        paths_json.push(object([field("path", std.json.encode(found.path.clone())), field("lanes", "${found.lanes}")].to_vec()))
+    for stopped in all.stops {
+        if stopped.stop.reason.as_str() != .Some("run-died") { continue }
+        let found_at = if stopped.at is .Some(ms) { crew.lane_core.iso_text(ms) } else { "unknown" }
+        let spent = if unattributed(stopped.stop.row) is .Some(ms) { "$ms ms" } else { "unknown" }
+        text.push_str("${stopped.lane} | run-died found at: $found_at | unattributed: $spent\n")
     }
-    if json {
-        let totals = object([
-            field("minimal_path", object([field("minimal", "$minimal"), field("lanes_with_pr", "$with_pr")].to_vec())),
-            field("repeat_builders", object([field("by_trigger", object(triggers)), field("builder_turns", "$builder_turns")].to_vec())),
-            field("suites", object([field("red", "$red_suites"), field("runs", "$suite_runs")].to_vec())),
-            field("ci", object([field("red", "$red_ci"), field("checks", "$ci_checks")].to_vec())),
-            field("excluded", "$excluded"),
-        ].to_vec())
-        let by_kind = object([
-            field("lanes_listed", "${lanes.len()}"), field("lanes_with_stops", "$lanes_with_stops"),
-            field("lanes_with_repeat_stops", "$lanes_with_repeat_stops"), field("kinds", list(kinds_json)),
-        ].to_vec())
-        let conflicts = object([field("lanes_with_conflicts_lists", "$lanes_with_conflicts"), field("paths", list(paths_json))].to_vec())
-        let whole = object([
-            field("lanes", list(lanes)), field("totals", totals), field("stops_by_kind", by_kind), field("stops", list(stops)),
-            field("rebase_conflict_paths", conflicts),
-        ].to_vec())
-        return "${std.json.format_pretty(whole)?}\n"
-    }
-    text.push_str(died.to_str() ?? "")
-    text.push_str("Rebase-conflict paths: $lanes_with_conflicts lanes with a conflicts list\n")
-    for i in 0..paths.len() {
+    text.push_str("Rebase-conflict paths: ${all.lanes_with_conflicts} lanes with a conflicts list\n")
+    for i in 0..all.paths.len() {
         if i == 10 { break }
-        text.push_str("${std.json.encode(paths[i].path.clone())}: ${paths[i].lanes} of $lanes_with_conflicts lanes\n")
+        text.push_str("${std.json.encode(all.paths[i].path)}: ${all.paths[i].lanes} of ${all.lanes_with_conflicts} lanes\n")
     }
     text.to_str() ?? ""
+}
+
+fn json_report(all: Totals) -> str fails { std.json.Bad } {
+    let lanes: Vec<str> = []
+    for found in all.lanes {
+        let head: Vec<str> = [field("lane", std.json.encode(found.lane)), field("archived", "${found.archived}")].to_vec()
+        match found.outcome {
+            .Excluded { why } => head.push(field("reason", std.json.encode(why))),
+            .Counted { started_at, steps } => {
+                let repeats: Vec<str> = []
+                for repeat in steps.repeats {
+                    repeats.push(object([field("turn", "${repeat.turn}"), field("trigger", std.json.encode(repeat.trigger))].to_vec()))
+                }
+                head.push(field("started_at", std.json.encode(started_at)))
+                head.push(field("seat_turns", tally_json(steps.seat_turns)))
+                head.push(field("suite_runs", "${steps.suite_runs}"))
+                head.push(field("red_suites", "${steps.red_suites}"))
+                head.push(field("ci_checks", "${steps.ci_checks}"))
+                head.push(field("red_ci_checks", "${steps.red_ci_checks}"))
+                head.push(field("proof_runs", "${steps.proof_runs}"))
+                head.push(field("finish_decisions", tally_json(steps.finish_decisions)))
+                head.push(field("has_pr", "${steps.has_pr}"))
+                head.push(field("minimal", "${steps.minimal}"))
+                head.push(field("repeat_builders", list(repeats)))
+            },
+        }
+        lanes.push(object(head))
+    }
+    let stops: Vec<str> = []
+    for stopped in all.stops {
+        let stop = stopped.stop
+        let entry: Vec<str> = [
+            field("lane", std.json.encode(stopped.lane)), field("at", time_json(stopped.at)),
+            field("reason", stop.reason.encode()), field("stage", stop.stage.encode()), field("role", stop.role.encode()),
+        ].to_vec()
+        if member(stop.row, "observation").get_view("question") is .Some(question) { entry.push(field("question", question.to_owned().encode())) }
+        if stop.reason.as_str() == .Some("run-died") {
+            entry.push(field("found_at", time_json(stopped.at)))
+            entry.push(field("unattributed_ms", unattributed(stop.row) ?? "null"))
+        }
+        stops.push(object(entry))
+    }
+    let triggers: Vec<str> = []
+    for i in 0..TRIGGERS.len() {
+        triggers.push(field(TRIGGERS[i], "${count(all.by_trigger, TRIGGERS[i])}"))
+    }
+    let kinds: Vec<str> = []
+    for kind in all.kinds {
+        kinds.push(object([
+            field("reason", kind.reason.encode()), field("stage", kind.stage.encode()), field("role", kind.role.encode()),
+            field("stops", "${kind.stops}"), field("lanes", "${kind.lanes.len()}"), field("first_at", time_json(kind.first_at)),
+            field("last_at", time_json(kind.last_at)), field("buckets", tally_json(kind.buckets)), field("new", "${kind.new}"),
+        ].to_vec()))
+    }
+    let paths: Vec<str> = []
+    for found in all.paths {
+        paths.push(object([field("path", std.json.encode(found.path)), field("lanes", "${found.lanes}")].to_vec()))
+    }
+    let totals = object([
+        field("minimal_path", object([field("minimal", "${all.minimal}"), field("lanes_with_pr", "${all.with_pr}")].to_vec())),
+        field("repeat_builders", object([field("by_trigger", object(triggers)), field("builder_turns", "${all.builder_turns}")].to_vec())),
+        field("suites", object([field("red", "${all.red_suites}"), field("runs", "${all.suite_runs}")].to_vec())),
+        field("ci", object([field("red", "${all.red_ci}"), field("checks", "${all.ci_checks}")].to_vec())),
+        field("excluded", "${all.excluded}"),
+    ].to_vec())
+    let by_kind = object([
+        field("lanes_listed", "${all.lanes.len()}"), field("lanes_with_stops", "${all.lanes_with_stops}"),
+        field("lanes_with_repeat_stops", "${all.lanes_with_repeat_stops}"), field("kinds", list(kinds)),
+    ].to_vec())
+    let conflicts = object([field("lanes_with_conflicts_lists", "${all.lanes_with_conflicts}"), field("paths", list(paths))].to_vec())
+    let whole = object([
+        field("lanes", list(lanes)), field("totals", totals), field("stops_by_kind", by_kind), field("stops", list(stops)),
+        field("rebase_conflict_paths", conflicts),
+    ].to_vec())
+    "${std.json.format_pretty(whole)?}\n"
+}
+
+/// Reads the lanes and returns what the verb prints.
+fn report(home: str, since: i64, now: i64, json: bool) -> str
+needs { std.sys.Fs, std.sys.Clock } fails { crew.lane_source.Unreadable, std.json.Bad } {
+    let found = totals(home, since, now)?
+    if json { json_report(found)? } else { text_report(found) }
 }
 
 /// Runs the verb on the lanes under `home` with `now` as the epoch milliseconds, and returns its

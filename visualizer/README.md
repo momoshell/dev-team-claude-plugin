@@ -13,6 +13,7 @@ server with `npm run viz:serve` (or pass `--port`, `--host`, `--crew-root`,
 | `DEVTEAM_VIZ_REMOTES` | Unset. Comma-separated `name=url` pairs naming other machines, such as `hall=http://127.0.0.1:4489`. |
 | `DEVTEAM_VIZ_LINK` | Unset. A shell command the server runs while it is up, such as the SSH tunnel to a remote. |
 | `DEVTEAM_VIZ_PROJECTS` | Unset. Comma-separated `owner/repo=Name:colour` entries naming and colouring projects. |
+| `DEVTEAM_VIZ_CLAUDE_TIMEOUT_MS` | `2000`. How long `crew serve` waits for `claude agents --json`, from 1 to 9000. |
 
 The server reads no lane itself. It starts `crew serve`, the binary built from
 `blood/`, and asks it for task journals and seat sessions; `blood/README.md`
@@ -23,8 +24,10 @@ cannot serve. Build the binary with `blood build crew.main -o <path>` in
 While it is missing, ends or answers unreadably, the routes that need it answer
 503 with the reason, `/api/health` adds `crew_unavailable`, the board drops its
 local rows, and the server starts it again after a growing wait.
-`/api/skill-library` is the exception: it still answers 200 with the skills, and
-gives the outage in `map_error`. The board does not list lanes known only to the old
+Two routes still answer 200. `/api/skill-library` returns the skills and gives the
+outage in `map_error`. `/api/board-inbox` gives it in each machine's `problems`,
+and shows no machine's inbox items, since this machine's binary reads the
+remotes' replies too. The board does not list lanes known only to the old
 ledger. A value the server cannot read is `null` with a reason. Archiving an
 open journal or detecting a dead process does not establish the end time.
 
@@ -95,7 +98,7 @@ loopback host (`127.x.x.x`, `[::1]` or `localhost`). A malformed entry or a
 repeated name stops the server with exit 2 and names the entry.
 
 Federation only reads. The server sends a configured remote GETs for the lane
-list, journals, seat sessions and journal events. It follows no redirect and
+list, journals, seat sessions, journal events and its inbox. It follows no redirect and
 does not follow a remote's own remotes. Writes and the agent and skill pages
 stay local. Read routes have no authentication, so anyone who can reach a
 forwarded port can read that machine's lanes.
@@ -109,6 +112,15 @@ The route answers only a request with the federation header,
 a loopback peer and a loopback `Host`, so a forwarded port exposes it and a
 non-loopback bind does not.
 
+The Tasks page shows above the lanes what `crew inbox` lists as waiting Claude
+sessions and suggested CI checks, for this machine and each remote, through
+`/api/board-inbox`. An item snoozed with `crew inbox snooze` on the viewing
+machine is left out. A machine or source that cannot be read is named with its
+reason. The page only shows: snoozing, accepting and dismissing stay in the
+terminal. The route answers only a loopback peer with a loopback `Host`, so a
+forwarded port exposes it, including the items of that machine's own remotes,
+and a non-loopback bind does not.
+
 A remote that refuses, does not answer in full within 10 seconds, returns
 something unreadable or reports another API `schema` shows as unavailable with
 the reason and no lane count. The board lists local lanes first and adds each
@@ -120,7 +132,8 @@ Registered routes: `/api/sessions`, `/api/journal`,
 `/api/seat-sessions`, `/api/plugin-write-mode`, `/api/agent-library`,
 `/api/agent-library/save`, `/api/skill-library`,
 `/api/skill-library/save`, `/api/skill-rules`,
-`/api/agents/propose`, `/api/health`, `/api/stream` and `/api/inbox`.
+`/api/agents/propose`, `/api/health`, `/api/stream`, `/api/inbox` and
+`/api/board-inbox`.
 
 The board shows required CI checks from the lane journal, not from GitHub.
 `/api/stream` relays the binary's notices for live and archived lane journals,

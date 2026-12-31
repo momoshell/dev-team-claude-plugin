@@ -2,7 +2,7 @@
   import { onMount, tick } from 'svelte'
   import { ListTodo, Bot, BookOpen, Workflow, RefreshCw } from 'lucide-svelte'
   import { summarizeBaseCi } from './lib/base-ci-summary.js'
-  import { getHealth, getSessions } from './lib/api.js'
+  import { getBoardInbox, getHealth, getSessions } from './lib/api.js'
   import { sessionsFeedState } from './lib/activity.js'
   import { attentionBreakdown, leanStatus, taskBoard, leanTitle } from './lib/fleet.js'
   import { leanHttpUrl } from './lib/lean.js'
@@ -14,6 +14,7 @@
   import SkillsPage from './lib/SkillsPage.svelte'
   import LeanRunDetail from './lib/LeanRunDetail.svelte'
   import Dropdown from './lib/Dropdown.svelte'
+  import MachineBadge from './lib/MachineBadge.svelte'
 
   const THEME_OPTIONS = [{ value:'ink', label:'Dark' }, { value:'paper', label:'Light' }, { value:'os', label:'System' }]
 
@@ -28,6 +29,13 @@
   let runs = $derived(remoteFeeds.length ? [...localRuns, ...remoteFeeds.flatMap((feed) => feed.rows)] : localRuns)
   let feedDegraded = $state(false)
   let feedSources = $state(null)
+  // One entry per machine, this one first: its waiting sessions, suggested checks and what was unread.
+  // `null` is an inbox still being read for the first time, not an empty one.
+  let inbox = $state(null)
+  let inboxShown = $derived(inbox?.some(({ sessions, checks, problems }) => sessions.length || checks.length || problems.length))
+  let inboxReading = false
+  let inboxAgain = false
+  const inboxAbort = new AbortController()
   let error = $state('')
   let staleServer = $state(false)
   let taskFocus = $state(null)
@@ -84,6 +92,22 @@
     if (again) void readPeer(name)
   }
 
+  // Read beside the lanes, so a slow machine or `claude` never holds them back. One read at a time; a
+  // request made meanwhile reads once more.
+  async function readInbox() {
+    if (inboxReading) { inboxAgain = true; return }
+    inboxReading = true
+    let machines
+    try {
+      // Longer than the server's own deadlines for a peer and the binary together.
+      machines = (await getBoardInbox({ signal: AbortSignal.any([inboxAbort.signal, AbortSignal.timeout(30000)]) })).machines
+    } catch (err) { machines = [{ name: '.local', sessions: [], checks: [], problems: [{ source: 'inbox', project: null, reason: err.message || 'inbox request failed' }] }] }
+    if (unmounted) return
+    inbox = machines
+    inboxReading = false
+    if (inboxAgain) { inboxAgain = false; void readInbox() }
+  }
+
   // The same for a peer's binary, and only its rows.
   function losePeer(name, reason) {
     peerOutages.set(name, (peerOutages.get(name) ?? 0) + 1)
@@ -111,6 +135,7 @@
     refreshInFlight = true
     const generation = ++refreshGeneration
     refreshing = true
+    void readInbox()
     const options = { signal: AbortSignal.timeout(15000) }
     const health = getHealth(options).catch(() => null).then((result) => {
       if (generation !== refreshGeneration) return
@@ -155,6 +180,8 @@
       // An outage is shown even with automatic reads paused.
       let event = null
       try { event = JSON.parse(message.data) } catch {}
+      // A binary lost, or a peer's back, changes what the inbox can read, paused or not.
+      if (event?.type === 'outage' || (event?.type === 'recovered' && event.machine)) void readInbox()
       if (event?.type === 'outage') {
         if (event.machine) losePeer(event.machine, event.reason)
         else loseLocal(`crew binary unavailable: ${event.reason}`)
@@ -173,7 +200,7 @@
         if (autoRefresh || error.startsWith('crew binary unavailable')) void refreshLoop.refresh()
       })
     }
-    return () => { unmounted = true; refreshGeneration += 1; stream?.close(); refreshLoop.stop() }
+    return () => { unmounted = true; refreshGeneration += 1; inboxAbort.abort(); stream?.close(); refreshLoop.stop() }
   })
 
   function navigate(next) { location.hash = formatHash(next) }
@@ -258,6 +285,27 @@
     {#if attentionRows.length}
       <div class="attention-notice"><div><strong>{attentionSummary.total} runs to review</strong><p>{attentionSummary.text} · unarchived history</p></div><button onclick={focusActivity}>Review tasks →</button></div>
     {/if}
+    {#if !inbox}
+      <p role="status">Reading the inbox…</p>
+    {:else if inboxShown}
+      <section class="inbox" aria-labelledby="inbox-heading">
+        <h2 id="inbox-heading">Inbox</h2>
+        <ul>
+          {#each inbox as { name, sessions, checks, problems }}
+            {#snippet machine()}{#if inbox.length > 1}<MachineBadge machine={name === '.local' ? null : name} />{/if}{/snippet}
+            {#each sessions as { id, what, state, need }}
+              <li>{@render machine()} <strong>{what}</strong> · {state}{need ? ` · ${need}` : ''} · id {id}</li>
+            {/each}
+            {#each checks as { what, failed, time, command, on, accept }}
+              <li>{@render machine()} <strong>{what}</strong> · {failed} · {time} · {command}<br />{on}: <code>{accept}</code></li>
+            {/each}
+            {#each problems as { source, project, reason }}
+              <li class="unread">{@render machine()} Unread: {source}{project ? ` ${project}` : ''}: {reason}</li>
+            {/each}
+          {/each}
+        </ul>
+      </section>
+    {/if}
     {#if !lastRead && !error}<p role="status">Loading task history…</p>{:else}<TaskList {runs} remotes={remoteFeeds} localCount={feedSources?.lean.runs ?? null} nowMs={lastRead} onopen={openRun} focus={taskFocus} />{/if}
   </main>
 {/if}
@@ -271,7 +319,7 @@
 nav { display:flex; flex-direction:column; gap:.25rem; }.nav-label { font-size:.7rem; color:var(--muted); padding:0 .7rem .6rem; }.nav-label:not(:first-child) { margin-top:1.5rem; } nav button { display:flex; align-items:center; gap:.7rem; border:0; border-radius:var(--radius-sm); padding:.65rem .7rem; background:transparent; color:var(--muted); cursor:pointer; text-align:start; font-size:.85rem; }nav button.active { color:var(--accent); background:var(--accent-surface); box-shadow:inset 3px 0 var(--accent); font-weight:650; }
 .sidebar-footer { margin-top:auto; display:grid; gap:.65rem; padding:.6rem; }.sidebar-footer small { color:var(--muted); font-size:.7rem; }.connection { font-size:.75rem; }.connection.degraded { color:var(--status-fail); }.theme { display:flex; align-items:center; justify-content:space-between; gap:.5rem; font-size:.75rem; color:var(--muted); }.refresh { display:flex; align-items:center; gap:.5rem; border:1px solid var(--line); border-radius:var(--radius-sm); padding:.4rem .65rem; background:var(--panel); cursor:pointer; font-size:.75rem; }.refresh:disabled { opacity:.6; cursor:wait; }
 .workspace { margin-inline-start:13.5rem; min-width:0; }.page { width:min(1440px,100%); margin:auto; padding:2.5rem clamp(1rem,3vw,3rem) 4rem; }.page-heading { display:flex; align-items:end; justify-content:space-between; gap:1rem; margin-bottom:2rem; }.page-heading h1 { margin:.2rem 0 .5rem; font-size:1.65rem; font-weight:600; letter-spacing:-.03em; }.page-heading p { margin:0; color:var(--muted); font-size:.85rem; line-height:1.5; max-width:65ch; }.page-heading .eyebrow { display:none; }.updated { font-size:.7rem; color:var(--muted); }
-.base-ci { margin-bottom:1.25rem; font-size:.85rem; overflow-wrap:anywhere; }.base-ci h2 { font-size:1rem; }.base-ci ul { margin:.5rem 0 0; padding-inline-start:1.3rem; }
+.base-ci,.inbox { margin-bottom:1.25rem; font-size:.85rem; overflow-wrap:anywhere; }.base-ci h2,.inbox h2 { font-size:1rem; }.base-ci ul,.inbox ul { margin:.5rem 0 0; padding-inline-start:1.3rem; }.inbox li + li { margin-top:.4rem; }.inbox .unread { color:var(--status-fail); }
 .attention-notice { display:flex; align-items:center; justify-content:space-between; gap:1rem; flex-wrap:wrap; padding:1rem 1.2rem; margin-bottom:1.25rem; border:1px solid var(--line); border-radius:var(--radius); background:var(--panel); }.attention-notice strong { font-size:.85rem; font-weight:500; }.attention-notice p { margin:.35rem 0 0; color:var(--muted); font-size:.75rem; }.attention-notice button { border:1px solid var(--line); border-radius:var(--radius-sm); background:var(--panel); padding:.4rem .65rem; font-size:.8rem; cursor:pointer; }
 .error-banner { margin:1rem; border:1px solid var(--status-fail); color:var(--status-fail); border-radius:var(--radius); padding:1rem; font-size:.85rem; overflow-wrap:anywhere; }.empty-state { margin:4rem auto; max-width:34rem; text-align:center; }.empty-state p { color:var(--muted); }.empty-state button { padding:.5rem .8rem; border:1px solid var(--line); border-radius:var(--radius-sm); background:var(--panel); cursor:pointer; }
 .skip-link { position:fixed; inset-block-start:.5rem; inset-inline-start:.5rem; z-index:100; padding:.6rem; background:var(--panel); color:var(--text); transform:translateY(-200%); }.skip-link:focus { transform:none; }

@@ -15,6 +15,10 @@ const LARGE: u64 = 1048576
 const BACKLOG: u64 = 67108864
 /// The backlog once the writer has gone: nobody waits for room.
 const GONE: u64 = 18446744073709551615
+/// How long an inbox read gives `claude` unless `DEVTEAM_VIZ_CLAUDE_TIMEOUT_MS` says otherwise.
+const CLAUDE_TIMEOUT_MS: u64 = 2000
+/// The longest it may say: the server gives a request 12 seconds, and a peer's `/api/inbox` 10.
+const CLAUDE_TIMEOUT_MAX_MS: u64 = 9000
 
 struct Ask {
     id: std.json.Value
@@ -204,7 +208,16 @@ fn agent_answer(params: std.json.Value) -> std.json.Value {
     std.json.ObjectBuilder.finish(move out)
 }
 
-/// The answer to one request that reads lanes. `subscribe` and `localInbox` are answered elsewhere.
+fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000
+}
+
+/// The board's view of the peer reply the server read.
+fn peer_inbox_answer(home: Option<str>, params: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } {
+    crew.inbox.board_peer(home, word(params, "name"), crew.lane_core.safe_uint(params, "status") ?? 0, word(params, "body"), now_ms())
+}
+
+/// The answer to one request that reads lanes. `subscribe` and the inbox requests are answered elsewhere.
 pub fn answer(mut board: crew.lane_view.Board, id: std.json.Value, method: str, params: std.json.Value) -> str
 needs { std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo } {
     match method {
@@ -275,7 +288,7 @@ fn write_loop(out: std.sync.Channel<str>, backlog: view std.sync.Mutex<u64>) nee
 
 /// A worker on a queue of lane reads; several share a queue, so a slow answer holds only one of them.
 /// `memo` carries the liveness probes from one listing to the next, whichever worker makes it.
-fn read_loop(root: str, archive: str, memo: view std.sync.Mutex<crew.lane_view.Kept>, backlog: view std.sync.Mutex<u64>, asks: std.sync.Channel<str>, out: std.sync.Channel<str>)
+fn read_loop(root: str, archive: str, home: Option<str>, memo: view std.sync.Mutex<crew.lane_view.Kept>, backlog: view std.sync.Mutex<u64>, asks: std.sync.Channel<str>, out: std.sync.Channel<str>)
 needs { std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo } {
     let board = crew.lane_view.Board.new(root, archive)
     while queued(asks) is .Some(line) {
@@ -283,7 +296,7 @@ needs { std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo } {
             .Ok((id, method, params)) => {
                 let listing = method == "listRuns"
                 if listing { memo.with({ mut kept: crew.lane_view.Kept => board.recall(kept) }) }
-                let answered = answer(mut board, id, method, params)
+                let answered = if method == "boardPeerInbox" { result(id, peer_inbox_answer(home, params)) } else { answer(mut board, id, method, params) }
                 if listing { memo.with({ mut kept: crew.lane_view.Kept => kept = board.merged(kept) }) }
                 post_answer(out, backlog, answered)
             },
@@ -305,12 +318,12 @@ fn reaped(pid: u32) -> bool needs { std.sys.ProcSys } {
 
 /// Claude's sessions, unless the program an earlier read gave up on is still running; then nothing is
 /// started. Returns the pid of a program this read gave up on.
-fn one_claude(held: Option<u32>, env: Vec<str>) -> (crew.inbox_claude.Sessions, Option<u32>)
+fn one_claude(held: Option<u32>, env: Vec<str>, timeout_ms: u64) -> (crew.inbox_claude.Sessions, Option<u32>)
 needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
     if held is .Some(pid) && !reaped(pid) {
         return (crew.inbox_claude.Sessions { rows: [], error: .Some("an earlier claude agents --json has not exited") }, held)
     }
-    let (sessions, child) = crew.inbox_claude.read_owned(env, 2000, 1048576)
+    let (sessions, child) = crew.inbox_claude.read_owned(env, timeout_ms, 1048576)
     match move child {
         .Some(running) => (sessions, crew.inbox_claude.leave(move running)),
         .None => (sessions, .None),
@@ -335,11 +348,11 @@ fn next_inbox(asks: std.sync.Channel<str>, mut held: Option<u32>) -> Option<str>
 }
 
 /// Reads this machine's inbox once for every request that is waiting or arrives while `claude` runs.
-fn inbox_loop(root: str, env: Vec<str>, backlog: view std.sync.Mutex<u64>, asks: std.sync.Channel<str>, out: std.sync.Channel<str>)
+fn inbox_loop(root: str, home: Option<str>, env: Vec<str>, timeout_ms: u64, backlog: view std.sync.Mutex<u64>, asks: std.sync.Channel<str>, out: std.sync.Channel<str>)
 needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, crew.run_pid.ProbeIo } {
     let held: Option<u32> = .None
     while next_inbox(asks, mut held) is .Some(first) {
-        let (sessions, next) = one_claude(held, env)
+        let (sessions, next) = one_claude(held, env, timeout_ms)
         held = next
         let waiting: Vec<str> = [first.clone()].to_vec()
         loop {
@@ -348,10 +361,18 @@ needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, crew.run_pi
                 .Err(_) => break,
             }
         }
-        let body = crew.inbox.local_peer(root, sessions)
+        // A peer and the board are shown the same sample; each view is built only when asked for.
+        let peers: Option<std.json.Value> = .None
+        let board: Option<std.json.Value> = .None
         for line in waiting {
             match ask_of(line) {
-                .Ok((id, _, _)) => post_answer(out, backlog, result(id, body)),
+                .Ok((id, method, _)) => {
+                    let own = method == "boardLocalInbox"
+                    if own && board is .None { board = .Some(crew.inbox.board_local(root, home, sessions, now_ms())) }
+                    if !own && peers is .None { peers = .Some(crew.inbox.local_peer(root, sessions)) }
+                    let body = if own { board ?? .Null } else { peers ?? .Null }
+                    post_answer(out, backlog, result(id, body))
+                },
                 .Err(refused) => post(out, refused),
             }
         }
@@ -527,7 +548,7 @@ fn route(board: std.sync.Channel<str>, detail: std.sync.Channel<str>, inbox: std
         .Ok((id, method, _)) => {
             if method == "subscribe" {
                 admit(watched, id, out, line)
-            } else if method == "localInbox" {
+            } else if method == "localInbox" || method == "boardLocalInbox" {
                 admit(inbox, id, out, line)
             } else if method == "listRuns" {
                 admit(board, id, out, line)
@@ -575,6 +596,15 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys
     for (key, value) in std.sys.Env.vars() {
         vars.push("$key=$value")
     }
+    let home = crew.lane_core.home()
+    let timeout_ms = CLAUDE_TIMEOUT_MS
+    if std.sys.Env.var("DEVTEAM_VIZ_CLAUDE_TIMEOUT_MS") is .Some(text) && text != "" {
+        if crew.inbox.timeout_of(text) is .Some(value) && value <= CLAUDE_TIMEOUT_MAX_MS {
+            timeout_ms = value
+        } else {
+            std.sys.Stdio.eprintln("crew serve: DEVTEAM_VIZ_CLAUDE_TIMEOUT_MS must be an integer from 1 to $CLAUDE_TIMEOUT_MAX_MS; using $CLAUDE_TIMEOUT_MS")
+        }
+    }
     let out = std.sync.Channel.new(REPLIES)
     let board = std.sync.Channel.new(ASKS)
     let detail = std.sync.Channel.new(ASKS)
@@ -587,12 +617,12 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys
         scope {
             let readers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
             for _ in 0..LISTERS {
-                readers.push(fork { provide { crew.run_pid.ProbeIo.Held(vars.clone()) } { read_loop(root, archive, memo, backlog, board, out) } })
+                readers.push(fork { provide { crew.run_pid.ProbeIo.Held(vars.clone()) } { read_loop(root, archive, home, memo, backlog, board, out) } })
             }
             for _ in 0..DETAILERS {
-                readers.push(fork { provide { crew.run_pid.ProbeIo.Held(vars.clone()) } { read_loop(root, archive, memo, backlog, detail, out) } })
+                readers.push(fork { provide { crew.run_pid.ProbeIo.Held(vars.clone()) } { read_loop(root, archive, home, memo, backlog, detail, out) } })
             }
-            let inboxes = fork { provide { crew.run_pid.ProbeIo.Held(vars.clone()) } { inbox_loop(root, vars.clone(), backlog, inbox, out) } }
+            let inboxes = fork { provide { crew.run_pid.ProbeIo.Held(vars.clone()) } { inbox_loop(root, home, vars.clone(), timeout_ms, backlog, inbox, out) } }
             let requests = fork {
                 take_requests(board, detail, inbox, watched, out)
                 std.sync.Channel.close(board)

@@ -110,6 +110,14 @@ const isInboxRow = (row) => record({ ...each(INBOX_TEXT_FIELDS.join(' '), nil(te
 const isInbox = (result) => record({ sources: list(isSource), rows: list(isInboxRow) })(result) && result.sources.length === 2
   && Object.keys(INBOX_TYPES).every((name) => result.sources.some((source) => source.source === name))
 
+// One machine of the board's inbox section.
+const isBoardMachine = record({
+  name: text,
+  sessions: list(record({ ...each('id what state', text), need: nil(text) })),
+  checks: list(record(each('id what failed time command on accept', text))),
+  problems: list(record({ ...each('source reason', text), project: nil(text) })),
+})
+
 const SHAPES = {
   listRuns: isRunList,
   identify: record({ lean: flag, lane: maybe(record({ lane: text, dir: text, archived: flag })), error: maybe(text) }),
@@ -118,6 +126,8 @@ const SHAPES = {
   seatSessions: (result) => (result.status === 200 ? isSeats(result) : text(result.error)
     && (result.status === 404 ? isEmpty(result.sessions) : result.status === 400 && maybe(isEmpty)(result.sessions))),
   localInbox: isInbox,
+  boardLocalInbox: isBoardMachine,
+  boardPeerInbox: isBoardMachine,
   validateSkillMap: record({ valid: flag }),
   parseAgent: record({ fields: isObject, defects: list(text) }),
   subscribe: record({ subscribed: flag }),

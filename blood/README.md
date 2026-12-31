@@ -127,6 +127,8 @@ out of order. A refusal about a lane or a map is a `result`, so it is not mistak
 | `journal` | `repo_slug`, `task_slug`, `adw_id` | `{dir, verified, rows, skipped_malformed, skipped_line_numbers, degraded, stage_evidence?, error?}` |
 | `seatSessions` | `repo_slug`, `task_slug`, `adw_id`, `role` | `{status, role?, sessions, absent?, errors?, error?, source?}`; `status` is the HTTP status |
 | `localInbox` | none | `{sources, rows, ci_learning?}`: this machine's part of a version 1 inbox reply |
+| `boardLocalInbox` | none | `{name, sessions, checks, problems}`: this machine in the board's inbox section, without what `crew inbox snooze` hides |
+| `boardPeerInbox` | `name`, `status` and `body` of a peer's `/api/inbox` reply, as the server read it | the same for that peer; it reads neither the peer nor `claude` |
 | `validateSkillMap` | `map`, `root`, `requireSkillFiles` | `{valid}` |
 | `parseAgent` | `text` of an agent definition | `{fields, defects}` |
 | `subscribe` | `enabled` | `{subscribed}`, sent once the watches have been tried |
@@ -137,7 +139,9 @@ and what changed meanwhile is sent when it takes. A root folder that is replaced
 
 Lane reads are answered by a fixed set of workers, two for `listRuns` and four for the others, so one slow
 answer does not hold up the next. Each queue holds 64 requests; one more is answered with the error `too many
-requests are waiting`. Inbox requests that arrive while `claude` is being read share that read.
+requests are waiting`. `localInbox` and `boardLocalInbox` requests that arrive while `claude` is being read
+share that read. It gives `claude` 2 seconds, or `DEVTEAM_VIZ_CLAUDE_TIMEOUT_MS` milliseconds, from 1 to 9000,
+which stays under the server's 12 seconds for a request and 10 for a peer's `/api/inbox`.
 Answers of 1 MiB or more wait while 64 MiB of them are unwritten; none is cut.
 
 The server refuses a request with no answer after 12 seconds, that request alone, and drops its late answer.

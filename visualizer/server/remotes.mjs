@@ -2,7 +2,7 @@
 // to the loopback origins in DEVTEAM_VIZ_REMOTES. No caller supplies a destination, no client header or body is
 // forwarded, no proxy is used and no redirect is followed.
 import { LANE } from './crew-values.mjs'
-import { LOCAL_ONLY_HEADER, outbound, parseRemotes, read } from './peer-read.mjs'
+import { LOCAL_ONLY_HEADER, MAX_INBOX_BYTES, outbound, parseRemotes, read } from './peer-read.mjs'
 
 export { LOCAL_ONLY_HEADER, parseRemotes }
 
@@ -41,6 +41,20 @@ export async function remoteDetail(remote, path, query, listKey, { schema, ...op
   if (body.error) body.error = label(body.error)
   if (Array.isArray(body.errors)) body.errors = body.errors.map((item) => ({ ...item, error: label(item?.error) }))
   return { status, body }
+}
+
+// A machine the board's inbox section could not read: the reason, never an empty inbox.
+export const unreadInbox = (name, reason) => ({ name, sessions: [], checks: [], problems: [{ source: 'inbox', project: null, reason }] })
+
+// A peer's `/api/inbox` reply, as `crew inbox` reads it, shown by the binary. The machine's name is the
+// configured one, never one the peer sent.
+export async function remoteInbox(remote, crew, { timeoutMs, live }) {
+  const { error, status, value } = await read(remote, '/api/inbox', { timeoutMs, live, maxBytes: MAX_INBOX_BYTES })
+  if (error) return unreadInbox(remote.name, error)
+  try {
+    // The reply travels as text, so one the binary cannot parse is this machine's problem and not a broken request.
+    return await crew.call('boardPeerInbox', { name: remote.name, status, body: JSON.stringify(value) })
+  } catch (err) { return unreadInbox(remote.name, `this machine could not read its reply: ${err.message}`) }
 }
 
 // A journal notice, or the peer's own crew binary going or coming back. Comments and anything else yield null.

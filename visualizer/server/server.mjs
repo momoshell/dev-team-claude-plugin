@@ -13,7 +13,7 @@ import { AGENT_ROLES, HEX_OID, projectSlug } from './crew-values.mjs'
 import { createAgentLibrary } from './agent-library.mjs'
 import { createSkillLibrary } from './skill-library.mjs'
 import { MAX_INBOX_BYTES, parseRemotes, LOCAL_ONLY_HEADER } from './peer-read.mjs'
-import { relayJournals, remoteDetail, remoteSessions } from './remotes.mjs'
+import { relayJournals, remoteDetail, remoteInbox, remoteSessions, unreadInbox } from './remotes.mjs'
 
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -87,6 +87,7 @@ export const ROUTE_PARAMS = Object.freeze({
   '/api/health': [],
   '/api/stream': [],
   '/api/inbox': [],
+  '/api/board-inbox': [],
 })
 
 function refuseUnknownParams(url) {
@@ -591,6 +592,17 @@ function requestHandler(config, { crew, stream, writeMode, loaded_commit, agentT
       const refusal = loopbackGuard(req, 'inbox')
       if (refusal) return json(res, refusal.status, { schema, error: refusal.error })
       return json(res, 200, peerReply({ schema, inbox: INBOX_VERSION, ...await crew.call('localInbox') }))
+    },
+    // The page's inbox section: this machine and each configured peer, read side by side. Only this machine
+    // may ask, and nothing here snoozes, accepts or dismisses.
+    async '/api/board-inbox'(req, res) {
+      const refusal = loopbackGuard(req, 'inbox')
+      if (refusal) return json(res, refusal.status, { schema, error: refusal.error })
+      const machines = await Promise.all([
+        crew.call('boardLocalInbox').catch((err) => unreadInbox('.local', err.message)),
+        ...(localOnly(req) ? [] : remotes).map((remote) => remoteInbox(remote, crew, remoteRead)),
+      ])
+      return json(res, 200, { schema, machines })
     },
     '/api/plugin-write-mode': (_req, res) => json(res, 200, { schema, ...writeMode, notice: writeMode.writable ? null : PLUGIN_WRITE_NOTICE }),
     '/api/skill-library': async (_req, res) => json(res, 200, { schema, ...await skillLibrary.read() }),

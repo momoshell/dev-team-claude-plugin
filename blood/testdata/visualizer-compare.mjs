@@ -74,13 +74,15 @@ const POSTS = [
   ['/api/agents/propose', () => ({ role: 'nobody', field: 'model', value: 'other' })],
   ['/api/agents/propose', () => ({ role: 'builder' })],
 ]
+// Routes this checkout adds, which a base server answers with 404: there is nothing to compare.
+const ADDED = ['/api/board-inbox']
 const CLOCKS = new Set(['duration_ms', 'elapsed_ms'])
 // Each server reports its own checkout's commit; that commit reads as HEAD, anything else as itself.
 const COMMITS = new Set(['loaded_commit', 'current_commit'])
 
 async function answers(checkout) {
   const { startServer, ROUTE_PARAMS } = await import(pathToFileURL(join(checkout, 'visualizer/server/server.mjs')))
-  const missed = Object.keys(ROUTE_PARAMS).filter((route) => !ROUTES.some((entry) => [entry].flat()[0].split('?')[0] === route))
+  const missed = Object.keys(ROUTE_PARAMS).filter((route) => !ADDED.includes(route) && !ROUTES.some((entry) => [entry].flat()[0].split('?')[0] === route))
   assert.deepEqual(missed, [], 'a route is not compared')
   // Both serve one copy of the skills and agents, so a path in an answer is the same.
   const { server } = startServer({ port: 0, host: '127.0.0.1', crewRoot, leanArchiveRoot: archiveRoot, home: scratch, checkout: scratch, skillRoot: scratch, pluginRoot: scratch, env: { PATH: '', HOME: scratch, DEVTEAM_CREW_BIN: process.env.DEVTEAM_CREW_BIN, DEVTEAM_VIZ_REMOTES: `hall=http://127.0.0.1:${peer.address().port}` } })

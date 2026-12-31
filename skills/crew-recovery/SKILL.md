@@ -551,6 +551,10 @@ are not checked.
   the build that preceded the last review before publication. It does not show
   reused passes or their findings, and warns that the reported findings may
   have been fixed by hand. `--discard` prints no open points.
+  With the Blood binary, closeout and discard may end with
+  `order: warning: <rule> (journal row N)` or `order: not checked: <reason>`.
+  Both are advice and the lane is already closed. `N` counts the rows of the
+  archived lane's journal; report the line to the operator.
   Report the remaining items to the operator. Check each against main, and file
   only those that still apply and that the operator asks you to file.
 

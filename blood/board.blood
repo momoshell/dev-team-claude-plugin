@@ -879,8 +879,8 @@ fn file_type(fd: i32) -> u16 needs { std.os.Libc } {
 }
 
 /// Sends what the socket `raw` takes of `bytes` and returns how much that was, 0 when it has no room now.
-/// `.None` when nobody can read it.
-fn send_some(raw: i32, bytes: [u8]) -> Option<u64> needs { std.os.Libc } {
+/// `.None` when nobody can read it. With `linger` it waits a little where `poll` cannot.
+fn send_some(raw: i32, bytes: [u8], linger: bool) -> Option<u64> needs { std.os.Libc } {
     // Linux suppresses SIGPIPE on each send, and macOS on the socket.
     if !std.os.linux() {
         let _ = try std.os.Libc.setsockopt(raw, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, std.os.SockOpt { value: 1 }, 4)
@@ -891,8 +891,10 @@ fn send_some(raw: i32, bytes: [u8]) -> Option<u64> needs { std.os.Libc } {
             "EAGAIN" => .Some(0),
             // A macOS datagram socket whose reader is behind. `poll` calls it writable, so wait a little here.
             "ENOBUFS" => {
-                let none = std.os.poll_batch(raw, 0)
-                let _ = try std.os.Libc.poll(mut none, std.ffi.CNfds.from_u64(0), 10)
+                if linger {
+                    let none = std.os.poll_batch(raw, 0)
+                    let _ = try std.os.Libc.poll(mut none, std.ffi.CNfds.from_u64(0), 10)
+                }
                 .Some(0)
             },
             _ => .None,
@@ -922,7 +924,7 @@ pub fn put_from(text: str, from: u64, err: bool, wait: bool) -> Option<u64> need
         if room == 0i32 && !wait { return .Some(at) }
         let to = if all.len() - at > size { at + size } else { all.len() }
         if socket {
-            let .Some(took) = send_some(fd, all[at..to]) else { return .None }
+            let .Some(took) = send_some(fd, all[at..to], true) else { return .None }
             at += took
             continue
         }
@@ -937,6 +939,31 @@ pub fn put_from(text: str, from: u64, err: bool, wait: bool) -> Option<u64> need
         }
     }
     .Some(at)
+}
+
+/// Writes what standard output takes of `text` at once, without a wait or a SIGPIPE, and drops the rest.
+pub fn put_now(text: str) needs { std.sys.Stdio, std.os.Libc } {
+    if file_type(1i32) != 49152u16 {
+        let _ = put_from(text, 0, false, false)
+        return
+    }
+    // A socket is nonblocking for this write alone.
+    let bytes = std.bytes.of_str(text)
+    let all = bytes.view_of()
+    try {
+        let flags = std.os.Libc.fcntl(1i32, std.os.F_GETFL, 0i32)?
+        std.os.fcntl_nonblocking(1i32, true)?
+        let at: u64 = 0
+        while at < all.len() {
+            let .Some(took) = send_some(1i32, all[at..all.len()], false) else { break }
+            if took == 0 { break }
+            at += took
+        }
+        std.os.fcntl_nonblocking(1i32, (flags & std.os.O_NONBLOCK) != 0i32)?
+    } catch {
+        // The text is advice: a descriptor that takes no flags gets none of it.
+        std.os.Errno { .. } => return,
+    }
 }
 
 /// Prints `said`, which reports what a verb has already done, and makes the lane's move. A reader who

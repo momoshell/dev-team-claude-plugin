@@ -2061,11 +2061,11 @@ fn conflict_builder(row: std.json.Value) -> bool {
     crew.lane_core.is(row, "stage", "conflict") && flag(row, "conflictFollowUp") && event(row, "envelope") && crew.lane_core.is(row, "role", "builder")
 }
 
-fn builder_row(row: std.json.Value) -> bool {
+pub fn builder_row(row: std.json.Value) -> bool {
     conflict_builder(row) || (build_stage(row) && event(row, "envelope") && crew.lane_core.is(row, "role", "builder"))
 }
 
-fn done_builder(row: std.json.Value) -> bool {
+pub fn done_builder(row: std.json.Value) -> bool {
     crew.lane_core.is(member(row, "parsed"), "status", "done") && crew.published_points.valid_builder(row)
 }
 

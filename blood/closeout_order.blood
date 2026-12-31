@@ -1,0 +1,174 @@
+/// Whether a lane's journal shows a step skipped before a commit, as `crew closeout` says it. It reads
+/// what it is given and decides nothing. Node has no such check.
+namespace crew.closeout_order
+
+@derive(Copy)
+/// What one review seat has said.
+struct Seat {
+    /// A pass since the last builder return that was done.
+    passed: bool = false
+    /// Its latest verdict has a must-fix and it has not passed since.
+    blocking: bool = false
+}
+
+fn member(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(found) { found.to_owned() } else { .Null }
+}
+
+fn event(row: std.json.Value, name: str) -> bool {
+    crew.lane_core.is(row, "event", name)
+}
+
+/// A row after which only a `crew finish` pass works on the lane. A paused run goes on as itself.
+fn run_over(row: std.json.Value) -> bool {
+    event(row, "finish-ready") || (event(row, "verdict")
+        && (crew.lane_core.is(row, "status", "done") || (crew.lane_core.is(row, "status", "stopped") && !crew.lane_core.is(row, "reason", "paused"))))
+}
+
+fn has_must_fix(row: std.json.Value) -> bool {
+    for finding in crew.seat_value.items(member(row, "findings")) {
+        if crew.lane_core.is(finding, "severity", "must-fix") { return true }
+    }
+    false
+}
+
+/// Whether the lane or finish spec resolves a tech lead at `tier`: the run's roster entry for that tier decides,
+/// and without one the judge tier alone seats a tech lead.
+fn seats_tech(spec: std.json.Value, tier: str) -> bool {
+    let roster = member(spec, "roster")
+    let snapshot = member(roster, "snapshot")
+    let overrides = if snapshot.is_object() { snapshot } else { member(roster, "overrides") }
+    let tiers = member(member(overrides, "tech-lead"), "tiers")
+    if tiers.get_view(tier) is .Some(entry) { !entry.to_owned().is_null() } else { tier == "judge" }
+}
+
+/// The `order:` lines for the journal `rows` of the lane with the spec `spec`: one for each rule broken
+/// at a `commit` row, then one when something could not be settled. `finish` is `task/finish.json`, or
+/// null. A journal row is numbered from one.
+pub fn report(rows: Vec<std.json.Value>, spec: std.json.Value, finish: std.json.Value) -> Vec<str> {
+    // `finish.json` is the last launch's: it speaks for a commit only when no launch came after it.
+    // `ended` is a run's end that no stage has started since: a launch refused before any stage ends again.
+    let ended: Option<u64> = .None
+    let launched: Option<u64> = .None
+    for i in 0..rows.len() {
+        if run_over(rows[i]) {
+            if ended is .Some(at) { launched = .Some(at) }
+            ended = .Some(i)
+        }
+        if event(rows[i], "stage-start") && ended is .Some(at) {
+            launched = .Some(at)
+            ended = .None
+        }
+    }
+    let lines: Vec<str> = []
+    let unchecked: Option<str> = .None
+    let tier = crew.lane_core.text(spec, "tier") ?? ""
+    let needs_suite = !member(spec, "suite").is_null() && !crew.lane_core.is(spec, "suiteGate", "ci")
+    let reviewer = Seat {}
+    let tech = Seat {}
+    let proof: Option<bool> = .None
+    let suite: Option<bool> = .None
+    let built = false
+    let finishing = false
+    let committed = false
+    let published = false
+    // A builder return marked done that no `commit` row has followed, and a green publish of the lane's own.
+    let uncommitted = false
+    let opened = false
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        let number = i + 1
+        if run_over(row) { finishing = true }
+        if event(row, "stage-end") && crew.lane_core.is(row, "stage", "publish") && crew.lane_core.is(member(row, "outcome"), "status", "green") { opened = true }
+        if event(row, "pr") {
+            published = true
+            // `crew record-pr` writes the operator's row, over work the lane itself may not have published.
+            if uncommitted || (crew.lane_core.is(row, "stage", "operator") && !opened) {
+                unchecked = .Some(unchecked ?? "the pull request at journal row $number may hold work no commit row records")
+            }
+        }
+        if event(row, "tier-raised") { tier = crew.lane_core.text(row, "to") ?? tier }
+        // A conflict's first return is not marked as a follow-up, and it too reopens what was checked.
+        let conflicted = crew.lane_core.is(row, "stage", "conflict") && event(row, "envelope") && crew.lane_core.is(row, "role", "builder")
+        if (conflicted || crew.finish.builder_row(row)) && crew.finish.done_builder(row) {
+            built = true
+            uncommitted = true
+            reviewer.passed = false
+            tech.passed = false
+            proof = .None
+            suite = .None
+        }
+        let reviewed = event(row, "verdict") && crew.lane_core.is(row, "status", "reviewed")
+        let reused = event(row, "review-reused") && crew.lane_core.is(row, "verdict", "pass")
+        if reviewed || reused {
+            let second = crew.lane_core.is(row, "role", "tech-lead")
+            let seat = if second { tech } else { reviewer }
+            let pass = crew.lane_core.is(row, "verdict", "pass")
+            seat.passed = seat.passed || pass
+            seat.blocking = !pass && has_must_fix(row)
+            if second { tech = seat } else { reviewer = seat }
+        }
+        // A recheck that reads again reopens the passes, and the suite unless it skips it.
+        if event(row, "recheck-scope") && !crew.lane_core.is(row, "review", "skipped") {
+            reviewer.passed = false
+            tech.passed = false
+            if !crew.lane_core.is(row, "suite", "skipped") { suite = .None }
+        }
+        if event(row, "check") {
+            let green = crew.lane_core.is(member(row, "result"), "status", "green")
+            if crew.lane_core.is(row, "check", "proof") { proof = .Some(green) }
+            if crew.lane_core.is(row, "check", "suite") { suite = .Some(green) }
+        }
+        if !event(row, "commit") { continue }
+        committed = true
+        uncommitted = false
+        if !spec.is_object() {
+            unchecked = .Some(unchecked ?? "the lane spec is missing")
+            continue
+        }
+        let last = finishing && (launched ?? 0) < i && !member(finish, "finish").is_null()
+        let pass_spec = member(finish, "finish")
+        let planning = last && !member(pass_spec, "planning").is_null()
+        let held = last && !planning && member(pass_spec, "republish").is_null()
+        // `.None` where the journal and the spec do not say whether the review is owed.
+        let reviewer_owed: Option<bool> = if tier.is_empty() { .None }
+            else if tier != "mechanical" { .Some(true) }
+            else if !finishing { .Some(false) }
+            else if last { .Some(!planning) }
+            else { .None }
+        let tech_owed: Option<bool> = if held { .Some(seats_tech(finish, tier)) }
+            else if tier.is_empty() || (finishing && !last && (tier == "judge" || seats_tech(spec, tier))) { .None }
+            else { .Some(tier == "judge") }
+        let broken: Vec<str> = []
+        let unsettled = false
+        if built {
+            if !reviewer.passed {
+                if reviewer_owed == .Some(true) { broken.push("commit without a reviewer pass") }
+                if reviewer_owed is .None { unsettled = true }
+            }
+            if !tech.passed {
+                if tech_owed == .Some(true) { broken.push("commit without a tech-lead pass") }
+                if tech_owed is .None { unsettled = true }
+            }
+        }
+        if reviewer.blocking { broken.push("commit with an open reviewer must-fix") }
+        // In a finish pass with no tech lead the reviewer's pass answers the tech lead's points.
+        if tech.blocking && !(finishing && tech_owed != .Some(true) && reviewer.passed) {
+            broken.push("commit with an open tech-lead must-fix")
+        }
+        if built {
+            if proof == .Some(false) { broken.push("commit with a proof that was not green") }
+            if needs_suite && suite != .Some(true) { broken.push("commit without a green suite") }
+        }
+        for rule in broken { lines.push("order: warning: $rule (journal row $number)") }
+        if !built { unchecked = .Some(unchecked ?? "no builder return marked done precedes the commit at journal row $number") }
+        if unsettled { unchecked = .Some(unchecked ?? "the lane's specs do not say which reviews the commit at journal row $number owed") }
+        // A later commit owes its own: a held finish reopens these after a moved commit and writes no row saying so.
+        reviewer.passed = false
+        tech.passed = false
+        suite = .None
+    }
+    if !committed && published { unchecked = .Some("the journal has a pull request and no commit row") }
+    if unchecked is .Some(why) { lines.push("order: not checked: $why") }
+    lines
+}

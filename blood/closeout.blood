@@ -39,6 +39,8 @@ struct Held {
     lines: Vec<str> = []
     /// The archived task directory of a lane closed out with its PR merged.
     merged_task: str = ""
+    /// What the journal shows was skipped. It is advice, written after everything else and never waited for.
+    order: Vec<str> = []
 }
 
 fn Held.say(mut held: Held, line: str) { held.lines.push(line.clone()) }
@@ -1187,6 +1189,8 @@ fails { crew.run_died.Refused } {
         let group = if seat.pgid is .Some(pgid) { " pgid ${if seat.shown.is_empty() { "$pgid" } else { seat.shown.clone() }}" } else { "" }
         held.say("seat ${seat.role}$group: not proven stopped")
     }
+    let finish = crew.lane_source.lane_json(std.path.join(archived, base_name(dir)), "task/finish.json")
+    held.order = crew.closeout_order.report(rows, spec_value, finish ?? std.json.Value.Null)
     if !discard {
         if points is .Some(found_points) {
             let repo = if !verified.history.is_empty() { verified.history.clone() } else { verified.repo.clone() }
@@ -1224,6 +1228,9 @@ needs { crew.run_pid.ProbeIo, crew.run_died.WriteIo, std.os.Libc, std.sys.Env, s
     let task = held.merged_task.clone()
     let whole = if task.is_empty() { crew.board.put_from(said, 0, false, true).is_some() }
         else { crew.board.report_move(said, "closeout", "done", crew.board.lane_spec(task) ?? std.json.Value.Null, task) }
+    let order = ""
+    for line in held.order { order.push("$line\n") }
+    if !order.is_empty() { crew.board.put_now(order) }
     if !whole && trouble.is_empty() { trouble = "the lane is closed, but its output could not be written" }
     if trouble.is_empty() { return 0 }
     let _ = complain("crew closeout: $trouble")

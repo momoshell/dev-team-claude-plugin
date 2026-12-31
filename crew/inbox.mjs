@@ -11,7 +11,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { suggestions } from './ci-learning.mjs'
 import { PROOF_SCRATCH, UNSAFE_SCRIPT_CHAR, isObject, sleepSync } from './lane-core.mjs'
-import { inboxReader, printable } from './lanes.mjs'
+import { inboxReader, isTooBig, printable, sizeHintLine } from './lanes.mjs'
 import { MAX_INBOX_BYTES, parseRemotes, remoteInbox } from './peer-read.mjs'
 import { claimPidFile } from './run-died.mjs'
 import { probeAlive } from './run-pid.mjs'
@@ -57,7 +57,13 @@ const rowFields = (row) => ({
   pause_requested: row.pause_requested === true,
   ambiguous: row.ambiguous === true,
   unreadable_rows: Number.isSafeInteger(row.unreadable_rows) ? row.unreadable_rows : 0,
+  // Absent from most rows and from older peers. Only a running or stopped lane over the limit keeps it.
+  ...(row.type === 'lane' && (row.group === 'running_lanes' || row.state === 'stopped') && isTooBig(row.first_review_must_fixes)
+    ? { first_review_must_fixes: row.first_review_must_fixes } : {}),
 })
+
+// What a default listing shows until it is snoozed: what needs the operator, and a running lane with a size hint.
+const attention = (row) => row?.group === 'needs_you' || (row?.group === 'running_lanes' && row.first_review_must_fixes !== undefined)
 
 function laneEntry(run) {
   const lane = run.task_slug, pr = text(run.pr?.url), question = text(run.stop_question), summary = text(run.stop_summary)
@@ -80,7 +86,10 @@ function laneEntry(run) {
   return {
     type: 'lane', key: `lane:${lane}`, group, name: lane, state, need, pr, question, summary, reason: run.reason,
     pause_requested: run.pause_requested, unreadable_rows: run.journal_skipped_malformed,
-    signature: hash([state, run.reason, question, summary, pr, run.journal_error, run.inbox.generation]),
+    first_review_must_fixes: run.first_review_must_fixes,
+    // A running lane's state and last row move all the time: only a new stop or PR ends its snooze.
+    signature: hash(group === 'running_lanes' ? [group, pr, run.inbox.generation[0], run.inbox.stopped_line]
+      : [state, run.reason, question, summary, pr, run.journal_error, run.inbox.generation]),
   }
 }
 
@@ -197,7 +206,7 @@ export async function collectLocal({ root, alive, readSessions }) {
   // Sessions first: a lane directory exists before its seats do.
   const claude = await readSessions()
   let runs = null, laneError = null
-  try { runs = inboxReader({ root, alive }).live() } catch (error) { laneError = printable(error?.message || String(error)) }
+  try { runs = inboxReader({ root, alive, includeSizeHint: true }).live() } catch (error) { laneError = printable(error?.message || String(error)) }
   const sessions = sessionEntries(claude, runs)
   // Beside the version 1 `sources` and `rows`, so a peer of either age reads the other's.
   let learned
@@ -336,7 +345,7 @@ function applySnoozes(items, before, d) {
     const entry = store.snoozes[item.id]
     if (entry.signature !== item.signature) {
       if (sameEntry(before[item.id], entry)) stale.push([item.id, entry])
-    } else if (item.group === 'needs_you' && now < entry.until) item.snoozed_until = new Date(entry.until).toISOString()
+    } else if (attention(item) && now < entry.until) item.snoozed_until = new Date(entry.until).toISOString()
   }
   if (!stale.length) return null
   return updateSnoozes(d, (snoozes) => {
@@ -364,7 +373,7 @@ function snapshot(machines, d, { all, configError, before }) {
   else if (counts.needs_you !== null) counts.needs_you += learned.length
   counts.snoozed = storeError || sources.some((source) => !source.readable) ? null : items.filter((item) => item.snoozed_until).length
   sources.push({ machine: LOCAL, source: 'snoozes', readable: !storeError, reason: storeError, counts: {} })
-  const listed = all ? items : items.filter((item) => item.group === 'needs_you' && !item.snoozed_until)
+  const listed = all ? items : items.filter((item) => attention(item) && !item.snoozed_until)
   return {
     items: listed.sort((a, b) => GROUPS.indexOf(a.group) - GROUPS.indexOf(b.group)).map(({ signature, ...item }) => item),
     counts, sources,
@@ -380,6 +389,8 @@ function shortNeed(need) {
 function itemLine(item) {
   const state = `${item.state}${item.reason && item.state !== 'running' ? ` (${item.reason})` : ''}${item.pause_requested ? ' (pause requested)' : ''}`
   return [item.machine, `${item.kind} ${item.name}${item.directory ? ` in ${item.directory}` : ''}`, state, shortNeed(item.need), item.pr,
+    // Its own field, so a long need cannot cut it off.
+    item.first_review_must_fixes ? sizeHintLine(item.first_review_must_fixes) : null,
     item.unreadable_rows > 0 ? `journal has ${item.unreadable_rows} unreadable rows` : null,
     item.snoozed_until ? `snoozed until ${item.snoozed_until}` : null, `id ${item.id}`].filter(Boolean).join(' | ')
 }
@@ -421,7 +432,7 @@ async function snooze(d, id, duration, { remotes, configError, timeoutMs }) {
   const matches = read.rows.filter((entry) => entry.key === key)
   if (matches.some((entry) => entry.ambiguous)) return refuse(`${id} may name more than one session; not snoozing it`)
   const [row] = matches
-  if (row?.group !== 'needs_you') {
+  if (!attention(row)) {
     const unread = read.sources.find((source) => ROW_TYPE[source.source] === key.split(':')[0] && !source.readable)
     return refuse(unread && !row ? `cannot read ${machine} ${unread.source}: ${unread.reason}` : `no item ${id} needs you now`)
   }

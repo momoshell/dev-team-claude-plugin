@@ -84,7 +84,7 @@ const at = ${JSON.stringify(join(root, 'gh.json'))}
 const state = JSON.parse(fs.readFileSync(at))
 fs.appendFileSync(at + '.calls', JSON.stringify(args) + '\\n')
 if (process.env.GIT_DIR) fs.appendFileSync(at + '.redirected', process.env.GIT_DIR)
-const pr = { number: 4, url: 'https://github.com/o/r/pull/4', state: 'OPEN', headRefName: 'lane9', baseRefName: 'main', isCrossRepository: false }
+const pr = { number: 4, url: 'https://github.com/o/r/pull/4', state: 'OPEN', headRefName: 'lane9', baseRefName: 'main', isCrossRepository: false, ...(args[args.indexOf('--json') + 1].split(',').includes('body') ? { body: '' } : {}) }
 const body = () => args[args.indexOf('--body') + 1]
 // Board moves, on the gate-only worlds that ask: one open issue whose card reads back where it was put.
 if (args[0] === 'api' && args[1] === '--hostname' && state.board) {
@@ -150,6 +150,14 @@ function finish(w, runtime, args, more = {}, input = 'from stdin\n') {
   return { status: out.status, stdout: normalise(w, out.stdout), stderr: normalise(w, out.stderr) }
 }
 
+// Pending issue 3053: who owns a pull request in the `pr` row, and the text its `gh pr list` also asks for.
+const withoutForm = (files) => {
+  const out = { ...files }, journal = 'W/home/.crew/dt-lane9/lane9/task/journal.jsonl'
+  out[journal] = out[journal]?.replace(/^(\{"event":"pr",.*),"owned":true,"legacyTitle":"(?:[^"\\]|\\.)*"(?:,"formShown":true)?\}$/gm, '$1}')
+  if (out.gh) out.gh = out.gh.replace(/^(\["pr","list",.*,isCrossRepository),body"\]$/gm, '$1"]')
+  return out
+}
+
 let at = 0
 // Each step is [args, expected status, pattern of the output]; both worlds take them in order.
 function compare(name, options, steps) {
@@ -170,7 +178,7 @@ function compare(name, options, steps) {
         for (let waited = 0; !existsSync(join(w.home, 'ran')) && waited < 5000; waited += 20) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
       }
     }
-    assert.deepEqual(written(blood), written(node), `${name}: files`)
+    assert.deepEqual(written(blood), withoutForm(written(node)), `${name}: files`)
   }
 }
 

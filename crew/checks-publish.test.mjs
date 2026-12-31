@@ -426,11 +426,11 @@ test('rebaseBranch never credits a cleanup whose abort or restoration probe fail
 
 const SHA = 'a'.repeat(40)
 const OTHER_SHA = 'b'.repeat(40)
-const prRecord = (number, extra = {}) => ({ number, url: `https://github.com/o/r/pull/${number}`, state: 'OPEN', headRefName: 'lane', baseRefName: 'main', isCrossRepository: false, ...extra })
+const prRecord = (number, extra = {}) => ({ number, url: `https://github.com/o/r/pull/${number}`, state: 'OPEN', headRefName: 'lane', baseRefName: 'main', isCrossRepository: false, body: 'by hand', ...extra })
 const publishSpec = { cwd: process.cwd(), branch: 'lane', base: 'main', title: 'feat: publish', body: 'Fixes #91; issue #92 stays open.', closes: [91], refs: [92] }
 
 // A scripted git remote and gh. `push` and `create` say whether the effect lands and what the command reports; `list` and `lsRemote` override a readback by call number.
-function fakeRemote({ remote = OTHER_SHA, prs = [], push = 'lands', create = 'lands', edit = 'lands', view, list, lsRemote, head = SHA, branch = 'lane' } = {}) {
+function fakeRemote({ remote = OTHER_SHA, prs = [], push = 'lands', create = 'lands', edit = 'lands', view, list, lsRemote, api, head = SHA, branch = 'lane' } = {}) {
   const calls = []
   const state = { remote, prs: prs.map((pr) => ({ ...pr })), listed: 0, lsed: 0 }
   const run = async (spec) => {
@@ -446,9 +446,10 @@ function fakeRemote({ remote = OTHER_SHA, prs = [], push = 'lands', create = 'la
       }
       if (args[0] === 'ls-remote') return lsRemote?.(++state.lsed, state) ?? FAKE_OK(state.remote === '' ? '' : `${state.remote}\trefs/heads/lane\n`)
     }
+    if (command === 'gh' && args[0] === 'api' && api) return api(args)
     if (command === 'gh' && args[1] === 'list') return list?.(++state.listed, state) ?? FAKE_OK(JSON.stringify(state.prs))
     if (command === 'gh' && args[1] === 'create') {
-      if (create.startsWith('lands')) state.prs.push(prRecord(18, { body: args[args.indexOf('--body') + 1] }))
+      if (create.startsWith('lands')) state.prs.push(prRecord(18, { body: args[args.indexOf('--body') + 1], title: args[args.indexOf('--title') + 1] }))
       return create.endsWith('fails') ? FAKE_BAD : FAKE_OK('https://github.com/o/r/pull/18\n')
     }
     if (command === 'gh' && args[1] === 'edit') {
@@ -456,6 +457,7 @@ function fakeRemote({ remote = OTHER_SHA, prs = [], push = 'lands', create = 'la
       assert.ok(pr)
       if (typeof edit === 'function') return edit(spec, pr)
       if (edit === 'lands') pr.body = args[args.indexOf('--body') + 1]
+      if (edit === 'lands' && args.includes('--title')) pr.title = args[args.indexOf('--title') + 1]
       return FAKE_OK()
     }
     if (command === 'gh' && args[1] === 'view') {
@@ -492,6 +494,103 @@ test('RP2: reuse refuses failed or unconfirmed body updates', async () => {
     assert.equal(f.count('gh', 'edit'), 1, name)
     assert.equal(f.count('gh', 'create'), 0, name)
   }
+})
+
+test('a pull request form is written only where crew can prove it opened the PR and can hold the report', async () => {
+  const prForm = { lane: 'lane', title: 'Form title', text: 'f'.repeat(1_000) }
+  const spec = { ...publishSpec, body: 'r'.repeat(65_000), prForm }
+  const edits = (f) => f.calls.filter(({ args }) => args[1] === 'edit').map(({ args }) => args.at(-1))
+  const posts = (f) => f.calls.filter(({ args }) => args.includes('--method'))
+
+  // A create that did not come back green lists someone else's PR: no edit, no comment.
+  const theirs = fakeRemote({ create: 'drops-fails', list: (n, state) => {
+    if (n === 1) return
+    state.prs = [prRecord(18, { body: 'by hand' })]
+  } })
+  const uncertain = await openPullRequest({ ...spec, body: 'report' }, { run: theirs.run })
+  assert.deepEqual([uncertain.status, uncertain.owned, edits(theirs).length, posts(theirs).length], ['green', undefined, 0, 0])
+
+  // A body that was not listed is unknown, not unstamped, with or without the template.
+  for (const input of [spec, publishSpec]) {
+    const unread = fakeRemote({ prs: [prRecord(17, { body: undefined })] })
+    assert.equal(reasonOf(await openPullRequest(input, { run: unread.run })), 'pr-unmeasured')
+    assert.equal(edits(unread).length + unread.count('git', 'push'), 0)
+  }
+
+  const stamp = '<!-- crew:pr-form lane -->', otherStamp = '<!-- crew:pr-form other -->'
+  const publish = async (input, { earlier = false, body = stamp, comments = [], ...options } = {}) => {
+    const f = fakeRemote({ prs: earlier ? [prRecord(17, { body, title: 'Form title' })] : [], remote: earlier ? SHA : OTHER_SHA, api: (args) => {
+      if (!args.includes('--method')) return FAKE_OK(JSON.stringify([comments]))
+      const text = args.at(-1).slice('body='.length)
+      if (args.includes('POST')) comments.push({ id: 1, body: text })
+      else comments.find(({ id }) => args.at(-3).endsWith(`/${id}`)).body = text
+      return FAKE_OK()
+    }, ...options })
+    const result = await openPullRequest(input, { run: f.run })
+    return { f, result, comments, pr: f.state.prs[0] }
+  }
+  const unusable = () => [{ id: 'x', body: '<!-- crew:lane-report lane -->\nold' }]
+
+  // Too long together: the report body first, then the comment, then the form and its title in one edit.
+  for (const earlier of [false, true]) {
+    const { result, pr, comments } = await publish(spec, { earlier })
+    assert.deepEqual([result.status, result.owned, pr.title, pr.body], ['green', true, prForm.title, `${prForm.text}\n\n${stamp}`])
+    assert.ok(comments[0].body.includes(spec.body))
+
+    // A failed comment leaves the report under today's title.
+    const failed = await publish(spec, { earlier, comments: unusable() })
+    assert.deepEqual([failed.result.status, failed.pr.title, posts(failed.f).length], ['green', publishSpec.title, 0])
+    assert.ok([...failed.pr.body].length <= 65_536 && failed.pr.body.includes(spec.body) && failed.pr.body.includes(`the report comment could not be confirmed. ${stamp}`))
+  }
+
+  // The last edit is the only write of a split form, so a failed or dropped one is not green.
+  for (const edit of [() => FAKE_BAD, () => FAKE_OK()]) {
+    const { result, pr } = await publish(spec, { edit })
+    assert.deepEqual([reasonOf(result), pr.title], ['pr-unmeasured', publishSpec.title])
+    assert.ok(pr.body.includes(spec.body) && !pr.body.includes(prForm.text))
+  }
+
+  // A form GitHub cannot hold leaves today's title and the line.
+  const long = await publish({ ...spec, body: 'report', prForm: { ...prForm, text: 'f'.repeat(65_600) } }, { earlier: true })
+  assert.deepEqual([long.result.status, long.pr.title], ['green', publishSpec.title])
+  assert.ok(long.pr.body.startsWith('report') && long.pr.body.includes(`too long for GitHub. ${stamp}`))
+
+  // With the template gone, an earlier form's stamp still brings today's title back.
+  const today = { ...publishSpec, body: 'report' }
+  const gone = await publish(today, { earlier: true })
+  assert.deepEqual([gone.result.status, gone.result.owned, gone.pr.title, gone.pr.body.startsWith('report')], ['green', true, publishSpec.title, true])
+  assert.ok(!Object.hasOwn(gone.result.pr, 'body'))
+
+  // Another lane's stamp proves nothing: today's one body edit, with no title and no comment call.
+  const foreign = await publish(today, { earlier: true, body: otherStamp })
+  assert.deepEqual([foreign.result.status, foreign.result.owned, foreign.pr.title], ['green', undefined, 'Form title'])
+  assert.deepEqual(foreign.f.calls.filter(({ command, args }) => command === 'gh' && !['list', 'view'].includes(args[1])).map(({ args }) => args),
+    [['pr', 'edit', '17', '--body', foreign.pr.body]])
+
+  // A quoted stamp of another lane does not hide this lane's own, and only this lane's comment is edited.
+  const marked = (lane) => `<!-- crew:lane-report ${lane} -->\nold`
+  const quoted = await publish(today, { earlier: true, body: `${otherStamp}\n${stamp}`, comments: [{ id: 1, body: marked('other') }, { id: 2, body: marked('lane') }] })
+  assert.deepEqual([quoted.result.owned, quoted.pr.title], [true, publishSpec.title])
+  assert.deepEqual(quoted.comments.map(({ body }) => body), [marked('other'), `<!-- crew:lane-report lane -->\n${quoted.pr.body}`])
+
+  // An earlier PR of this lane that shows up only after the create fails is written like a reused one.
+  const raced = { create: 'drops-fails', list: (n, state) => {
+    if (n === 2) state.prs = [prRecord(17, { body: stamp, title: 'Form title' })]
+  } }
+  for (const fallback of [{ lane: 'lane', problem: 'Crew did not use it.' }, undefined]) {
+    const { result, pr, comments } = await publish({ ...today, prForm: fallback }, { ...raced, comments: [{ id: 2, body: marked('lane') }] })
+    assert.deepEqual([result.status, result.owned, result.reused, result.formShown, pr.title], ['green', true, true, true, publishSpec.title])
+    const report = 'report\n\nCloses: #91\nRefs: #92'
+    assert.ok(pr.body.startsWith(report))
+    assert.deepEqual(comments, [{ id: 2, body: `<!-- crew:lane-report lane -->\n${report}` }])
+  }
+  assert.equal(reasonOf((await publish(today, { ...raced, edit: () => FAKE_BAD })).result), 'pr-unmeasured')
+
+  // These fit in characters, but not together in the bytes one argument can hold.
+  const wide = await publish({ ...spec, body: '界'.repeat(30_000), prForm: { ...prForm, text: '界'.repeat(15_000) } })
+  assert.equal(wide.result.status, 'green')
+  assert.ok(wide.f.calls.every(({ args }) => args.every((arg) => Buffer.byteLength(arg) < 131_072)))
+  assert.equal(wide.pr.body, `${'界'.repeat(15_000)}\n\n${stamp}`)
 })
 
 test('openPullRequest stops before any PR when the push cannot be proven', async () => {

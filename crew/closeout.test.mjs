@@ -395,7 +395,7 @@ test('a lane stopped in plan with no pull request is discarded: worktree and bra
       renameSync(from, to)
     } })
     assert.equal(r.status, 0, r.err)
-    assert.match(r.out, /^discarded demo:/)
+    assert.match(r.out, /^(?:working directories not checked\n)?discarded demo:/)
     assert.ok(!existsSync(w.worktree))
     assert.ok(!branchExists(w))
     assert.ok(!existsSync(w.laneDir))
@@ -552,7 +552,7 @@ test('discard tears down a stopped or done lane whose recorded PR is closed unme
         renameSync(from, to)
       } })
       assert.equal(r.status, 0, r.err)
-      assert.match(r.out, /^discarded demo:/)
+      assert.match(r.out, /^(?:working directories not checked\n)?discarded demo:/)
       assert.ok(!existsSync(w.laneDir))
       assert.equal(readFileSync(join(w.archiveRoot, `dt-${LANE}`, LANE, 'task', 'journal.jsonl'), 'utf8'), w.journalText)
       assert.deepEqual(r.calls.filter((c) => c[0] === 'gh'), [['gh', 'pr', 'view', PR_ROW.pr.url, '--json', 'state']])
@@ -966,7 +966,8 @@ test('merged closeout lists open findings through CI settlement without duplicat
   const repairReview = { verdict: 'pass', findings: [repair] }
   const unpushedReview = { verdict: 'pass', findings: [{ ...repair, id: 'RV3-1', summary: 'Unpushed finding' }] }
   const secondRepairReview = { verdict: 'pass', findings: [{ ...repair, id: 'RV3-1', summary: 'Second repair finding' }] }
-  const pushed = [start, priorReview, { ...PR_ROW, awaitingCi: true }, { event: 'stage-start', stage: 'ci-repair' },
+  // A lane in the repository's PR form (#3044) records the form beside the report; the reader is unaffected.
+  const pushed = [start, priorReview, { ...PR_ROW, awaitingCi: true, body: '## Summary', prForm: { title: 'Form title', text: 'Form body' } }, { event: 'stage-start', stage: 'ci-repair' },
     { event: 'stage-end', stage: 'review', outcome: { envelope: { status: 'done',
       details: { ...repairReview, closed: [{ id: prior.id, evidence: 'Fixed during CI repair' }] },
     } } },

@@ -30,7 +30,7 @@ and where each piece lives.
 crew onboard [--check <draft.json> | --seats | --boards | --board <draft.json>] [--checkout <dir>] # migrate, calibrate, probe seats or set up a board
 crew start /abs/path/brief.md          # worktree + journal + a detached lane
 crew lanes                              # list lanes from their journals
-crew inbox [--all] [--json]             # what needs you: stopped or finished lanes, waiting Claude sessions, suggested CI checks
+crew inbox [--all] [--json]             # what needs you: stopped or finished lanes, waiting Claude sessions, suggested CI checks, running lanes that may be too big
 crew inbox snooze <id> <duration> | unsnooze <id> # hide an item here (30m, 2h, 1d) until it changes
 crew ci-checks list | dismiss <id> | accept <id> # failed CI steps of this project; accept adds a local check
 crew wait <lane> [<lane>…]              # block until one of the lanes is no longer running

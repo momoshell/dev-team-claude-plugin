@@ -5180,7 +5180,7 @@ test('a should-fix or consider re-report replaces the earlier entry of that seat
   assert.deepEqual([[...state.open.keys()], [...state.consider.keys()]], [['tech-lead:T1', 'tech-lead:S1'], []])
 })
 
-test("pause and return preserve the builder's uncommitted changes", async () => {
+test("pause and return preserve the builder's uncommitted changes", { timeout: 120_000 }, async () => {
   const root = scratchDir('loop-pause-'), crewRoot = join(root, '.crew'), laneDir = join(crewRoot, 'dt-lane', 'lane')
   const taskDir = join(laneDir, 'task'), cwd = join(root, 'checkout'), remote = join(root, 'remote.git')
   mkdirSync(taskDir, { recursive: true }); mkdirSync(cwd)

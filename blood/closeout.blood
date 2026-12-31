@@ -932,9 +932,64 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, 
     held.say(if points.malformed { "Open consider count unavailable: some last review data could not be read" } else { "Open considers: $considers" })
 }
 
-/// Closes the lane and leaves in `held` what was done. `home` holds `.crew` and `.crew-journal-archive`.
-fn close(lane: str, discard: bool, home: str, mut held: Held)
-needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, crew.run_pid.ProbeIo, crew.run_died.WriteIo }
+/// What `decide` reads first: the lane, its journal, and whether it is a proven prelaunch orphan.
+struct Snapshot {
+    archive: str
+    lane_dir: str
+    leaf: str
+    dir: str
+    spec: Option<std.json.Value>
+    spec_value: std.json.Value
+    task: str
+    journal: str
+    seen: Option<str>
+    rows: Vec<std.json.Value>
+    locator: std.json.Value
+    located: bool
+    partial: bool
+    worktree: str
+    receipt: str
+    pending: str
+    git: Git
+    lane_ref: str
+    orphan: Option<Orphan>
+}
+
+/// A lane that may be closed, with its stop claim taken.
+struct Admitted {
+    c: Ctx
+    pr_url: str
+    pr_number: u64
+    merged: str
+    shown: str
+    recover_dirty: bool
+    absent: bool
+    base: str
+}
+
+/// What `decide` leaves to remove and move, and what `report` then says about it.
+struct Removal {
+    c: Ctx
+    git: Git
+    worktree: str
+    absent: bool
+    locator: std.json.Value
+    orphan: Option<Orphan>
+    verified: Verified
+    tip: str
+    merged: str
+    seats: crew.seat_reap.Reaped
+    rows: Vec<std.json.Value>
+    spec_value: std.json.Value
+    points: Option<crew.published_points.Points>
+    replay: str
+    /// What became of the checkpoint ref, once `remove` is done.
+    checkpoint_ref: str = ""
+}
+
+/// Reads the lane and writes nothing. `home` holds `.crew` and `.crew-journal-archive`.
+fn look(lane: str, discard: bool, home: str) -> Snapshot
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, crew.run_pid.ProbeIo }
 fails { crew.run_died.Refused } {
     if !crew.lane_source.is_lane(lane) { fail refuse("lane must be a lean lane slug") }
     let root = std.path.join(home, ".crew")
@@ -993,7 +1048,6 @@ fails { crew.run_died.Refused } {
     let worktree = if partial { text(locator, "worktree") } else { text(spec_value, "cwd") }
     let receipt = std.path.join(task, "closeout-start.json")
     let pending = std.path.join(task, "launch.pending")
-    let advice = "; confirm no run is live before removing $pending by hand"
     let git = Git { plain: !discard }
     let lane_ref = "refs/heads/$lane"
 
@@ -1020,12 +1074,20 @@ fails { crew.run_died.Refused } {
             crew.run_died.Refused { message } => { let _ = message },
         }
     }
-    let is_orphan = orphan.is_some()
-    if !is_orphan && seen is .Some(body) {
+    Snapshot { archive, lane_dir, leaf, dir, spec, spec_value, task, journal, seen, rows, locator, located, partial, worktree, receipt, pending, git, lane_ref, orphan }
+}
+
+/// The checks of the journal, the pull request and the lane's paths. It records a dead run and takes the claim.
+fn admit(lane: str, discard: bool, mut s: Snapshot, mut held: Held) -> Admitted
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, crew.run_pid.ProbeIo, crew.run_died.WriteIo }
+fails { crew.run_died.Refused } {
+    let advice = "; confirm no run is live before removing ${s.pending} by hand"
+    let is_orphan = s.orphan.is_some()
+    if !is_orphan && s.seen is .Some(body) {
         try {
-            let after = crew.run_died.record_dead_as(lane, task, journal, crew.run_died.Journal { text: body.clone(), rows: rows.clone() }, true)?
-            seen = .Some(after.text.clone())
-            rows = after.rows.clone()
+            let after = crew.run_died.record_dead_as(lane, s.task, s.journal, crew.run_died.Journal { text: body.clone(), rows: s.rows.clone() }, true)?
+            s.seen = .Some(after.text.clone())
+            s.rows = after.rows.clone()
         } catch {
             crew.run_died.Refused { message } => {
                 let prefix = "could not append to the task journal: "
@@ -1034,13 +1096,13 @@ fails { crew.run_died.Refused } {
             },
         }
     }
-    let archived = std.path.join(archive, "dt-$lane")
+    let archived = std.path.join(s.archive, "dt-$lane")
     let n: u64 = 2
     while stat(archived)?.is_some() {
-        archived = std.path.join(archive, "dt-$lane.archive-$n")
+        archived = std.path.join(s.archive, "dt-$lane.archive-$n")
         n += 1
     }
-    let c = Ctx { lane: lane.clone(), discard, lane_dir: lane_dir.clone(), dir: dir.clone(), task: task.clone(), journal: journal.clone(), receipt: receipt.clone(), pending: pending.clone(), archived: archived.clone(), lane_ref: lane_ref.clone() }
+    let c = Ctx { lane: lane.clone(), discard, lane_dir: s.lane_dir.clone(), dir: s.dir.clone(), task: s.task.clone(), journal: s.journal.clone(), receipt: s.receipt.clone(), pending: s.pending.clone(), archived: archived.clone(), lane_ref: s.lane_ref.clone() }
 
     let pr_url = ""
     let pr_number: u64 = 0
@@ -1048,9 +1110,9 @@ fails { crew.run_died.Refused } {
     let shown = ""
     let recover_dirty = false
     if discard {
-        let history = discard_history(rows, lane)?
+        let history = discard_history(s.rows, lane)?
         if history.pr_at >= 0 {
-            let pr = last_pr(rows, lane)?
+            let pr = last_pr(s.rows, lane)?
             pr_url = pr.url.clone()
             pr_number = pr.number
             let view = pr_view(pr_url, "state")?
@@ -1062,34 +1124,33 @@ fails { crew.run_died.Refused } {
             }
         }
         // A legacy operator PR can follow an open dead run. Only its prefix counts for eligibility.
-        let stop_rows = first_rows(rows, history.stop_end)
-        let died = crew.run_died.dead_run(stop_rows, task, true).is_some()
-        let ending = discard_ending(rows, lane, partial, located, history, died)?
+        let stop_rows = first_rows(s.rows, history.stop_end)
+        let died = crew.run_died.dead_run(stop_rows, s.task, true).is_some()
+        let ending = discard_ending(s.rows, lane, s.partial, s.located, history, died)?
         recover_dirty = ending.recover_dirty
-        claim_quiet(c, ending.stop_at, seen, is_orphan, mut held)?
-        if died && !crew.run_died.dead_run(stop_rows, task, true).is_some() { fail refuse("lane $lane is not stopped") }
-        if partial && !starter_stopped(locator, pending)? {
-            let tail = if stat(pending)?.is_some() { advice.clone() } else { "" }
+        claim_quiet(c, ending.stop_at, s.seen, is_orphan, mut held)?
+        if died && !crew.run_died.dead_run(stop_rows, s.task, true).is_some() { fail refuse("lane $lane is not stopped") }
+        if s.partial && !starter_stopped(s.locator, s.pending)? {
+            let tail = if stat(s.pending)?.is_some() { advice.clone() } else { "" }
             fail refuse("lane $lane may still be starting$tail")
         }
     } else {
-        let pr = last_pr(rows, lane)?
+        let pr = last_pr(s.rows, lane)?
         pr_url = pr.url.clone()
         pr_number = pr.number
     }
-
-    if !worktree.starts_with("/") { fail refuse("lane names no absolute worktree") }
-    if base_name(worktree) != "dt-$lane" { fail refuse("worktree $worktree is not dt-$lane") }
-    let there = stat(worktree)?
+    if !s.worktree.starts_with("/") { fail refuse("lane names no absolute worktree") }
+    if base_name(s.worktree) != "dt-$lane" { fail refuse("worktree ${s.worktree} is not dt-$lane") }
+    let there = stat(s.worktree)?
     let absent = there is .None
-    if there is .Some(at) && (!(at.kind is .Dir) || crew.lane_core.within(worktree, lane_dir) || crew.lane_core.within(lane_dir, worktree)) {
+    if there is .Some(at) && (!(at.kind is .Dir) || crew.lane_core.within(s.worktree, s.lane_dir) || crew.lane_core.within(s.lane_dir, s.worktree)) {
         fail refuse("lane names no worktree directory separate from its crew directory")
     }
-    let base = if partial { text(locator, "base") } else { text(spec_value, "base") }
-    if partial {
-        let bad = text(locator, "lane") != lane || !canonical(text(locator, "commonDir")) || base.is_empty() || dir != leaf
-            || !is_dir(lane_dir)? || !is_dir(leaf)? || !is_dir(task)?
-        if spec is .Some(s) && (text(s, "cwd") != worktree || text(s, "branch") != lane || text(s, "base") != base) { bad = true }
+    let base = if s.partial { text(s.locator, "base") } else { text(s.spec_value, "base") }
+    if s.partial {
+        let bad = text(s.locator, "lane") != lane || !canonical(text(s.locator, "commonDir")) || base.is_empty() || s.dir != s.leaf
+            || !is_dir(s.lane_dir)? || !is_dir(s.leaf)? || !is_dir(s.task)?
+        if s.spec is .Some(spec) && (text(spec, "cwd") != s.worktree || text(spec, "branch") != lane || text(spec, "base") != base) { bad = true }
         if bad { fail refuse("invalid start locator") }
     }
     if !discard {
@@ -1097,36 +1158,46 @@ fails { crew.run_died.Refused } {
         if text(view, "state") != "MERGED" { fail refuse("pull request #$pr_number is not merged (${shown_value(view, "state")})") }
         merged = text(view, "headRefOid")
         shown = if (try { view.get("headRefOid")? } catch { std.NotFound { .. } => std.json.Value.Null }) is .Str(_) { merged.clone() } else { "(invalid OID)" }
-        if stat(pending)?.is_some() { fail refuse("lane $lane is not stopped: $pending remains$advice") }
-        let ending = plain_ending(rows, lane, journal)?
+        if stat(s.pending)?.is_some() { fail refuse("lane $lane is not stopped: ${s.pending} remains$advice") }
+        let ending = plain_ending(s.rows, lane, s.journal)?
         recover_dirty = ending.recover_dirty
-        claim_quiet(c, ending.stop_at, seen, is_orphan, mut held)?
+        claim_quiet(c, ending.stop_at, s.seen, is_orphan, mut held)?
     }
+    Admitted { c, pr_url, pr_number, merged, shown, recover_dirty, absent, base }
+}
 
-    let check = Check { lane: lane.clone(), worktree: worktree.clone(), task: task.clone(), base: base.clone(), pr_url: pr_url.clone(), pr_number, merged: merged.clone(), shown, partial, absent, orphan: is_orphan, recover_dirty, locator_common: text(locator, "commonDir") }
-    let verified = verify(git, check, receipt)?
+/// The first step: what to remove, or a refusal. It removes and moves nothing of the lane.
+fn decide(lane: str, discard: bool, home: str, mut held: Held) -> Removal
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, crew.run_pid.ProbeIo, crew.run_died.WriteIo }
+fails { crew.run_died.Refused } {
+    let s = look(lane, discard, home)?
+    let a = admit(lane, discard, mut s, mut held)?
+    let is_orphan = s.orphan.is_some()
+
+    let check = Check { lane: lane.clone(), worktree: s.worktree.clone(), task: s.task.clone(), base: a.base.clone(), pr_url: a.pr_url.clone(), pr_number: a.pr_number, merged: a.merged.clone(), shown: a.shown.clone(), partial: s.partial, absent: a.absent, orphan: is_orphan, recover_dirty: a.recover_dirty, locator_common: text(s.locator, "commonDir") }
+    let verified = verify(s.git, check, s.receipt)?
     if !verified.diagnostic.is_empty() { held.say(verified.diagnostic) }
     let tip = verified.tip.clone()
-    if verified.behind is .Some(_) { tip = fast_forward(git, check, verified.tip)? }
+    if verified.behind is .Some(_) { tip = fast_forward(s.git, check, verified.tip)? }
 
     let points: Option<crew.published_points.Points> = .None
     let replay = ""
     if !discard {
-        try { points = crew.published_points.published_open_points(rows, crew.lane_core.text(spec_value, "tier"))? } catch {
+        try { points = crew.published_points.published_open_points(s.rows, crew.lane_core.text(s.spec_value, "tier"))? } catch {
             crew.published_points.Refused { message } => { replay = message.clone() },
         }
     }
 
-    prepare_archive(c, archive, worktree, absent)?
+    prepare_archive(a.c, s.archive, s.worktree, a.absent)?
     // A proven prelaunch orphan has no publication and is moved without changing its inventory.
-    if !is_orphan { stage_mode(c, pr_url, merged)? }
+    if !is_orphan { stage_mode(a.c, a.pr_url, a.merged)? }
 
     let saved = ""
-    if verified.force { saved = save(c, worktree, verified.common, "", mut held)? }
+    if verified.force { saved = save(a.c, s.worktree, verified.common, "", mut held)? }
     if !verified.approval.is_empty() {
-        if create_private(receipt, verified.approval) is .Some(code) { fail refuse("cannot record partial closeout receipt: $code") }
+        if create_private(s.receipt, verified.approval) is .Some(code) { fail refuse("cannot record partial closeout receipt: $code") }
     }
-    if !absent { stop_processes(worktree, mut held) }
+    if !a.absent { stop_processes(s.worktree, mut held) }
     let seats = crew.seat_reap.Reaped { stopped: [], unproven: [] }
     if !is_orphan {
         // With no crew home there is no helper: /dev/null prints no table, so on Darwin the sweep reports it unreadable.
@@ -1134,69 +1205,120 @@ fails { crew.run_died.Refused } {
             std.sys.IoError { .. } => "/dev/null",
             crew.claude.Refused { .. } => "/dev/null",
         }
-        seats = crew.seat_reap.reap(dir, helper)
+        seats = crew.seat_reap.reap(s.dir, helper)
     }
     if verified.force {
-        saved = save(c, worktree, verified.common, saved, mut held)?
+        saved = save(a.c, s.worktree, verified.common, saved, mut held)?
         let row = "{\"event\":\"closeout-checkpoint\",\"lane\":${std.json.encode(lane)},\"at\":${crew.run_died.WriteIo.now_ms()},\"checkpoint\":\"$saved\"}"
-        let before = (seen ?? "").clone()
-        if read_regular(journal) != .Some(before.clone()) { fail unsaved("task journal changed") }
-        if append_flushed(journal, "${crew.run_died.separator(before)}$row\n") is .Some(code) { fail unsaved(code) }
+        let before = (s.seen ?? "").clone()
+        if read_regular(s.journal) != .Some(before.clone()) { fail unsaved("task journal changed") }
+        if append_flushed(s.journal, "${crew.run_died.separator(before)}$row\n") is .Some(code) { fail unsaved(code) }
     }
-    if !verified.remove.is_empty() {
-        let args: Vec<str> = ["worktree", "remove"].to_vec()
-        if verified.force { args.push("--force") }
-        args.push(verified.remove.clone())
-        let _ = mutate(git, verified.repo, args, NO_DEADLINE_NS)?
-    }
-    if verified.branch == "deleted" { let _ = mutate(git, verified.repo, ["branch", "-D", lane.clone()].to_vec(), 60000000000)? }
-    let outcome = if !is_orphan && !verified.common.is_empty() { delete_ref(git, verified.common, lane)? } else { "not checked" }
+    Removal { c: move a.c, git: move s.git, worktree: move s.worktree, absent: a.absent, locator: move s.locator, orphan: move s.orphan, verified, tip, merged: move a.merged, seats, rows: move s.rows, spec_value: move s.spec_value, points, replay }
+}
 
-    if orphan is .Some(source) {
-        let gone = refuse("lane $lane is not stopped")
-        if !orphan_repo(git, locator, worktree, lane_ref)? || stat(worktree)?.is_some() || stat(receipt)?.is_some() || !starter_stopped(locator, pending)? { fail gone }
-        check_owners(c, held.claim, true)?
+/// The second step: removes the worktree, the branch and the checkpoint ref, then moves the lane to the
+/// archive. It returns what became of the checkpoint ref.
+fn remove(r: Removal, mut held: Held) -> str
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, crew.run_pid.ProbeIo }
+fails { crew.run_died.Refused } {
+    if !r.verified.remove.is_empty() {
+        let args: Vec<str> = ["worktree", "remove"].to_vec()
+        if r.verified.force { args.push("--force") }
+        args.push(r.verified.remove.clone())
+        let _ = mutate(r.git, r.verified.repo, args, NO_DEADLINE_NS)?
+    }
+    if r.verified.branch == "deleted" { let _ = mutate(r.git, r.verified.repo, ["branch", "-D", r.c.lane.clone()].to_vec(), 60000000000)? }
+    let outcome = if r.orphan is .None && !r.verified.common.is_empty() { delete_ref(r.git, r.verified.common, r.c.lane)? } else { "not checked" }
+
+    if r.orphan is .Some(source) {
+        let gone = refuse("lane ${r.c.lane} is not stopped")
+        if !orphan_repo(r.git, r.locator, r.worktree, r.c.lane_ref)? || stat(r.worktree)?.is_some() || stat(r.c.receipt)?.is_some() || !starter_stopped(r.locator, r.c.pending)? { fail gone }
+        check_owners(r.c, held.claim, true)?
         for i in 0..source.paths.len() {
             let same = if stat(source.paths[i])? is .Some(at) { ident(at) == source.ids[i] } else { false }
             if !same { fail gone }
         }
-        if read_regular(journal) != .Some(source.bytes.clone()) || stat(archived)?.is_some() { fail gone }
+        if read_regular(r.c.journal) != .Some(source.bytes.clone()) || stat(r.c.archived)?.is_some() { fail gone }
     }
-    if stat(archived)?.is_some() { fail unmoved(lane_dir, archived, "archive destination already exists") }
-    try { std.sys.Fs.rename(lane_dir, archived)? } catch {
-        std.sys.IoError { kind, .. } => { fail unmoved(lane_dir, archived, code_of(kind)) },
+    if stat(r.c.archived)?.is_some() { fail unmoved(r.c.lane_dir, r.c.archived, "archive destination already exists") }
+    try { std.sys.Fs.rename(r.c.lane_dir, r.c.archived)? } catch {
+        std.sys.IoError { kind, .. } => { fail unmoved(r.c.lane_dir, r.c.archived, code_of(kind)) },
     }
     // The claim moved with the lane.
     if !held.claim.is_empty() {
-        crew.run_died.remove_quiet(std.path.join(std.path.join(std.path.join(archived, base_name(dir)), "task"), base_name(held.claim)))
+        crew.run_died.remove_quiet(std.path.join(std.path.join(std.path.join(r.c.archived, base_name(r.c.dir)), "task"), base_name(held.claim)))
         held.claim = ""
     }
+    outcome
+}
 
-    let removal = if !absent { "removed $worktree, deleted branch $lane (was $tip)" }
-        else if verified.branch == "deleted" { "worktree $worktree already absent; deleted branch $lane (was $tip)" }
-        else if verified.branch == "absent" { "worktree $worktree and branch $lane already absent" }
-        else { "worktree $worktree already absent; branch $lane not checked" }
-    held.say("${if discard { "discarded" } else { "closed out" }} $lane: $removal, archived to $archived; checkpoint ref $outcome")
-    for seat in seats.stopped {
-        let unswept = if seat.unswept.is_empty() { "" } else { "; shell commands outside the seat's group were not checked and may still be running (${seat.unswept})" }
-        held.say("stopped seat ${seat.role} pgid ${seat.pgid ?? 0}$unswept")
-    }
-    for seat in seats.unproven {
-        let group = if seat.pgid is .Some(pgid) { " pgid ${if seat.shown.is_empty() { "$pgid" } else { seat.shown.clone() }}" } else { "" }
-        held.say("seat ${seat.role}$group: not proven stopped")
-    }
-    let finish = crew.lane_source.lane_json(std.path.join(archived, base_name(dir)), "task/finish.json")
-    held.order = crew.closeout_order.report(rows, spec_value, finish ?? std.json.Value.Null)
-    if !discard {
-        if points is .Some(found_points) {
-            let repo = if !verified.history.is_empty() { verified.history.clone() } else { verified.repo.clone() }
-            print_points(found_points, merged, repo, mut held)
-        } else {
-            let why = if replay.is_empty() { "" } else { ": ${crew.published_points.terminal(replay)}" }
-            held.say("Open points unavailable$why")
+/// The last step: prints what was done, then `trouble`, and gives the exit code. `done` is there after a
+/// success only.
+fn report(done: Option<Removal>, trouble: str, mut held: Held) -> u8
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+    if done is .Some(r) {
+        let lane = r.c.lane
+        let worktree = r.worktree
+        let archived = r.c.archived
+        let tip = r.tip
+        let outcome = r.checkpoint_ref
+        let seats = r.seats
+        let removal = if !r.absent { "removed $worktree, deleted branch $lane (was $tip)" }
+            else if r.verified.branch == "deleted" { "worktree $worktree already absent; deleted branch $lane (was $tip)" }
+            else if r.verified.branch == "absent" { "worktree $worktree and branch $lane already absent" }
+            else { "worktree $worktree already absent; branch $lane not checked" }
+        held.say("${if r.c.discard { "discarded" } else { "closed out" }} $lane: $removal, archived to $archived; checkpoint ref $outcome")
+        for seat in seats.stopped {
+            let unswept = if seat.unswept.is_empty() { "" } else { "; shell commands outside the seat's group were not checked and may still be running (${seat.unswept})" }
+            held.say("stopped seat ${seat.role} pgid ${seat.pgid ?? 0}$unswept")
         }
-        held.merged_task = std.path.join(std.path.join(archived, base_name(dir)), "task")
+        for seat in seats.unproven {
+            let group = if seat.pgid is .Some(pgid) { " pgid ${if seat.shown.is_empty() { "$pgid" } else { seat.shown.clone() }}" } else { "" }
+            held.say("seat ${seat.role}$group: not proven stopped")
+        }
+        let finish = crew.lane_source.lane_json(std.path.join(archived, base_name(r.c.dir)), "task/finish.json")
+        held.order = crew.closeout_order.report(r.rows, r.spec_value, finish ?? std.json.Value.Null)
+        if !r.c.discard {
+            if r.points is .Some(found_points) {
+                let repo = if !r.verified.history.is_empty() { r.verified.history.clone() } else { r.verified.repo.clone() }
+                print_points(found_points, r.merged, repo, mut held)
+            } else {
+                let why = if r.replay.is_empty() { "" } else { ": ${crew.published_points.terminal(r.replay)}" }
+                held.say("Open points unavailable$why")
+            }
+            held.merged_task = std.path.join(std.path.join(archived, base_name(r.c.dir)), "task")
+        }
     }
+    if !held.claim.is_empty() { crew.run_died.remove_quiet(held.claim) }
+    let said = ""
+    for line in held.lines { said.push("$line\n") }
+    let task = held.merged_task.clone()
+    let whole = if task.is_empty() { crew.board.put_from(said, 0, false, true).is_some() }
+        else { crew.board.report_move(said, "closeout", "done", crew.board.lane_spec(task) ?? std.json.Value.Null, task) }
+    let order = ""
+    for line in held.order { order.push("$line\n") }
+    if !order.is_empty() { crew.board.put_now(order) }
+    let failed = if !whole && trouble.is_empty() { "the lane is closed, but its output could not be written" } else { trouble }
+    if failed.is_empty() { return 0 }
+    let _ = complain("crew closeout: $failed")
+    1
+}
+
+/// Closes the lane in three steps and gives the exit code.
+fn close(lane: str, discard: bool, home: str) -> u8
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, crew.run_pid.ProbeIo, crew.run_died.WriteIo } {
+    let held = Held {}
+    let done: Option<Removal> = .None
+    let trouble = try {
+        let work = decide(lane, discard, home, mut held)?
+        work.checkpoint_ref = remove(work, mut held)?
+        done = .Some(move work)
+        ""
+    } catch {
+        crew.run_died.Refused { message } => crew.record_pr.flat(message),
+    }
+    report(done, trouble, mut held)
 }
 
 /// The verb.
@@ -1211,24 +1333,5 @@ needs { crew.run_pid.ProbeIo, crew.run_died.WriteIo, std.os.Libc, std.sys.Env, s
         let _ = complain("crew closeout: no home folder")
         return 1
     }
-    let held = Held {}
-    let trouble = try {
-        close(args[0], args.len() == 2, home, mut held)?
-        ""
-    } catch {
-        crew.run_died.Refused { message } => crew.record_pr.flat(message),
-    }
-    if !held.claim.is_empty() { crew.run_died.remove_quiet(held.claim) }
-    let said = ""
-    for line in held.lines { said.push("$line\n") }
-    let task = held.merged_task.clone()
-    let whole = if task.is_empty() { crew.board.put_from(said, 0, false, true).is_some() }
-        else { crew.board.report_move(said, "closeout", "done", crew.board.lane_spec(task) ?? std.json.Value.Null, task) }
-    let order = ""
-    for line in held.order { order.push("$line\n") }
-    if !order.is_empty() { crew.board.put_now(order) }
-    if !whole && trouble.is_empty() { trouble = "the lane is closed, but its output could not be written" }
-    if trouble.is_empty() { return 0 }
-    let _ = complain("crew closeout: $trouble")
-    1
+    close(args[0], args.len() == 2, home)
 }

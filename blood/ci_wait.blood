@@ -806,6 +806,8 @@ pub struct Ask {
     pub grace_ms: u64
     /// The repairs pushed so far.
     pub repairs: u64
+    /// A lane finished by hand has no builder to repair it.
+    pub by_hand: bool = false
 }
 
 pub enum Outcome {
@@ -862,6 +864,8 @@ struct Failure {
     signature: str = ""
     /// The failing names and the end of the log, empty when it was not read or named none.
     named: crew.failures.Failures = crew.failures.Failures {}
+    /// The head job as the base comparison read it, `.Null` when it could not: it is not read again.
+    held: Option<std.json.Value> = .None
 }
 
 struct Compared {
@@ -884,9 +888,9 @@ fn unknown(link: str) -> Compared {
 /// Whether the newest completed base push run of the check's workflow failed the same job.
 /// The base failed the same way when it names every failing test of this log, or, for a log with no
 /// names, when its job of the same name is red.
-fn compare(target: Target, check: Check, available: bool, tests: Vec<str>) -> Compared
+fn compare(target: Target, check: Check, head_run: std.json.Value, available: bool, tests: Vec<str>) -> Compared
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    let workflow = if check.run.is_empty() { 0 } else { number(read_run(target, check.run, "attempt,status,workflowDatabaseId,jobs", 0, crew.checks.DEFAULT_TIMEOUT_MS), "workflowDatabaseId") }
+    let workflow = number(head_run, "workflowDatabaseId")
     if workflow <= 0 { return unknown("") }
     let listed = read_json(gh(target.checkout, ["run", "list", "--workflow", "$workflow", "--branch", target.checkout.base.clone(), "--event", "push", "--status", "completed", "--limit", "20", "--all", "--json", "databaseId,attempt,headBranch,event,status,conclusion", "-R", "github.com/${target.repo}"].to_vec(), 120000))
     let rows = items(listed)
@@ -925,10 +929,14 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
     if matches { Compared { status: "unmeasured", reason: "ci-base-red", comparison: "same", link } } else { Compared { status: "green", reason: "", comparison: "different", link } }
 }
 
-fn job_of(target: Target, check: Check) -> std.json.Value
+fn head_run(target: Target, check: Check) -> std.json.Value
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     if check.run.is_empty() { return .Null }
-    for job in items(at(read_run(target, check.run, "attempt,status,workflowDatabaseId,jobs", 0, crew.checks.DEFAULT_TIMEOUT_MS), "jobs")) {
+    read_run(target, check.run, "attempt,status,workflowDatabaseId,jobs", 0, crew.checks.DEFAULT_TIMEOUT_MS)
+}
+
+fn job_in(run: std.json.Value, check: Check) -> std.json.Value {
+    for job in items(at(run, "jobs")) {
         if job_id(job) == check.job { return job.clone() }
     }
     .Null
@@ -943,7 +951,7 @@ fn observation(target: Target, failure: Failure, lane: str, now_ms: i64) -> std.
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let check = failure.check.clone()
     let unlinked = if check.run.is_empty() { "no-verified-run" } else { "" }
-    let job = job_of(target, check)
+    let job = failure.held ?? job_in(head_run(target, check), check)
     let step = step_of(check, job)
     let seconds = std.json.Value.Null
     for entry in items(at(job, "steps")) {
@@ -1051,7 +1059,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         if !repeated.is_empty() || ask.repairs >= MAX_CI_REPAIRS {
             if learns {
                 // Where no gate decision compares with the base, this lookup is for the record only.
-                for failure in failures { if compare(target, failure.check, failure.output.is_some(), failure.named.tests).comparison == "same" { same.push(failure.check.job.clone()) } }
+                for failure in failures { if compare(target, failure.check, head_run(target, failure.check), failure.output.is_some(), failure.named.tests).comparison == "same" { same.push(failure.check.job.clone()) } }
                 learn(target, failures, same, lane.id, project, mut error)
             }
         }
@@ -1101,9 +1109,12 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         }
         if ask.repairs >= MAX_CI_REPAIRS { return stopped("ci-red", mut ci) }
         let base_red: Option<Vec<(str, std.json.Value)>> = .None
-        for failure in failures {
+        for i in 0..failures.len() {
             let began = std.sys.Clock.now()
-            let result = compare(target, failure.check, failure.output.is_some(), failure.named.tests)
+            let latest = head_run(target, failures[i].check)
+            if ask.by_hand { failures[i].held = .Some(job_in(latest, failures[i].check)) }
+            let failure = failures[i].clone()
+            let result = compare(target, failure.check, latest, failure.output.is_some(), failure.named.tests)
             called(mut lane, object(compared_value(result)), began, [("action", string("base-comparison")), ("head", string(ask.head)), ("name", string(failure.check.name)), ("link", string(failure.check.link))].to_vec())
             if result.reason != "ci-base-red" { continue }
             same.push(failure.check.job.clone())
@@ -1120,12 +1131,14 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
             let red = fields.clone()
             return stopped("ci-base-red", mut red)
         }
+        // Node's `diagnoseCi` (crew/checks.mjs) ends here by hand: nothing more is read.
+        if ask.by_hand { return stopped("ci-red", mut ci) }
         if !confirmed(target) {
             return unmeasured(mut ci, "PR head or target could not be reconfirmed")
         }
         let sent: Vec<std.json.Value> = []
         for failure in failures {
-            let step = step_of(failure.check, job_of(target, failure.check))
+            let step = step_of(failure.check, job_in(head_run(target, failure.check), failure.check))
             let fields: Vec<(str, std.json.Value)> = [("name", string(failure.check.name)), ("link", string(failure.check.link)), ("failedStep", string(if step.is_empty() { "unavailable" } else { crew.lane_core.printable(step) })), ("failingTests", names(failure.named.tests)), ("failingFiles", names(failure.named.files))].to_vec()
             if failure.output is .Some(_) {
                 fields.push(("outputTail", names(failure.named.tail)))

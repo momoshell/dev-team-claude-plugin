@@ -466,44 +466,12 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process
 fn abandon(root: str, lane: str, helper: str)
 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, crew.run_pid.ProbeIo, crew.run_died.WriteIo } fails { Refusal } {
     let loaded = record_end(load(root, lane)?)?
-    let seen = activity(loaded, false, false)?
+    let Decided { on_stop, at } = decision_state(loaded, "abandon", false)?
     let rows = loaded.rows.clone()
-    let published = false
-    let stop: Option<u64> = .None
-    for i in 0..rows.len() {
-        if crew.lane_core.is(rows[i], "event", "pr") { published = true }
-        if crew.lane_core.is(rows[i], "event", "verdict") && crew.lane_core.is(rows[i], "status", "stopped") { stop = .Some(i) }
-    }
-    if published {
-        fail refusal("finish-published", "lane $lane already has a recorded PR; close the PR before discarding the lane or fix the branch by hand")
-    }
-    if seen.active { fail refusal("finish-running", "lane $lane has an open run and run.pid did not prove it dead") }
-    let ready = seen.ready
-    // The row this decision settles: the last stop, when it follows the last ready row.
-    let on_stop = false
-    let at: u64 = 0
-    if stop is .Some(s) && (ready is .None || s > (ready ?? 0)) {
-        at = s
-        on_stop = true
-    } else if ready is .Some(r) {
-        at = r
-    } else {
-        fail refusal("finish-not-ready", "lane $lane's last run did not end finish-ready")
-    }
     for i in at + 1..rows.len() {
-        let row = rows[i].clone()
-        if !crew.lane_core.is(row, "event", "finish-decision") { continue }
-        // A decision that names no launch keeps its place in time.
-        if row.get_view("launchedAt") is .Some(value) && !((value.as_f64() ?? 0.0) > at.to_f64()) { continue }
-        let which = if on_stop { "stop" } else { "finish run" }
-        fail refusal("finish-decided", "lane $lane already has a decision on this $which")
-    }
-    for i in at + 1..rows.len() {
-        let started = crew.lane_core.is(rows[i], "event", "stage-start")
-        if on_stop && (started || crew.lane_core.is(rows[i], "event", "finish-ready")) {
+        if on_stop && (event(rows[i], "stage-start") || event(rows[i], "finish-ready")) {
             fail refusal("finish-running", "lane $lane has run again since it stopped")
         }
-        if !on_stop && started { fail refusal("finish-not-ready", "lane $lane's last run did not end finish-ready") }
     }
     let claim = claim_decision(loaded, at)?
     // The claim stays once the decision is recorded.
@@ -758,30 +726,8 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process
     let current = load(root, lane)?
     require_project(current)?
     let loaded = record_end(current)?
-    let seen = activity(loaded, true, false)?
+    let ready_at = decision_state(loaded, "accept", false)?.at
     let rows = loaded.rows.clone()
-    let published = false
-    let stop: Option<u64> = .None
-    for i in 0..rows.len() {
-        if crew.lane_core.is(rows[i], "event", "pr") { published = true }
-        if crew.lane_core.is(rows[i], "event", "verdict") && crew.lane_core.is(rows[i], "status", "stopped") { stop = .Some(i) }
-    }
-    if published && !seen.active {
-        fail refusal("finish-published", "lane $lane already has a recorded PR; close the PR before discarding the lane or fix the branch by hand")
-    }
-    if seen.active { fail refusal("finish-running", "lane $lane has an open run and run.pid did not prove it dead") }
-    let not_ready = refusal("finish-not-ready", "lane $lane's last run did not end finish-ready")
-    let .Some(ready_at) = seen.ready else { fail not_ready }
-    if stop is .Some(s) && s > ready_at { fail not_ready }
-    for i in ready_at + 1..rows.len() {
-        if crew.lane_core.is(rows[i], "event", "stage-start") { fail not_ready }
-    }
-    for i in ready_at + 1..rows.len() {
-        let row = rows[i].clone()
-        if !crew.lane_core.is(row, "event", "finish-decision") { continue }
-        if row.get_view("launchedAt") is .Some(value) && !((value.as_f64() ?? 0.0) > ready_at.to_f64()) { continue }
-        fail refusal("finish-decided", "lane $lane already has a decision on this finish run")
-    }
     if loaded.spec.get_view("onboarded").is_some() { verify_checks(loaded, ready_at)? }
     let claim = claim_decision(loaded, ready_at)?
     errdefer crew.run_died.remove_quiet(claim)
@@ -2034,12 +1980,12 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process
     defer release(slot)
     if !chained {
         check_location(current)?
-        state_of(current, true)?
+        decision_state(current, "return", true)?
         slot = admit(current)?
         if slot is .Some(_) { require_unchanged(current, "admitting its return")? }
     }
     let loaded = record_end(current)?
-    let decided = state_of(loaded, false)?
+    let decided = decision_state(loaded, "return", false)?
     if decided.on_stop {
         let notes = if early is .Some(text) {
             text.clone()
@@ -2058,7 +2004,7 @@ fn release(slot: Option<i32>) needs { std.os.Libc } {
     if slot is .Some(fd) { crew.active_lanes.unlock(fd) }
 }
 
-/// Which row a return settles.
+/// Which row a decision settles.
 struct Decided {
     on_stop: bool
     at: u64
@@ -2498,23 +2444,29 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys, std.sys.Process
     launch_run(lane, Launch { finish, claim: claim.clone(), decision: .None, recovery: "", dropped })?
 }
 
-fn state_of(lane: Loaded, probe: bool) -> Decided needs { std.sys.Fs, crew.run_pid.ProbeIo } fails { Refusal } {
+/// Node's `decisionState`: whether `--accept`, `--return` or `--abandon` can be decided now, and on which
+/// row. Only `--return` probes an open run; a dead one is the stop still to be written, at the row count.
+fn decision_state(lane: Loaded, choice: str, probe: bool) -> Decided needs { std.sys.Fs, crew.run_pid.ProbeIo } fails { Refusal } {
     let rows = lane.rows.clone()
     let name = lane.lane.clone()
-    let seen = activity(lane, false, probe)?
+    // `--accept` does not refuse a pull request that was opened but never recorded.
+    let seen = activity(lane, choice == "accept", probe)?
     let published = false
     for row in rows {
         if event(row, "pr") { published = true }
     }
-    if published && (!seen.active || seen.recovering) {
+    // `--abandon` refuses a recorded PR even while a run is open; the others then say a run is open.
+    if published && (choice == "abandon" || !seen.active || seen.recovering) {
         fail refusal("finish-published", "lane $name already has a recorded PR; close the PR before discarding the lane or fix the branch by hand")
     }
     if seen.recovering { return Decided { on_stop: true, at: rows.len() } }
     if seen.active { fail refusal("finish-running", "lane $name has an open run and run.pid did not prove it dead") }
     let ready = seen.ready
     let stop = last_stop(rows, rows.len())
-    let done = seen.state.status == "done"
-    let on_stop = stop is .Some(s) && (ready is .None || s > (ready ?? 0)) && !done
+    // `--return` refuses a lane that is already done.
+    let done = choice == "return" && seen.state.status == "done"
+    // `--accept` does not decide a stop.
+    let on_stop = choice != "accept" && !done && stop is .Some(s) && (ready is .None || s > (ready ?? 0))
     let at: u64 = 0
     if on_stop {
         at = stop ?? 0

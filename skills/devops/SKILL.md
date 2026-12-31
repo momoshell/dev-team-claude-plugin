@@ -44,6 +44,14 @@ description: >-
   the cap ended fixing. Crew adds `## Quality` after `## Open points` when both
   are present, or on its own when there are no open points. `## Quality` carries
   distinct items from all review rounds and is omitted if there are none.
+- In a repository whose template crew recognises, the body of a PR crew opened
+  follows the template, and the report above is the PR's first crew comment. When
+  that comment cannot be confirmed, the report stays in the body, folded under
+  `Crew report` or, if both do not fit, as the whole body with one line that says
+  why (a failed edit of that line is journaled as `reportComment: "unexplained"`).
+  The form's title goes only with the form body; otherwise the PR keeps the
+  subject it was first published under. A PR crew cannot show it opened keeps
+  the report as its body.
 - Push the lane branch: `git push -u origin <lane>`.
 - Write the body to a file and open with an absolute path:
   `gh pr create --head <lane> --title <title> --body-file <absolute-path>`.

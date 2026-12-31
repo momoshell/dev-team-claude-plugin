@@ -253,7 +253,7 @@ function issueList(list) {
   return [...new Set(list)]
 }
 
-function issueLines(closes, refs) {
+export function issueLines(closes, refs) {
   const closingLines = closes.map((issue) => `Closes: #${issue}`)
   const open = refs.filter((issue) => !closes.includes(issue))
   return open.length === 0 ? closingLines : [...closingLines, `Refs: ${open.map((issue) => `#${issue}`).join(', ')}`]
@@ -283,7 +283,7 @@ export function composeLanePrBody({ body, closes, refs, builderNotes }) {
   const heading = '## Builder notes'
   const notes = withoutIssueTokens(builderNotes.text)
   // Count code points after rewriting. Reserve the separator between the heading and notes.
-  const room = 65_536 - [...joinBlocks([prose, heading, trailers])].length - 2
+  const room = PR_BODY_LIMIT - [...joinBlocks([prose, heading, trailers])].length - 2
   const characters = [...notes]
   const limit = 1_500
   if (characters.length <= Math.min(limit, room)) return joinBlocks([prose, joinBlocks([heading, notes]), trailers])
@@ -742,11 +742,97 @@ export async function pushCiRepair({ cwd, branch, head, parent, tree }, deps = {
   return pushed.status === 'green' ? { ...pushed, parent, ciGraceMs: CI_NO_CHECKS_MS } : pushed
 }
 
-async function confirmPrBody(gh, target, body) {
-  const edited = await gh(['pr', 'edit', ...target, '--body', body])
+async function confirmPrBody(gh, target, body, flags = []) {
+  const edited = await gh(['pr', 'edit', ...target, ...flags, '--body', body])
   if (edited.status !== 'green') return notGreen(edited, 'pr-unmeasured')
   const viewed = await gh(['pr', 'view', ...target, '--json', 'body'])
   return readJson(viewed)?.body === body ? { status: 'green', reason: null } : unmeasured('pr-unmeasured')
+}
+
+// With the repository's form (issue 3044) the body crew writes today moves to one marked comment on the PR.
+// The hidden stamp on a body says crew wrote it, so a later run may write the form there.
+const PR_BODY_LIMIT = 65_536
+// Linux refuses one argument of 131,072 bytes, terminator included, and the comment call sends `body=<text>`.
+const ARG_BYTE_LIMIT = 131_072
+const fits = (text) => [...text].length <= PR_BODY_LIMIT && Buffer.byteLength(`body=${text}\0`) < ARG_BYTE_LIMIT
+const formStamp = (lane) => `<!-- crew:pr-form ${lane} -->`
+const reportMarker = (lane) => `<!-- crew:lane-report ${lane} -->`
+const markedReport = (lane, report) => `${reportMarker(lane)}\n${report}`
+const formBody = ({ lane, text }) => `${text}\n\n${formStamp(lane)}`
+const foldedBody = (form, report) => `${formBody(form)}\n\n<details>\n<summary>Crew report</summary>\n\n${report}\n\n</details>`
+
+// The line is left out when it would push a report that publishes today over a limit.
+const withLine = (report, line) => {
+  const full = joinBlocks([report, line])
+  return fits(full) ? full : report
+}
+const legacyBody = (report, prForm) => prForm?.problem ? withLine(report, `${prForm.problem} ${formStamp(prForm.lane)}`) : report
+const unused = (report, lane, why) => withLine(report, `Crew did not use the repository's pull request template: ${why}. ${formStamp(lane)}`)
+
+// How the form and the report fit: in one body ('folded'), in a body and a comment ('split'), or not at all (null).
+function formFit(form, report) {
+  if (!fits(formBody(form)) || !fits(markedReport(form.lane, report))) return null
+  return fits(foldedBody(form, report)) ? 'folded' : 'split'
+}
+// What the body holds until the comment is confirmed.
+const firstBody = (fit, form, report) => fit === 'folded' ? foldedBody(form, report)
+  : fit === 'split' ? withLine(report, formStamp(form.lane))
+    : unused(report, form.lane, 'the form or the report is too long for GitHub')
+
+// True when the one marked comment is read back with exactly this text, null when there is none to edit, false when
+// neither is confirmed. An unknown or ambiguous list writes nothing, and a create is never retried.
+async function writeReport(gh, { repo, number }, lane, report, { create = true } = {}) {
+  if (!repo) return false
+  const path = `repos/${repo.join('/')}/issues`
+  const body = markedReport(lane, report)
+  const marked = async () => {
+    const pages = readJson(await gh(['api', '--hostname', 'github.com', '--paginate', '--slurp', `${path}/${number}/comments`]))
+    if (!Array.isArray(pages) || !pages.every((page) => Array.isArray(page) && page.every((comment) => typeof comment?.body === 'string'))) return null
+    const found = pages.flat().filter((comment) => comment.body.startsWith(reportMarker(lane)))
+    return found.every((comment) => Number.isSafeInteger(comment.id)) ? found : null
+  }
+  const found = await marked()
+  if (!found || found.length > 1) return false
+  if (!found.length && !create) return null
+  await gh(['api', '--hostname', 'github.com', '--method', found.length ? 'PATCH' : 'POST', found.length ? `${path}/comments/${found[0].id}` : `${path}/${number}/comments`, '-f', `body=${body}`])
+  const read = await marked()
+  return read?.length === 1 && read[0].body === body
+}
+
+const titled = (title) => title === undefined ? [] : ['--title', title]
+// A comment that is not confirmed never stops the lane; the green result says so for the journal.
+const reported = (commented) => commented === false ? { reportComment: 'unconfirmed' } : {}
+
+// The form's title is on a PR only with the form body. `title` is today's, sent with every other body. The report stays
+// in the body until the comment is confirmed, so a failed comment loses nothing.
+async function publishForm(gh, identity, form, report, { written = false, title, fit = formFit(form, report) } = {}) {
+  const { target } = identity
+  if (!written) {
+    const first = await confirmPrBody(gh, target, firstBody(fit, form, report), titled(fit === 'folded' ? form.title : title))
+    if (first.status !== 'green') return first
+  }
+  // A report the form does not replace still updates an earlier comment, and never creates one.
+  const commented = await writeReport(gh, identity, form.lane, report, { create: fit !== null })
+  const done = { status: 'green', reason: null, ...reported(commented) }
+  if (fit && commented) {
+    const last = await confirmPrBody(gh, target, formBody(form), titled(form.title))
+    // A folded body already holds the form and the report. A split one gets the form here and nowhere else.
+    if (fit === 'split') return last
+  } else if (fit === 'split') {
+    const explained = await confirmPrBody(gh, target, unused(report, form.lane, 'the report comment could not be confirmed'))
+    // The report is then the body, and nothing on the PR says why there is no form.
+    if (explained.status !== 'green') return { ...done, reportComment: 'unexplained' }
+  }
+  return done
+}
+
+// Writes a PR that is already open. `prForm` is passed only for a PR that is crew's: the form, or today's body,
+// which an earlier marked comment then repeats on a best-effort basis. `title` is passed when a form's title may be there.
+async function writeOpenPr(gh, identity, prForm, report, title) {
+  if (prForm?.text) return publishForm(gh, identity, prForm, report, { title })
+  const written = await confirmPrBody(gh, identity.target, legacyBody(report, prForm), titled(title))
+  if (written.status !== 'green' || !prForm) return written
+  return { ...written, ...reported(await writeReport(gh, identity, prForm.lane, report, { create: false })) }
 }
 
 const prTarget = (pr, repo) => [String(pr.number), '--repo', `github.com/${repo.join('/')}`]
@@ -798,17 +884,18 @@ export async function pushRepublish(input, deps = {}) {
   return { ...checked, head, parent: expectedHead, ciGraceMs: CI_NO_CHECKS_MS }
 }
 
-export async function updateRepublishedBody({ cwd, pr, body, closes = [], builderNotes }, deps = {}) {
+export async function updateRepublishedBody({ cwd, pr, body, closes = [], builderNotes, prForm, title, timeoutMs = DEFAULT_TIMEOUT_MS }, deps = {}) {
   const repo = ciRepo(pr), closing = issueList(closes)
-  if (!repo || !closing || typeof body !== 'string') return unmeasured('invalid-input')
-  const gh = (args) => runCommand({ cwd, command: 'gh', args, timeoutMs: DEFAULT_TIMEOUT_MS }, deps)
-  return confirmPrBody(gh, prTarget(pr, repo), composeLanePrBody({ body, closes: closing, refs: [], builderNotes }))
+  if (!repo || !closing || typeof body !== 'string' || (title !== undefined && !singleLine(title))) return unmeasured('invalid-input')
+  const gh = (args) => runCommand({ cwd, command: 'gh', args, timeoutMs }, deps)
+  const report = composeLanePrBody({ body, closes: closing, refs: [], builderNotes })
+  return writeOpenPr(gh, { target: prTarget(pr, repo), repo, number: pr.number }, prForm, report, title === undefined ? undefined : withoutIssueTokens(title))
 }
 
 // Pushes the lane branch (never forced) and opens its PR, or returns the PR already open. Every claim is read back.
 export async function openPullRequest(spec = {}, deps = {}) {
   return guarded(async () => {
-    const { cwd, branch, base, title, body = '', closes = [], refs = [], builderNotes, remote = 'origin', timeoutMs = DEFAULT_TIMEOUT_MS, suiteGate } = spec ?? {}
+    const { cwd, branch, base, title, body = '', closes = [], refs = [], builderNotes, prForm, remote = 'origin', timeoutMs = DEFAULT_TIMEOUT_MS, suiteGate } = spec ?? {}
     deps ??= {}
     const closing = issueList(closes)
     const referenced = issueList(refs)
@@ -828,16 +915,21 @@ export async function openPullRequest(spec = {}, deps = {}) {
     // null is unknown (failed, malformed or ambiguous query), never an absent PR.
     const openPrs = async () => {
       // Queried by head only: a PR the lane already has on another base must block a second, not hide behind --base.
-      const listed = await gh(['pr', 'list', '--state', 'open', '--head', branch, '--json', 'number,url,state,headRefName,baseRefName,isCrossRepository'])
+      const listed = await gh(['pr', 'list', '--state', 'open', '--head', branch, '--json', 'number,url,state,headRefName,baseRefName,isCrossRepository,body'])
       if (listed.status !== 'green') return null
       let records
       try { records = JSON.parse(listed.stdout) } catch { return null }
       if (!Array.isArray(records) || !records.every((record) => validPr(record, branch))) return null
-      return records.map(({ number, url, state, headRefName, baseRefName }) => ({ number, url, state, headRefName, baseRefName }))
+      // The body says whether crew opened the PR. It is not part of the PR the caller records.
+      return records.map(({ number, url, state, headRefName, baseRefName, body }) => ({ pr: { number, url, state, headRefName, baseRefName }, body }))
     }
     const existing = await openPrs()
     if (existing === null || existing.length > 1) return unmeasured('pr-unmeasured')
-    if (existing.length === 1 && existing[0].baseRefName !== base) return unmeasured('pr-unmeasured', { detail: `the open PR for ${branch} targets ${existing[0].baseRefName}, not ${base}`, pr: existing[0] })
+    if (existing.length === 1 && existing[0].pr.baseRefName !== base) return unmeasured('pr-unmeasured', { detail: `the open PR for ${branch} targets ${existing[0].pr.baseRefName}, not ${base}`, pr: existing[0].pr })
+    // Crew's: the body carries this lane's stamp. A lane's branch is its id. null is unknown, and stops before any write.
+    const lane = prForm?.lane ?? branch
+    const stamped = ({ body }) => typeof body === 'string' ? body.includes(formStamp(lane)) : null
+    if (existing.length === 1 && stamped(existing[0]) === null) return unmeasured('pr-unmeasured', { detail: 'the open PR body could not be read, so crew cannot tell whether it opened it' })
     const pushed = await confirmBranchPush(git, { remote, branch, head, pinned: suiteGate === 'ci' })
     if (pushed.status !== 'green') return pushed
     // Start the no-checks grace at remote confirmation, including the time spent opening the PR.
@@ -846,15 +938,28 @@ export async function openPullRequest(spec = {}, deps = {}) {
       grace?.watch(() => {})
       const evidence = () => grace ? { head, ciGraceMs: grace.remaining() } : {}
       const composedBody = composeLanePrBody({ body, closes: closing, refs: referenced, builderNotes })
-      if (existing.length === 1) {
-        const edited = await confirmPrBody(gh, [String(existing[0].number)], composedBody)
-        if (edited.status !== 'green') return edited
-        return { status: 'green', reason: null, pr: existing[0], reused: true, ...evidence() }
+      const form = prForm?.text ? prForm : null
+      const today = withoutIssueTokens(title)
+      const identity = (pr) => ({ target: [String(pr.number)], repo: ciRepo(pr), number: pr.number })
+      const outcome = (pr, reused, owned, { reportComment } = {}) => ({ status: 'green', reason: null, pr, reused, ...(owned ? { owned: true } : {}), ...(owned && (form || reused) ? { formShown: true } : {}), ...(reportComment ? { reportComment } : {}), ...evidence() })
+      // Writes an open PR that this call did not create. One that someone opened by hand keeps today's path.
+      const reuse = async (listed) => {
+        const { pr } = listed, owned = stamped(listed)
+        const edited = await writeOpenPr(gh, identity(pr), owned ? prForm ?? { lane } : undefined, composedBody, owned ? today : undefined)
+        return edited.status === 'green' ? outcome(pr, true, owned, edited) : edited
       }
-      await gh(['pr', 'create', '--base', base, '--head', branch, '--title', withoutIssueTokens(title), '--body', composedBody])
+      if (existing.length === 1) return await reuse(existing[0])
+      const fit = form ? formFit(form, composedBody) : null
+      const created = await gh(['pr', 'create', '--base', base, '--head', branch, '--title', fit === 'folded' ? form.title : today, '--body', form ? firstBody(fit, form, composedBody) : legacyBody(composedBody, prForm)])
       const confirmed = await openPrs() ?? []
-      if (confirmed.length !== 1 || confirmed[0].baseRefName !== base) return unmeasured('pr-unmeasured')
-      return { status: 'green', reason: null, pr: confirmed[0], reused: false, ...evidence() }
+      if (confirmed.length !== 1 || confirmed[0].pr.baseRefName !== base) return unmeasured('pr-unmeasured')
+      const [listed] = confirmed
+      // After a create that did not come back green, the stamp says whose the PR is, not that this text is on it. A
+      // stamped one is written like a reused one. Without the stamp it can be someone else's and is left as it is.
+      if (created.status !== 'green') return stamped(listed) ? await reuse(listed) : outcome(listed.pr, false, false)
+      const written = form ? await publishForm(gh, identity(listed.pr), form, composedBody, { written: true, title: today, fit }) : undefined
+      if (written && written.status !== 'green') return written
+      return outcome(listed.pr, false, true, written)
     } finally { grace?.stop() }
   })
 }

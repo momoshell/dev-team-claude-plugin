@@ -19,7 +19,7 @@ import { mergeReviewFindings, passedRerun } from './lane-core.mjs'
 import { main as lanes } from './lanes.mjs'
 import { showLane } from './show.mjs'
 import { resolveAgents } from './agents.mjs'
-import { composeLanePrBody, DIRTY_PATHS_MAX, runSuite } from './checks.mjs'
+import { composeLanePrBody, DIRTY_PATHS_MAX, openPullRequest, runSuite, updateRepublishedBody } from './checks.mjs'
 import { prepareBaseProof, proveTests } from './proof.mjs'
 
 const PR = { number: 73, url: 'https://example.test/pr/73', state: 'OPEN', headRefName: 'lane', baseRefName: 'main' }
@@ -216,6 +216,8 @@ function fakes(options = {}) {
     // Prediction fetches the explicit base ref, not the refresh or publishing sequence's next answer.
     run: (input) => input.args[0] === 'fetch' && input.args[1] === '--refmap=' ? green()
       : input.args[0] === 'check-ref-format' ? green()
+      : input.args.includes('ls-tree') && input.args.at(-1) === '.github/pull_request_template.md' ? { ...green(), stdout: options.template ? `100644 blob ${'1'.repeat(40)}\t.github/pull_request_template.md\n` : '' }
+      : input.args.includes('cat-file') && input.args.at(-1) === '1'.repeat(40) ? { ...green(), stdout: options.template }
       : input.args.at(-1) === `refs/remotes/origin/${spec.base}^{commit}` ? { ...green(), stdout: `${baseOid}\n` }
       : input.args[0] === 'commit-tree' ? { ...green(), stdout: `${checkoutHead}\n` }
       : input.args[0] === 'merge-tree' ? { ...green(), stdout: `${'e'.repeat(40)}\0` }
@@ -1711,7 +1713,7 @@ test('the loop imports only its pinned modules and only the lean bridge imports 
   const dir = fileURLToPath(new URL('.', import.meta.url))
   const source = readFileSync(join(dir, 'loop.mjs'), 'utf8')
   const specifiers = [...source.matchAll(/^(?:import|} from|export [^\n]* from)[^'\n]*'([^']+)'/gm)].map((m) => m[1]).sort()
-  assert.deepEqual(specifiers, ['./agents.mjs', './base-ci.mjs', './board.mjs', './checkpoint.mjs', './checks.mjs', './ci-learning.mjs', './lane-core.mjs', './lane-overlap.mjs', './loop-continuation.mjs', './onboard.mjs', './outward-check.mjs', './pause-state.mjs', './proof.mjs', './protocols.mjs', './review-continuity.mjs', 'node:async_hooks', 'node:crypto', 'node:fs/promises', 'node:path', 'node:util'])
+  assert.deepEqual(specifiers, ['./agents.mjs', './base-ci.mjs', './board.mjs', './checkpoint.mjs', './checks.mjs', './ci-learning.mjs', './lane-core.mjs', './lane-overlap.mjs', './loop-continuation.mjs', './onboard.mjs', './outward-check.mjs', './pause-state.mjs', './pr-template.mjs', './proof.mjs', './protocols.mjs', './review-continuity.mjs', 'node:async_hooks', 'node:crypto', 'node:fs/promises', 'node:path', 'node:util'])
   for (const [file, expected] of [
     ['board.mjs', ['./checks.mjs', './lane-core.mjs', './protocols.mjs', 'node:crypto', 'node:fs', 'node:path', 'node:timers/promises']],
     ['lane-overlap.mjs', ['./lane-core.mjs', './lean-source.mjs', './protocols.mjs', 'node:fs', 'node:path', 'node:util']],
@@ -1720,6 +1722,7 @@ test('the loop imports only its pinned modules and only the lean bridge imports 
     ['loop-continuation.mjs', ['./checkpoint.mjs', './lane-core.mjs', 'node:async_hooks', 'node:child_process', 'node:crypto', 'node:fs', 'node:path', 'node:v8']],
     ['pause-state.mjs', ['./run-pid.mjs', 'node:crypto', 'node:fs', 'node:path']],
     ['outward-check.mjs', ['./lane-core.mjs', './proof.mjs', './protocols.mjs', 'node:crypto', 'node:fs', 'node:fs/promises', 'node:path', 'node:timers/promises', 'node:util']],
+    ['pr-template.mjs', ['./checks.mjs']],
     ['review-continuity.mjs', ['./lane-core.mjs']],
     ['run-pid.mjs', ['./lean-journal-order.mjs', 'node:child_process', 'node:fs', 'node:path']],
   ]) {
@@ -2318,7 +2321,9 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
         ] },
       ] : []), { ...history[4], head: buildHead },
       { event: 'stage-end', stage: 'rebase', outcome: { status: 'green', head: repaired ? buildHead : head, onto: base } },
-      { event: 'stage-end', stage: 'publish', outcome: { status: 'green', pr } }, { event: 'pr', pr, ...(repaired ? { awaitingCi: true } : {}) })
+      { event: 'stage-end', stage: 'publish', outcome: { status: 'green', pr } },
+      // The recorded field counts only on a row that also proves crew opened the PR.
+      { event: 'pr', pr, ...(repaired ? { awaitingCi: true, owned: true, formShown: true } : {}), ...(republish === 'questionless' ? { formShown: true } : {}) })
     if (continuity || cleanRecheck) history.findLast((row) => row.status === 'reviewed').reviewerSnapshot = { base, tree: g('rev-parse', `${head}^{tree}`).trim() }
     if (finishHistory) {
       const finishBuild = { ...history[2], id: 'lane.builder.5', parsed: { ...history[2].parsed, id: 'lane.builder.5' } }
@@ -2590,6 +2595,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       assert.equal(finish.republish.builderSummary, how, republish)
       assert.deepEqual(finish.republish.bodySeed.notes.map(({ text }) => text), expectedNotes, republish)
       assert.equal(finish.republish.buildId, fixedBuild.id, republish)
+      assert.deepEqual([finish.republish.owned, finish.republish.formShown], [undefined, undefined], republish)
       assert.deepEqual(finish.republish.tests, [named], republish)
       return
     }
@@ -2599,6 +2605,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       assert.equal(finish.republish.buildId, repairId)
       assert.deepEqual(finish.republish.tests, repairTests)
       assert.equal(finish.republish.builderSummary, 'Build the published change')
+      assert.deepEqual([finish.republish.owned, finish.republish.formShown], [true, true])
       return
     }
     assert.equal(finish.planPath, (ci && !repairCi) || unavailable ? null : planPath)
@@ -4566,6 +4573,11 @@ test('a forged source or builder summary cannot forge a section or measurement i
   }
 })
 
+const FORM_TEMPLATE = '| Where | Before | Now | Proof |\n| --- | --- | --- | --- |\n**Needs:** nobody.\n**Not covered:**\n'
+const FORM_SHOWN = { file: 'lib.test.mjs', title: 'works' }
+const FORM_PARTS = { title: 'Say what changed', why: 'Why it changed.', needs: 'nobody', kind: 'Fix', live: 'on merge', notCovered: 'nothing', notes: [],
+  rows: [{ where: 'lib', before: 'a', now: 'b', tests: [FORM_SHOWN] }] }
+
 test('the PR body states proof and suite honestly when no test is named, the lane is mechanical, or proof is unmeasured', async () => {
   for (const mode of ['ci-repair', 'ci-cancel-failed-step', 'ci-cancel-mixed-steps', 'ci-cancel-sibling-failure', 'ci-cancel-clean-step', 'ci-wrong-head', 'ci-closed-red', 'ci-closed-green', 'none', 'mechanical', 'mechanical-named', 'unmeasured', 'repair', 'ci', 'ci-empty', 'ci-conflicting']) {
     const finish = ['unmeasured', 'repair'].includes(mode)
@@ -4879,6 +4891,178 @@ test('the PR body states proof and suite honestly when no test is named, the lan
   ]) {
     const body = composeLanePrBody({ ...publish, refs: [], builderNotes: { ...publish.builderNotes, text } })
     assert.equal(body.split('## Builder notes\n\n')[1], [prefix, cutNotice].filter(Boolean).join('\n\n'))
+  }
+  // With the repository's own form (#3044) the report moves to one comment, and a failed comment keeps it in the body.
+  const parts = { ...FORM_PARTS, notes: [{ touch: 'lib.mjs', know: 'the guard stays' }],
+    rows: [{ where: 'proved', before: 'a', now: 'b', tests: [FORM_SHOWN] }, { where: 'part proved', before: 'a', now: 'b', tests: [FORM_SHOWN, { file: 'other.test.mjs', title: 'unnamed' }] }] }
+  const formPr = { ...PR, url: 'https://github.com/o/r/pull/73' }
+  let report
+  // A part gh cannot take is invalid, not a stopped lane.
+  const unsendable = { long: { title: `#1 ${'t'.repeat(250)}` }, nul: { why: 'a NUL \0 separator' }, surrogate: { why: 'cut \ud83d' } }
+  for (const mode of ['confirmed', 'denied', 'unread', ...Object.keys(unsendable), 'moved', 'absent']) {
+    let body = '', title = '', opened = false
+    const writes = []
+    const comments = [{ id: 1, body: 'unrelated' }]
+    const run = async ({ command, args }) => {
+      const out = (value) => ({ ...green(), stdout: JSON.stringify(value) })
+      if (command === 'git') return args.includes('symbolic-ref') ? { ...green(), stdout: 'lane\n' }
+        : args.includes('rev-parse') ? { ...green(), stdout: `${(mode === 'moved' ? 'c' : 'a').repeat(40)}\n` }
+        : args.includes('ls-remote') ? { ...green(), stdout: `${'a'.repeat(40)}\trefs/heads/lane\n` }
+        : (args[0] === 'push' && writes.push(args), green())
+      if (['create', 'edit'].includes(args[1]) || args.includes('--method')) writes.push(args)
+      if (args[0] === 'api') {
+        const method = args.includes('--method') ? args[args.indexOf('--method') + 1] : 'GET'
+        if (method === 'GET') return out([comments])
+        if (mode === 'denied') return { ...green(), status: 'red', reason: 'exit-nonzero', code: 1 }
+        if (mode === 'unread') return green()
+        const text = args.at(-1).slice('body='.length)
+        if (method === 'POST') comments.push({ id: comments.length + 1, body: text })
+        else comments.find(({ id }) => args.at(-3).endsWith(`/${id}`)).body = text
+        return green()
+      }
+      if (args[1] === 'list') return out(opened ? [{ ...formPr, isCrossRepository: false, body }] : [])
+      if (args[1] === 'create') opened = true
+      if (args.includes('--title')) title = args[args.indexOf('--title') + 1]
+      if (args.includes('--body')) body = args.at(-1)
+      return out({ body })
+    }
+    const f = fakes({ template: mode === 'absent' ? '' : FORM_TEMPLATE,
+      edit: (v, request) => { if (request.prForm) v.details.prForm = { ...parts, ...unsendable[mode] } },
+      deps: { openPullRequest: (input) => openPullRequest(input, { run }) } })
+    const result = await f.go()
+    // The form was measured at one head, so a branch that moved publishes nothing, under the local suite gate too.
+    if (mode === 'moved') {
+      assert.deepEqual([result.status, result.reason, writes], ['stopped', 'push-unmeasured', []])
+      continue
+    }
+    assert.equal(result.status, 'done', `${mode}: ${result.reason}`)
+    const recorded = f.rows.find((row) => row.event === 'pr')
+    if (Object.hasOwn(unsendable, mode)) {
+      const problem = `Crew did not use the repository's pull request template: \`prForm.${Object.keys(unsendable[mode])[0]}\` is missing or invalid.`
+      assert.ok(body.startsWith(`${report}\n\n${problem} <!-- crew:pr-form `), body)
+      assert.equal(title, 'fix(crew): planned lane')
+      assert.equal(comments.length, 1)
+      continue
+    }
+    if (mode === 'absent') {
+      // Today's one write, and nothing else.
+      assert.deepEqual(writes, [['pr', 'create', '--base', 'main', '--head', 'lane', '--title', 'fix(crew): planned lane', '--body', report]])
+      assert.equal(comments.length, 1)
+      assert.ok(f.requests.every((request) => !request.prForm))
+      assert.equal(recorded.prForm, undefined)
+      continue
+    }
+    assert.equal(title, parts.title, mode)
+    const ordered = ['Why it changed.', '**Needs:** nobody.', '**Fix** · Live: on merge · Closes: #12', '| Where | Before | Now | Proof |', '| proved | a | b | test |', '| part proved | a | b | **none** |', '**Not covered:** nothing', '<summary>For agents: 1 note</summary>']
+    const positions = ordered.map((text) => body.indexOf(text))
+    assert.ok(positions.every((at, i) => at >= 0 && (i === 0 || at > positions[i - 1])), `${mode}: ${body}`)
+    if (mode !== 'confirmed') {
+      assert.ok(body.includes(`<summary>Crew report</summary>\n\n${report}\n\n</details>`), body)
+      assert.equal(comments.length, 1)
+      continue
+    }
+    assert.ok(!body.includes('## Verification'), body)
+    assert.equal(comments.length, 2)
+    report = comments[1].body.slice(comments[1].body.indexOf('\n') + 1)
+    assert.match(report, /^## Summary\nPurpose: [\s\S]*## Verification/)
+    assert.ok(report.startsWith(recorded.body), report)
+    // A republish edits that same comment.
+    const marker = comments[1].body.split('\n')[0]
+    const edited = await updateRepublishedBody({ cwd: '/virtual', pr: formPr, body: 'The new report', prForm: recorded.prForm }, { run })
+    assert.equal(edited.status, 'green')
+    assert.deepEqual(comments, [{ id: 1, body: 'unrelated' }, { id: 2, body: `${marker}\nThe new report` }])
+  }
+})
+
+test('a CI repair replaces an earlier form on a PR crew opened and leaves a hand-opened PR on the old path', async () => {
+  const head = 'a'.repeat(40), successor = 'b'.repeat(40), repairTree = 'f'.repeat(40)
+  const pr = { ...PR, url: 'https://github.com/o/r/pull/73' }
+  const marker = '<!-- crew:lane-report lane -->'
+  // 'left': an earlier run's form and comment are on the PR, and the template is now gone.
+  for (const [tier, mode] of [['mechanical', 'form'], ['build', 'hand'], ['build', 'left']]) {
+    const hand = mode === 'hand', left = mode === 'left'
+    let body = left ? '<!-- crew:pr-form lane -->' : 'Written by hand', title = left ? 'Form title' : 'By hand'
+    let opened = hand || left, remoteHead = head, localHead = head, dirty = false, staged = false, published = false, clock = 0
+    const comments = left ? [{ id: 1, body: `${marker}\nThe form's report` }] : [], edits = [], writes = []
+    const json = (value) => ({ ...green(), stdout: JSON.stringify(value) })
+    const host = (args) => {
+      if (args[0] === 'api' && args[1] === 'graphql') {
+        const state = remoteHead === head ? 'FAILURE' : 'SUCCESS'
+        const nodes = [{ __typename: 'StatusContext', context: 'test', isRequired: true, state, targetUrl: 'https://example.test/runs/1', createdAt: '2026-12-01T00:00:00Z' }]
+        return json({ data: { repository: { pullRequest: { headRefOid: remoteHead, baseRefName: 'main', state: 'OPEN', mergeable: 'MERGEABLE',
+          commits: { nodes: [{ commit: { oid: remoteHead, statusCheckRollup: { contexts: { pageInfo: { hasNextPage: false }, nodes } } } }] } } } } })
+      }
+      if (args[0] === 'api') {
+        if (!args.includes('--method')) return json([comments])
+        writes.push(args)
+        const text = args.at(-1).slice('body='.length)
+        if (args.includes('POST')) comments.push({ id: comments.length + 1, body: text })
+        else comments[0].body = text
+        return green()
+      }
+      if (args[1] === 'checks') return json([{ name: 'test', workflow: '', bucket: remoteHead === head ? 'fail' : 'pass', link: 'https://example.test/runs/1' }])
+      if (args[1] === 'list') return json(opened ? [{ ...pr, isCrossRepository: false, body }] : [])
+      if (args[1] === 'create') opened = true
+      if (args[1] === 'create' || args[1] === 'edit') {
+        writes.push(args)
+        if (args[1] === 'edit') edits.push(args)
+        if (args.includes('--title')) title = args[args.indexOf('--title') + 1]
+        body = args.at(-1)
+        return green()
+      }
+      return json({ body, headRefOid: remoteHead, baseRefName: 'main', state: 'OPEN' })
+    }
+    const git = (args) => {
+      if (args[0] === 'symbolic-ref') return { ...green(), stdout: 'lane\n' }
+      if (args[0] === 'rev-parse') return { ...green(), stdout: `${localHead}\n` }
+      if (args[0] === 'status') return { ...green(), stdout: dirty ? `${staged ? 'M ' : ' M'} lib.mjs\0` : '' }
+      if (args.includes('show')) return { ...green(), stdout: `${localHead} ${head} ${repairTree}\n` }
+      if (args[0] === 'ls-remote') return { ...green(), stdout: `${remoteHead}\trefs/heads/lane\n` }
+      if (args[0] === 'push') { if (args[2].includes(':')) remoteHead = args[2].split(':')[0]; return green() }
+      if (args.includes('add')) staged = true
+      return args[0] === 'check-ref-format' ? green() : null
+    }
+    const f = fakes({ template: left ? '' : FORM_TEMPLATE, bounds: { builder: 1, reviewer: 1 }, spec: { id: 'lane', suiteGate: 'ci', ciTimeoutMs: 60_000, ...(tier === 'mechanical' ? { tier } : {}) },
+      checkedTree: () => ({ ...green(), stdout: dirty ? repairTree : 'e'.repeat(40) }),
+      commit: () => { if (dirty) localHead = successor; dirty = staged = false; return { ...green(), head: localHead } },
+      edit: (v, request) => {
+        if (v.role !== 'builder') return
+        dirty = request.feedback.some(({ id }) => id === 'ci-repair')
+        if (tier === 'mechanical') v.details.subject = dirty ? 'fix: repaired' : 'fix: mechanical'
+        // A build-tier repair can leave the report's text as it was, so the comment is aged to show the repair's write.
+        if (left && dirty) comments[0].body = `${marker}\nBefore the repair`
+        // The repair turn names no parts, so the first turn's claims must not come back.
+        if (request.prForm && !dirty) v.details.prForm = FORM_PARTS
+      },
+      deps: { now: () => clock, sleep: async (ms) => { clock += Math.min(ms, 1_000) },
+        openPullRequest: async (input) => { const out = await openPullRequest(input, { run: async ({ command, args }) => command === 'gh' ? host(args) : git(args) ?? green() }); published = true; return out } } })
+    const run = f.deps.run
+    f.deps.run = (input) => (published ? input.command === 'gh' ? host(input.args) : git(input.args) : null) ?? run(input)
+    const result = await f.go()
+    assert.equal(result.status, 'done', `${tier}: ${result.reason}`)
+    const recorded = f.rows.find((row) => row.event === 'pr')
+    if (hand) {
+      assert.equal(title, 'By hand')
+      assert.ok(edits.length === 2 && edits.every((args) => !args.includes('--title') && args.at(-1).startsWith('## Summary') && !args.at(-1).includes('<!-- crew:')))
+      assert.deepEqual([writes.length, comments.length, recorded.prForm, recorded.owned, recorded.formShown], [2, 0, undefined, undefined, undefined])
+      continue
+    }
+    if (left) {
+      // The repaired report is in the body and in the one comment, under the subject this run first published.
+      assert.deepEqual([recorded.prForm, recorded.owned, recorded.formShown], [undefined, true, true])
+      assert.ok(edits.length === 2 && edits.every((args) => args.includes('--title')), JSON.stringify(edits))
+      assert.deepEqual([comments.length, title], [1, recorded.legacyTitle])
+      assert.ok(body.startsWith('## Summary'), body)
+      assert.equal(comments[0].body, `${marker}\n${body}`)
+      continue
+    }
+    assert.ok(recorded.prForm.text.includes('| lib | a | b | test |'))
+    assert.ok(body.includes('the builder returned no `prForm`') && !body.includes('| test |'), body)
+    assert.ok(body.startsWith('## Summary'), body)
+    // The form's title goes with its body: the PR takes back the subject it was first published under.
+    assert.deepEqual([title, recorded.legacyTitle], ['fix: mechanical', 'fix: mechanical'])
+    assert.equal(comments.length, 1)
+    assert.ok(body.startsWith(comments[0].body.slice(comments[0].body.indexOf('\n') + 1)), comments[0].body)
   }
 })
 

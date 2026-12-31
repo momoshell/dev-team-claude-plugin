@@ -1252,11 +1252,14 @@ test('overlapping decisions on one ready lane: the first claims it, the others a
 })
 
 // A scripted git remote and gh for the real openPullRequest: what gh create and gh pr edit are sent is what the PR carries.
-function ghLane({ open = null } = {}) {
+function ghLane({ open = null, raced = false } = {}) {
   const calls = []
   const sha = 'b'.repeat(40)
   const record = { number: 18, url: 'https://github.com/o/r/pull/18', state: 'OPEN', headRefName: 'lane9', baseRefName: 'main', isCrossRepository: false }
-  const prs = open ? [record] : []
+  // An open PR has a body, as any PR on the host does.
+  if (open) record.body = typeof open === 'string' ? open : 'by hand'
+  // `raced`: the open PR is listed only after a create, which fails.
+  const prs = open && !raced ? [record] : []
   const ok = (stdout = '') => ({ status: 'green', code: 0, reason: null, signal: null, timedOut: false, stdout, stderr: '' })
   const run = async (spec) => {
     calls.push(spec)
@@ -1267,8 +1270,13 @@ function ghLane({ open = null } = {}) {
       if (args[0] === 'ls-remote') return ok(`${sha}\trefs/heads/lane9\n`)
       return ok()
     }
+    if (args[0] === 'api') return ok('[[]]')
     if (args[1] === 'list') return ok(JSON.stringify(prs))
-    if (args[1] === 'create') { prs.push(record); return ok() }
+    if (args[1] === 'create') {
+      if (!raced) record.body = args[args.indexOf('--body') + 1]
+      prs.push(record)
+      return raced ? { ...ok(), status: 'red', code: 1, reason: 'exit' } : ok()
+    }
     if (args[1] === 'edit') { record.body = args[args.indexOf('--body') + 1]; return ok() }
     if (args[1] === 'view') return ok(JSON.stringify({ body: record.body }))
     throw new Error(`unexpected ${JSON.stringify(spec)}`)
@@ -1281,13 +1289,17 @@ const argOf = (args, flag) => args[args.indexOf(flag) + 1]
 test('--accept leaves the PR with the measured text, issue tokens stripped and issue numbers only on the trailer lines, also when it was already open (FD3, FD4)', async () => {
   const subject = 'fix: repair #42'
   const rows = (r) => r.rowsOf()
-  const lane = (open) => {
+  const lane = (open, raced) => {
     const r = ready()
     const specPath = join(r.f.taskDir, 'lean.json')
     writeFileSync(specPath, JSON.stringify({ ...JSON.parse(readFileSync(specPath, 'utf8')), closes: [91], refs: [92] }))
     writeFileSync(join(r.f.taskDir, 'journal.jsonl'), `${rows(r).map((row) => JSON.stringify(row.event === 'finish-ready' ? { ...row, subject, body: 'Fixes #42.' } : row)).join('\n')}\n`)
-    const g = ghLane({ open })
-    return { r, g, deps: { run: g.run, log: () => {}, openPullRequest: (input) => { assert.equal(Object.hasOwn(input, 'refs'), false); return openPullRequest(input, { run: g.run }) } } }
+    const g = ghLane({ open, raced })
+    return { r, g, deps: { run: g.run, log: () => {}, openPullRequest: (input) => {
+      assert.equal(Object.hasOwn(input, 'refs'), false)
+      assert.equal(input.head, input.prForm ? 'b'.repeat(40) : undefined)
+      return openPullRequest(input, { run: g.run })
+    } } }
   }
   const created = lane(false)
   try {
@@ -1322,6 +1334,48 @@ test('--accept leaves the PR with the measured text, issue tokens stripped and i
     await decideFinish({ lane: 'lane9', root: plain.r.f.root, choice: 'accept', deps: plain.deps })
     assert.equal(argOf(plain.g.gh('edit'), '--body'), 'plain body\n\nCloses: #91')
   } finally { cleanup(plain.r.f) }
+
+  // A PR opened by hand gets today's write: no form, no problem line, and no record of either.
+  for (const prForm of [{ lane: 'lane9', title: 'Form title', text: 'Form body' }, { lane: 'lane9', problem: 'Crew did not use it.' }]) {
+    const hand = lane(true)
+    try {
+      writeFileSync(join(hand.r.f.taskDir, 'journal.jsonl'), `${rows(hand.r).map((row) => JSON.stringify(row.event === 'finish-ready' ? { ...row, subject: 'fix: plain', body: 'plain body', prForm } : row)).join('\n')}\n`)
+      await decideFinish({ lane: 'lane9', root: hand.r.f.root, choice: 'accept', deps: hand.deps })
+      const writes = hand.g.calls.filter((call) => call.command === 'gh' && !['list', 'view'].includes(call.args[1]))
+      assert.ok(writes.length === 2 && writes.every((call) => argOf(call.args, '--body') === 'plain body\n\nCloses: #91'), JSON.stringify(writes.map((call) => call.args)))
+      const recorded = rows(hand.r).at(-2)
+      assert.deepEqual([recorded.event, recorded.prForm, recorded.owned, recorded.formShown], ['pr', undefined, undefined, undefined])
+    } finally { cleanup(hand.r.f) }
+  }
+
+  // A form too long for GitHub on a PR crew opened: one write, today's title, and the line stays in the body.
+  const long = lane('<!-- crew:pr-form lane9 -->')
+  try {
+    const prForm = { lane: 'lane9', title: 'Form title', text: 'f'.repeat(65_600) }
+    writeFileSync(join(long.r.f.taskDir, 'journal.jsonl'), `${rows(long.r).map((row) => JSON.stringify(row.event === 'finish-ready' ? { ...row, subject: 'fix: plain', body: 'plain body', prForm } : row)).join('\n')}\n`)
+    await decideFinish({ lane: 'lane9', root: long.r.f.root, choice: 'accept', deps: long.deps })
+    const writes = long.g.calls.filter((call) => call.command === 'gh' && call.args[1] === 'edit')
+    assert.equal(writes.length, 1)
+    assert.equal(argOf(writes[0].args, '--title'), 'fix: plain')
+    assert.match(argOf(writes[0].args, '--body'), /^plain body\n\nCloses: #91\n\n.*too long for GitHub\. <!-- crew:pr-form lane9 -->$/)
+    assert.deepEqual([rows(long.r).at(-2).legacyTitle, rows(long.r).at(-2).formShown], ['fix: plain', true])
+  } finally { cleanup(long.r.f) }
+
+  // The create fails on an earlier PR of this lane: the new text and notes are written to it once and recorded.
+  const raced = lane('<!-- crew:pr-form lane9 -->', true)
+  try {
+    const notes = join(raced.r.f.base, 'notes.md')
+    writeFileSync(notes, 'see #42')
+    const prForm = { lane: 'lane9', problem: 'Crew did not use it.' }
+    writeFileSync(join(raced.r.f.taskDir, 'journal.jsonl'), `${rows(raced.r).map((row) => JSON.stringify(row.event === 'finish-ready' ? { ...row, subject: 'fix: plain', body: 'plain body', prForm } : row)).join('\n')}\n`)
+    await decideFinish({ lane: 'lane9', root: raced.r.f.root, choice: 'accept', file: notes, deps: raced.deps })
+    const writes = raced.g.calls.filter((call) => call.command === 'gh' && call.args[1] === 'edit')
+    assert.equal(writes.length, 1)
+    assert.equal(argOf(writes[0].args, '--title'), 'fix: plain')
+    assert.equal(argOf(writes[0].args, '--body'), 'plain body\n\n## Operator notes\n\nsee issue 42\n\nCloses: #91\n\nCrew did not use it. <!-- crew:pr-form lane9 -->')
+    const recorded = rows(raced.r).at(-2)
+    assert.deepEqual([recorded.event, recorded.body, recorded.prForm, recorded.owned, recorded.formShown], ['pr', 'plain body\n\n## Operator notes\n\nsee #42', prForm, true, true])
+  } finally { cleanup(raced.r.f) }
 
   // A reused PR that cannot be updated records nothing and leaves the lane retryable.
   const stuck = lane(true)

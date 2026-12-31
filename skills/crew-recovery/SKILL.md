@@ -1,5 +1,6 @@
 ---
 name: crew-recovery
+user-invocable: false
 description: >-
   Load when a lean crew lane has stopped and you must read it, finish it, or
   close it out: crew show, crew lanes, the lane journal, crew finish with

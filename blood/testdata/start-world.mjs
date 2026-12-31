@@ -10,11 +10,14 @@ import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { admitLane } from '../../crew/active-lanes.mjs'
 import { projectHash } from '../../crew/onboard.mjs'
+import { auditScratch, exitOnStop, signalOwned, tidy } from './world-processes.mjs'
 
 const binary = resolve(process.argv[2])
 const scratch = realpathSync(process.argv[3])
 const repo = fileURLToPath(new URL('../../', import.meta.url))
 const pids = []
+process.on('exit', () => auditScratch(scratch))
+exitOnStop()
 
 const put = (path, text) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, text); return path }
 const BRIEF = `---
@@ -217,7 +220,10 @@ try {
   same('fetch fails', {}, [[go, 1, /cannot fetch main from origin/]], (w) => rmSync(join(w.root, 'origin.git'), { recursive: true }))
 
   let next = 0
-  await Promise.all(Array.from({ length: 4 }, async () => { while (next < cases.length) { const at = next++; await compare(at, ...cases[at]) } }))
+  // Every started comparison ends before a failure is raised, so none is still starting processes.
+  const drained = await Promise.allSettled(Array.from({ length: 4 }, async () => { while (next < cases.length) { const at = next++; await compare(at, ...cases[at]) } }))
+  const failed = drained.flatMap((one) => one.status === 'rejected' ? [one.reason] : [])
+  if (failed.length) throw new AggregateError(failed, 'start comparisons failed')
 
   // A lane Node started holds the only slot against Blood, and the other way round.
   for (const [first, second] of [['node', 'blood'], ['blood', 'node']]) {
@@ -245,10 +251,13 @@ try {
   child.stdout.on('data', (chunk) => { stdout += chunk })
   child.stderr.on('data', (chunk) => { stderr += chunk })
   const closed = new Promise((done) => child.on('close', done))
-  await sleep(1500)
-  assert.equal(child.exitCode, null, stderr)
-  assert.equal(existsSync(join(w.home, '.crew/dt-b1')), false, 'reserved without the lock')
-  release()
+  try {
+    await sleep(1500)
+    assert.equal(child.exitCode, null, stderr)
+    assert.equal(existsSync(join(w.home, '.crew/dt-b1')), false, 'reserved without the lock')
+  } finally {
+    release()
+  }
   assert.equal(await closed, 0, stderr)
   await launched(w, stdout)
 
@@ -265,5 +274,5 @@ try {
   assert.match(runLog(), /loop-result|crew lean:/)
   assert.doesNotMatch(runLog(), /fake loop/)
 } finally {
-  for (const pid of pids) try { process.kill(pid) } catch {}
+  tidy(() => signalOwned(scratch, pids, 'SIGTERM'))
 }

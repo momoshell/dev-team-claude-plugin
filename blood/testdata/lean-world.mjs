@@ -14,12 +14,18 @@ import test from 'node:test'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { proveTests } from '../../crew/proof.mjs'
+import { auditScratch, endOwned, exitOnStop, tidy } from './world-processes.mjs'
 
 const [crew, scratch, asked] = process.argv.slice(2)
 const wanted = asked === 'all' ? undefined : asked ?? ''
 const part = process.env.WORLD_WORKER
 const here = dirname(fileURLToPath(import.meta.url))
 const checkout = join(here, '..', '..')
+// The process that owns the scratch folder looks, once the workers have ended, for what any scene left.
+if (crew && !part) {
+  process.on('exit', () => auditScratch(scratch))
+  exitOnStop()
+}
 
 const agentSource = (task, work, mode) => `#!/usr/bin/env node
 const { spawn, spawnSync } = require('node:child_process')
@@ -2591,15 +2597,35 @@ if (mine()) {
 // A killed run is recorded `run-died` by the readers, as on Node, and leaves nothing to resume.
 if (mine()) {
   const lane = world('cont', 'cont-killed', 'dt-lane')
-  writeFileSync(join(lane.task, 'hold-builder'), '')
-  const run = launch(lane, BLOOD)
-  await until(() => existsSync(join(lane.task, 'held')), 'the builder was never held')
-  run.child.kill('SIGKILL')
-  writeFileSync(join(lane.task, 'release'), '')
-  assert.equal((await run.ended).signal, 'SIGKILL')
-  lane.readers()
-  assert.match(verb(lane, [crew, 'show', 'lane']).stdout, /run-died/)
-  assert.deepEqual(readdirSync(lane.task).filter((name) => name.startsWith('continuation-')), [])
+  // `assertion` fails the scene with its seat running; `leak` leaves one process only the working directory
+  // gives away and one only the command does, for the last check to find.
+  const probe = process.env.WORLD_CLEANUP_PROBE
+  let run
+  try {
+    writeFileSync(join(lane.task, 'hold-builder'), '')
+    run = launch(lane, BLOOD)
+    await until(() => existsSync(join(lane.task, 'held')), 'the builder was never held')
+    run.child.kill('SIGKILL')
+    assert.notEqual(probe, 'assertion', 'WORLD_CLEANUP_PROBE: forced assertion')
+    writeFileSync(join(lane.task, 'release'), '')
+    assert.equal((await run.ended).signal, 'SIGKILL')
+    lane.readers()
+    assert.match(verb(lane, [crew, 'show', 'lane']).stdout, /run-died/)
+    assert.deepEqual(readdirSync(lane.task).filter((name) => name.startsWith('continuation-')), [])
+  } finally {
+    // The killed crew ends no seat: the seat's group outlives it.
+    run?.child.kill('SIGKILL')
+    await run?.ended
+    tidy(() => endOwned(lane.root))
+  }
+  if (probe === 'leak') {
+    const pids = [['sleep', ['1800'], lane.root], [process.execPath, ['-e', 'setInterval(() => {}, 1000)', lane.root], checkout]].map(([program, args, cwd]) => {
+      const child = spawn(program, args, { cwd, detached: true, stdio: 'ignore' })
+      child.unref()
+      return child.pid
+    })
+    writeFileSync(join(scratch, 'probe.pids'), pids.join(' '))
+  }
 }
 
 // A stop signal ends the lane where it is: no rerun, no retry, no review, nothing committed or pushed.

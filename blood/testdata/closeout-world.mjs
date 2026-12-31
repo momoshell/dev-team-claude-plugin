@@ -11,6 +11,7 @@ import { availableParallelism, tmpdir } from 'node:os'
 import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { auditScratch, exitOnStop, signalOwned, tidy } from './world-processes.mjs'
 
 let [binary, scratchArg, only] = process.argv.slice(2)
 // One build serves every case of one source tree.
@@ -27,6 +28,7 @@ if (binary === '-') {
 }
 mkdirSync(scratchArg, { recursive: true })
 const scratch = realpathSync(scratchArg)
+process.on('exit', () => auditScratch(scratch))
 const crew = resolve(dirname(fileURLToPath(import.meta.url)), '../../bin/crew.mjs')
 const home = join(scratch, 'home'), lane = 'one'
 const checkout = join(home, 'checkout'), tree = join(home, `dt-${lane}`)
@@ -50,6 +52,8 @@ const committed = (...more) => [
   { event: 'envelope', stage: 'build', role: 'builder', id: 'b1', parsed: { role: 'builder', id: 'b1', status: 'done', summary: 's', details: { summary: 's' } }, defects: [] },
   { event: 'verdict', status: 'reviewed', verdict: 'pass' }, ...more, { event: 'commit' },
 ]
+// The journal a lane starts with, and the claim closeout takes itself: it is named after the last row.
+const standard = [...committed(), pr, done], lastClaim = `finish-${standard.length - 1}`
 const gh = (view, code = 0) => { write(join(home, 'gh.out'), typeof view === 'string' ? view : JSON.stringify(view)); write(join(home, 'gh.code'), String(code)) }
 const head = () => git(checkout, 'rev-parse', `refs/heads/${lane}`)
 const deadPid = spawnSync('true').pid
@@ -73,7 +77,7 @@ function build() {
   git(checkout, 'update-ref', `refs/remotes/origin/${lane}`, head())
   write(join(task, 'lean.json'), JSON.stringify({ id: lane, cwd: tree, branch: lane, base: 'main', tier: 'build' }))
   write(join(laneDir, lane, 'crew.json'), JSON.stringify({ members: { builder: {} } }))
-  rows(...committed(), pr, done)
+  rows(...standard)
   gh({ state: 'MERGED', headRefOid: head() })
 }
 
@@ -217,7 +221,7 @@ const refused = () => chmodSync(join(home, '.crew'), 0o555)
 
 // Seats and processes this script starts, each reparented so that its exit is seen.
 const alive = (pid) => /^[^Z]/.test((spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout ?? '').trim())
-const end = (pid) => { const was = alive(pid); if (was) process.kill(pid, 'SIGKILL'); return was }
+const end = (pid) => { const was = alive(pid); if (was) signalOwned(scratch, [pid]); return was }
 const SPAWN = 'const c = require("node:child_process").spawn(process.argv[1], process.argv.slice(2), { detached: true, stdio: "ignore" }); console.log(c.pid); c.unref()'
 // A copy of Homebrew's Node finds its library only through this name, which other systems ignore.
 const LIBS = { ...env, DYLD_LIBRARY_PATH: resolve(dirname(process.execPath), '../lib') }
@@ -355,11 +359,11 @@ const cases = {
     const fifo = (name) => () => execFileSync('mkfifo', [join(task, name)])
     const open = { event: 'stage-start', stage: 'build', at: 1 }, legacy = { ...pr, actor: 'operator', stage: 'operator' }
     for (const make of [linked, fifo]) {
-      compare('claim', make('finish-1.claim'), [lane], /is not stopped/)
+      compare('claim', make(`${lastClaim}.claim`), [lane], /is not stopped/)
       compare('claim, discard', then(journal(stopped), make('finish-0.claim')), discard, /is not stopped/)
       compare('claim of a dead run', then(journal(open), () => note('run.pid', `${deadPid}\n`), make('finish-1.claim')), discard, /is not stopped/)
       compare('other claim', make('finish-7.claim'), [lane], /is not stopped/)
-      compare('reclaim', then(() => note('finish-1.claim', `${deadPid}\n`), make('finish-1.reclaim')), [lane], /is not stopped/)
+      compare('reclaim', then(() => note(`${lastClaim}.claim`, `${deadPid}\n`), make(`${lastClaim}.reclaim`)), [lane], /is not stopped/)
       compare('run.pid', make('run.pid'), [lane], /is not stopped/)
       compare('run.pid of an open run', then(journal(open), make('run.pid')), discard, /is not stopped/)
       compare('run.pid before an operator PR', then(journal(open, legacy), closed, make('run.pid')), discard, /is not stopped/)
@@ -378,8 +382,8 @@ const cases = {
     // Nor can the claim become another kind of file between two reads: `ps` runs in between on macOS.
     if (process.platform === 'darwin') for (const [name, make] of [['link', 'ln -s "$saved" "$f"'], ['FIFO', 'mkfifo "$f"']]) {
       compare(`claim becomes a ${name}`, () => {
-        note('finish-1.claim', `${process.pid} 5\n`)
-        write(join(home, 'bin/ps'), `#!/bin/sh\nf='${task}/finish-1.claim' saved='${home}/saved'\ncase "$*" in *${process.pid}*) [ -e "$saved" ] || { mv "$f" "$saved"; ${make}; };; esac\nexec /bin/ps "$@"\n`); chmodSync(join(home, 'bin/ps'), 0o755)
+        note(`${lastClaim}.claim`, `${process.pid} 5\n`)
+        write(join(home, 'bin/ps'), `#!/bin/sh\nf='${task}/${lastClaim}.claim' saved='${home}/saved'\ncase "$*" in *${process.pid}*) [ -e "$saved" ] || { mv "$f" "$saved"; ${make}; };; esac\nexec /bin/ps "$@"\n`); chmodSync(join(home, 'bin/ps'), 0o755)
       }, [lane], /is not stopped/)
     }
     for (const file of ['finish-3.claim', 'finish-3.reclaim']) compare(file, () => { rows(stopped, pr); closed(); note(file, `${process.pid}\n`) }, discard)
@@ -618,7 +622,7 @@ const cases = {
       mkdirSync(dirname(beside)); linkSync(program, beside)
       // One that ends, one that ignores TERM, one in a folder whose name only starts like the worktree's, one that
       // only stands in the worktree, and one that becomes a program outside it on TERM: KILL is not for that one.
-      const pids = [startNode(program, ''), startNode(program, DEAF), startNode(beside, ''), start('/bin/sleep', ['30'], tree),
+      const pids = [startNode(program, ''), startNode(program, DEAF), startNode(beside, ''), start(process.execPath, ['-e', 'setInterval(() => {}, 1000)', scratch], tree),
         startNode(program, 'process.on("SIGTERM", () => process.execve("/bin/sleep", ["sleep", "30"], process.env))')]
       return () => pids.map(end)
     }
@@ -710,10 +714,12 @@ async function all() {
   if (failed.length) { console.error(failed.join('\n')); process.exitCode = 1 }
 }
 
-if (!only) await all()
-else try {
+if (!only) {
+  exitOnStop()
+  await all()
+} else try {
   cases[only]()
 } finally {
-  for (const pid of owned) { try { process.kill(pid, 'SIGKILL') } catch {} }
+  tidy(() => signalOwned(scratch, owned))
   if (existsSync(join(home, '.crew'))) chmodSync(join(home, '.crew'), 0o755)
 }

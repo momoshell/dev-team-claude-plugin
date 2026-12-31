@@ -17,5 +17,7 @@ test "crew start matches Node files, refusals, and last-slot admission" {
         for arg in ["testdata/start-world.mjs", "$root/crew", "$root/worlds"] { std.sys.arg(mut world, arg.clone()) }
         let ran = std.sys.Process.run_status(world)?
         assert ran.stderr == ""
+        assert ran.status is .Code
+        if ran.status is .Code { code } { assert code == 0 }
     }
 }

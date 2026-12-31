@@ -116,6 +116,16 @@ pub fn clean_env() -> Vec<str> needs { std.sys.Env } {
     out
 }
 
+/// `clean_env` for a command of `lane`: it sees its own lane's name, never one crew inherited.
+pub fn lane_env(lane: str) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for entry in clean_env() {
+        if !entry.starts_with("CREW_LANE=") { env.push(entry.clone()) }
+    }
+    env.push("CREW_LANE=$lane")
+    env
+}
+
 /// Whether the variable `name` points Git at another checkout, index, ref namespace, object store
 /// or configuration.
 pub fn redirects_git(name: str) -> bool {

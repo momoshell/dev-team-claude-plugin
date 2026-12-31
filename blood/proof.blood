@@ -1396,12 +1396,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Sig
 }
 
 fn state(input: Input, timeout_ms: u64) -> State needs { std.sys.Env } {
-    let env: Vec<str> = []
-    for entry in crew.checks.clean_env() {
-        if !entry.starts_with("CREW_LANE=") { env.push(entry.clone()) }
-    }
-    env.push("CREW_LANE=${text(input.spec, "id")}")
-    State { env, timeout_ms, setups: [] }
+    State { env: crew.checks.lane_env(text(input.spec, "id")), timeout_ms, setups: [] }
 }
 
 /// Whether the project has a proof entry with a `build`, so there is something to prepare.
@@ -1869,12 +1864,7 @@ fails { std.sys.IoError } {
     if commands.len() == 0 { return .None }
     crew.lean_turn.row(mut lane, "stage-start", .Some("base-fast-check"), [])
     let limit = (crew.record_json.integer(at(input.spec, "fastChecksTimeoutMs")) ?? 600000).to_u64()
-    let env: Vec<str> = []
-    for entry in crew.checks.clean_env() {
-        if !entry.starts_with("CREW_LANE=") { env.push(entry.clone()) }
-    }
-    env.push("CREW_LANE=${lane.id}")
-    let st = State { env, timeout_ms: limit, setups: [] }
+    let st = State { env: crew.checks.lane_env(lane.id), timeout_ms: limit, setups: [] }
     let scratch = Scratch { trees: [] }
     let r = runner(st, input.cwd, input.base)
     let watcher = crew.child.stop_signals()?

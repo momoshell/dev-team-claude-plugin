@@ -586,11 +586,7 @@ fails { Refused } {
     let program = if argv.len() > 0 { argv[0].clone() } else { "" }
     let args: Vec<str> = []
     for i in 1..argv.len() { args.push(argv[i].clone()) }
-    let env: Vec<str> = []
-    for entry in crew.checks.clean_env() {
-        if !entry.starts_with("CREW_LANE=") { env.push(entry.clone()) }
-    }
-    env.push("CREW_LANE=${lane.name}")
+    let env = crew.checks.lane_env(lane.name)
     let watcher = open_watcher()?
     let run = crew.checks.run(crew.checks.Spec { cwd: lane.worktree.clone(), program, args, env, timeout_ms: budgets.setup_ms },
         crew.checks.Controls { output_cap: crew.checks.OUTPUT_LIMIT_BYTES, probe: .Real, hold_stop: false, sleep_credit: true }, watcher)

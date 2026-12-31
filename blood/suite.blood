@@ -138,11 +138,7 @@ fails { std.sys.IoError } {
         if held is .Some(turn) { let _ = crew.suite_lock.release(turn) }
         return unlaunched(wait, mut result)
     }
-    let env: Vec<str> = []
-    for entry in crew.checks.clean_env() {
-        if !entry.starts_with("CREW_LANE=") { env.push(entry.clone()) }
-    }
-    env.push("CREW_LANE=$lane")
+    let env = crew.checks.lane_env(lane)
     let program = if locked { crew.seat_hooks.pinned("")? } else { words[0].clone() }
     let args: Vec<str> = []
     let errfile = "${crew.lane_core.text(spec, "taskDir") ?? cwd}/.suite-spawn-error-${std.sys.Clock.wall().ns}"

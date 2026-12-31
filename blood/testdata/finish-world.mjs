@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { projectHash } from '../../crew/onboard.mjs'
+import { withoutPending } from './pending-twins.mjs'
 
 const binary = resolve(process.argv[2])
 const scratch = realpathSync(process.argv[3])
@@ -80,7 +81,7 @@ const at = ${JSON.stringify(join(root, 'gh.json'))}
 const state = JSON.parse(fs.readFileSync(at))
 fs.appendFileSync(at + '.calls', JSON.stringify(args) + '\\n')
 if (process.env.GIT_DIR) fs.appendFileSync(at + '.redirected', process.env.GIT_DIR)
-const pr = { number: 4, url: 'https://github.com/o/r/pull/4', state: 'OPEN', headRefName: 'lane9', baseRefName: 'main', isCrossRepository: false }
+const pr = { number: 4, url: 'https://github.com/o/r/pull/4', state: 'OPEN', headRefName: 'lane9', baseRefName: 'main', isCrossRepository: false, body: '' }
 const body = () => args[args.indexOf('--body') + 1]
 if (args[0] === 'api') {
   if (state.labelFails) { console.error('no labels here'); process.exit(1) }
@@ -96,7 +97,7 @@ fs.writeFileSync(at, JSON.stringify(state))
   return git(cwd, 'rev-parse', 'HEAD')
 }
 
-const normalise = (w, text) => (w.secrets ?? []).reduce((out, secret) => out.replaceAll(secret, 'PGID'), text)
+const normalise = (w, text) => (w.secrets ?? []).reduce((out, secret) => out.replaceAll(secret, 'PGID'), w.node ? withoutPending(text) : text)
   .replaceAll(w.root, 'W')
   // V8's parse error text is Node's own; Blood says only that the JSON is invalid.
   .replace(/Expected property name or '\}' in JSON at position \d+ \(line \d+ column \d+\)/g, 'invalid JSON')
@@ -141,6 +142,7 @@ let at = 0
 function compare(name, options, steps) {
   const dir = join(scratch, `${at++}`)
   const [node, blood] = ['n', 'b'].map((side) => world(join(dir, side), options))
+  node.node = true
   for (const w of [node, blood]) w.secrets = options.setup?.(w)
   if (options.cut) writeFileSync(join(blood.task, 'journal.jsonl'), readFileSync(join(blood.task, 'journal.jsonl'), 'utf8').slice(0, -1))
   for (const [args, status, pattern] of steps) {

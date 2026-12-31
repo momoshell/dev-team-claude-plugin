@@ -5,6 +5,7 @@
 // it builds its checkout's binary and runs the groups that prove a bug fix.
 import { publishedOpenPoints } from '../../crew/finish.mjs'
 import { projectHash } from '../../crew/onboard.mjs'
+import { withoutPending } from './pending-twins.mjs'
 import { execFile, spawn, spawnSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
@@ -339,7 +340,7 @@ const args = process.argv.slice(2), open = ${JSON.stringify(join(root, 'pr.json'
 if (${JSON.stringify(mode.startsWith('republish') && !mode.includes('-ci-'))}) {
   const { execFileSync } = require('node:child_process')
   const root = ${JSON.stringify(root)}, url = 'https://github.com/o/r/pull/1'
-  const pr = { number: 1, url, state: 'OPEN', headRefName: 'lane', baseRefName: 'trunk', isCrossRepository: false }
+  const pr = { number: 1, url, state: 'OPEN', headRefName: 'lane', baseRefName: 'trunk', isCrossRepository: false, body: '' }
   appendFileSync(root + '/gh.log', JSON.stringify(args) + '\\n')
   if (args[1] === 'list') process.stdout.write(existsSync(open) ? readFileSync(open, 'utf8') : '[]')
   else if (args[1] === 'create') writeFileSync(open, JSON.stringify([pr]))
@@ -355,7 +356,7 @@ if (${JSON.stringify(/(^|-)ci-/.test(mode))}) {
   const rerun = existsSync(root + '/rerun')
   appendFileSync(root + '/gh.log', JSON.stringify(args) + '\\n')
   if (args[1] === 'list' && args[0] === 'pr') say(existsSync(open) ? readFileSync(open, 'utf8') : '[]')
-  else if (args[1] === 'create') { writeFileSync(root + '/first', head()); writeFileSync(open, JSON.stringify([{ number: 1, url, state: 'OPEN', headRefName: 'lane', baseRefName: 'trunk', isCrossRepository: false }])) }
+  else if (args[1] === 'create') { writeFileSync(root + '/first', head()); writeFileSync(open, JSON.stringify([{ number: 1, url, state: 'OPEN', headRefName: 'lane', baseRefName: 'trunk', isCrossRepository: false, body: '' }])) }
   else if (args[1] === 'edit') writeFileSync(root + '/body', args[args.indexOf('--body') + 1])
   else if (args[1] === 'graphql') {
     // GitHub refuses a query whose braces do not close.
@@ -377,14 +378,14 @@ if (${JSON.stringify(/(^|-)ci-/.test(mode))}) {
   process.exit(0)
 }
 appendFileSync(${JSON.stringify(join(root, 'gh.log'))}, JSON.stringify(args) + '\\n')
-if (args[1] === 'list') process.stdout.write(existsSync(open) ? readFileSync(open) : ${JSON.stringify(mode === 'other-base' ? '[{"number":2,"url":"https://example.invalid/pr/2","state":"OPEN","headRefName":"lane","baseRefName":"main","isCrossRepository":false}]' : '[]')})
+if (args[1] === 'list') process.stdout.write(existsSync(open) ? readFileSync(open) : ${JSON.stringify(mode === 'other-base' ? '[{"number":2,"url":"https://example.invalid/pr/2","state":"OPEN","headRefName":"lane","baseRefName":"main","isCrossRepository":false,"body":""}]' : '[]')})
 else {
   const task = ${JSON.stringify(task)}
   if (args[1] === 'create' && existsSync(task + '/hold-gh')) {
     writeFileSync(task + '/held', '')
     for (let i = 0; i < 1500 && !existsSync(task + '/release'); i++) require('node:child_process').spawnSync('sleep', ['0.02'])
   }
-  writeFileSync(open, JSON.stringify([{ number: 1, url: 'https://example.invalid/pr/1', state: 'OPEN', headRefName: 'lane', baseRefName: 'trunk', isCrossRepository: false }]))
+  writeFileSync(open, JSON.stringify([{ number: 1, url: 'https://example.invalid/pr/1', state: 'OPEN', headRefName: 'lane', baseRefName: 'trunk', isCrossRepository: false, body: '' }]))
 }
 `
   writeFileSync(join(bin, 'claude-agent-acp'), agentSource(task, work, mode))
@@ -454,7 +455,8 @@ exec '${real}' "$@"
     return spawnSync(crew, ['lean', specPath], { cwd: work, env: flag ? { ...env, CREW_BLOOD_LOOP: '1' } : env, encoding: 'utf8', timeout: 90000 })
   }
   const journal = join(task, 'journal.jsonl')
-  const rows = () => existsSync(journal) ? readFileSync(journal, 'utf8').trim().split('\n').map((line) => JSON.parse(line)) : []
+  let byNode = false
+  const rows = () => existsSync(journal) ? (byNode ? withoutPending : String)(readFileSync(journal, 'utf8')).trim().split('\n').map((line) => JSON.parse(line)) : []
   // What each runtime's `lanes`, `show` and `steps` print over this lane.
   const read = (program, args) => {
     const ran = spawnSync(program, args, { cwd: work, env, encoding: 'utf8', timeout: 60000 })
@@ -463,6 +465,7 @@ exec '${real}' "$@"
   const readers = () => {
     for (const args of [['lanes'], ['show', 'lane'], ['steps']]) {
       const node = read(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args])
+      node.stdout = withoutPending(node.stdout)
       assert.equal(node.status, 0, `${mode}: ${args}: ${node.stderr}`)
       assert.deepEqual(read(crew, args), node, `${mode}: ${args}`)
     }
@@ -485,6 +488,7 @@ exec '${real}' "$@"
   }
 
   const node = (changes = {}, ...how) => {
+    byNode = true
     writeFileSync(specPath, JSON.stringify({ ...spec, ...changes }))
     return spawnSync(process.execPath, [join(here, 'node-lane.mjs'), specPath, join(bin, 'claude-agent-acp'), ...how], { cwd: work, env, encoding: 'utf8', timeout: 90000 })
   }

@@ -13,7 +13,7 @@ Read this file before writing Blood here.
 
 ## Where to read the language
 
-See [the Blood skill](../skills/blood/SKILL.md): what to read first, the usual compiler messages and their fixes, and the order of commands.
+See [the Blood skill](../skills/blood/SKILL.md): what to read first, the usual compiler messages and their fixes, and the order of commands. The traps that cost earlier work are in [its trap list](../skills/blood/TRAPS.md).
 
 ## Commands
 
@@ -151,24 +151,3 @@ writes something unreadable, or leaves a `subscribe` unanswered (5 seconds for t
 5. Commit no archived lane journal. Fixtures are synthetic.
 6. A comparison fixture reaches every branch of the output. `lanes` passed its own tests with a wrong latest stage, because no fixture lane had a finished stage.
 7. `blood lint` may report `unwired_export` for code a later feature wires in. Any other warning is fixed.
-
-## What the spike ran into
-
-Each line is a compile error or a failed run from writing the first 11 tests.
-
-- **A linear value must be consumed on every exit path.** A child process (`std.sys.IoChild`) and a `TempDir` are linear. If a `?` can exit before the value is consumed, the compiler reports `linear_not_consumed`. Put the cleanup in a `defer` right after creating the value: `defer std.sys.IoChild.abort(move child)`.
-- **Do not `move` a value after an `errdefer` that moves it.** The compiler reports `use_after_move`. Let the caller own the value and pass it as `mut`.
-- **`try` takes one failure type.** For a call that can fail in more than one way, write `try { ... } catch { MyError.X => value, _ => ? }`.
-- **A catch arm that swallows every error is a lint warning** (`silent_catch`). Rethrow with `_ => ?`.
-- **`get_view` returns a view.** To keep a JSON value, call `.to_owned()` on it, not `.clone()`.
-- **Name each layer in `provide`.** `provide { std.sys.Host, std.sys.Signals.Test }` is refused as `ambiguous_provider`. List the layers one by one.
-- **Open a signal watcher before anything can send the signal.** A signal that arrives before `std.sys.Signals.open` is lost, and the loop waiting for it never ends.
-- **A test that times out leaves its child processes running** when they are in their own process group. After a timeout, look for them and stop them.
-- **`read_stdout_within` appends** to the buffer it is given, returns 0 at end of input and fails with `TimedOut`.
-- **`IoChild.abort` stops the whole process group**, not only the child.
-- **Writing to a child that already exited fails with `IoKind.BrokenPipe`.** Whether that happens depends on timing, so a test can pass for hours and then fail under load. Write through `crew.acp.write_open`, which reports it as closed.
-- **A bare number sometimes needs a type.** `let first = if a { 1 } else { 0 }` is refused as `untyped_literal`. Write `let first: u64 = ...`.
-- **To set a child's environment, assign `cmd.env = .Some(["KEY=value", ...].to_vec())`.** It replaces the whole environment, so copy `std.sys.Env.vars()` first when the child needs the rest. `crew.checks.clean_env()` returns the one a suite command gets.
-- **In a Node test double, read standard input with a `line` handler**, not `for await`. A loop body that waits for the next line never gets it.
-
-- **`Vec.take(mut v, i)` does not shrink the vector.** It leaves the type's default value at `i`. To drop an element, use `std.Vec.remove(mut v, i)`.

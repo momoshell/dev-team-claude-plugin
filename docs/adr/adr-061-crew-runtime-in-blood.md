@@ -17,7 +17,7 @@ Three programs outside the crew cannot move: `claude-agent-acp` and pi are Node 
 3. **Each agent gets one bridge**, built for the way that agent lets outside code in. A new agent gets a new bridge. There is no generic plugin layer.
    - claude: hooks are subcommands of the binary, and the runtime answers permission requests over ACP.
    - pi: one forwarder extension in TypeScript passes each tool call, tool result and tool run to the binary and applies the answer. It holds no rule and imports no crew module.
-   - muse: the launch spec and the MCP server are Blood.
+   - muse (dropped from the port on 2026-12-29, as were the skeleton read and the advisor): the launch spec and the MCP server are Blood. Until cutover (F31, #2980) deletes it, a pi builder can still be granted the TypeScript advisor.
 4. **The visualizer server stays a small Node server.** It imports no crew module. It keeps one long-running `crew serve` child, which gives it both one-off answers and events, one JSON line per message.
 5. **On-disk formats do not change.** Journals, `lean.json`, the project record and session files keep their shape, so a lane started by one runtime can be read by the other.
 6. **The work lands on `integration/blood`.** `main` takes crew changes with no limit meanwhile and is merged into the branch at each phase boundary.
@@ -32,7 +32,7 @@ Three programs outside the crew cannot move: `claude-agent-acp` and pi are Node 
 
 ## Known limits
 
-- Whether Blood can limit a package to tests only has not been checked. F14 (#2963) checks it before adding `pkg/verify`.
+- Blood can limit a package to tests only: `blood/package.blood` declares `pkg/verify` under `test_deps`, apart from the runtime `deps`.
 - Blood had breaking changes in five of its eight releases from 22 to 28 December 2026.
 - Its `SECURITY.md` says the ownership checker "still accepts some unsafe programs".
 - Node stays installed on every machine, for `claude-agent-acp`, pi and the Svelte build.

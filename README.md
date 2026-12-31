@@ -72,7 +72,7 @@ outside the plugin directory.
 There are two ways to use it:
 
 - **Skills only.** Nothing else to set up. The knowledge skills (`pr-review`,
-  `qa-test-writing`, `test-economy`, `test-strength`, `backend-node`, `frontend-svelte`, `ui-design`, `ux`, `code-less`, `prose-plain`)
+  `qa-test-writing`, `test-economy`, `test-strength`, `backend-node`, `frontend-svelte`, `ui-design`, `ux`, `code-less`, `prose-plain`, `blood`)
   work in any repo. Most repos stop here. The plugin registers the crew gate hooks (ADR-059); they do nothing outside a git checkout, in a crew seat, or without the Blood `crew` on `PATH`.
 - **The crew runtime.** Lanes need one clone of this repo and Node 26 or newer
   (`engines` in `package.json`). Claude seats need Claude Code 2.1.295 or later.
@@ -109,7 +109,7 @@ before its first lane.
   a citation, and code reruns the saved tests.
 - **`skills/`, `commands/`** — the operating knowledge as Claude Code surfaces.
   The knowledge skills (`pr-review`, `qa-test-writing`, `test-economy`, `test-strength`, `backend-node`,
-  `frontend-svelte`, `ui-design`, `ux`, `code-less`, `prose-plain`)
+  `frontend-svelte`, `ui-design`, `ux`, `code-less`, `prose-plain`, `blood`)
   work in any repo the moment the plugin is installed; the runtime skills
   (`lane-brief`, `crew-recovery`, `devops`) drive the crew CLI and need
   this source tree. Use [`phase-plan`](skills/phase-plan/SKILL.md) to cut a phase,

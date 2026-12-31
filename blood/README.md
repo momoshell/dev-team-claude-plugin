@@ -2,7 +2,7 @@
 
 This folder holds the port of the crew runtime to the Blood language. The plan is `PLAN.md`. The work is tracked in epic #2940.
 
-Read this file before writing Blood here. Models were not trained on Blood, so do not write it from memory.
+Read this file before writing Blood here.
 
 ## Toolchain
 
@@ -13,16 +13,7 @@ Read this file before writing Blood here. Models were not trained on Blood, so d
 
 ## Where to read the language
 
-The toolchain ships its own documentation. Read it there; it matches the pinned version.
-
-| Need | Read |
-|---|---|
-| Syntax, a "write this, not that" table, everyday signatures | `~/.blood/toolchains/v0.0.26/share/skill/SKILL.md` |
-| One topic: `effects`, `ownership`, `testing`, `traps`, `packages`, `style` | `~/.blood/toolchains/v0.0.26/share/guide/<topic>.md`, or `blood guide <topic>` |
-| The exact signature of a standard library function | Search `share/skill/std.sig` for its name |
-| The same for a package such as `jsonrpc` or `verify` | Search `share/skill/pkg.sig` |
-
-Check a signature in `std.sig` before calling a function. A guessed name costs a compile round.
+See [the Blood skill](../skills/blood/SKILL.md): what to read first, the usual compiler messages and their fixes, and the order of commands.
 
 ## Commands
 
@@ -30,9 +21,9 @@ Run them in this folder.
 
 | Command | Use |
 |---|---|
-| `blood test` | The inner loop. It compiles what the tests reach and runs them |
+| `blood test` | Every test. It compiles what the tests reach and runs them |
 | `blood test -k TEXT` | Only the tests whose name contains TEXT. Exit 2 means none matched |
-| `blood check` and `blood lint` | Once, before returning the work. Both must be clean |
+| `blood check` and `blood lint` | Once, before returning the work. Both must be clean, apart from the `unwired_export` that rule 7 below accepts |
 | `blood build` | Builds the `crew` binary |
 | `blood build crew.main -o /tmp/crew-blood && node testdata/dispatch-check.mjs /tmp/crew-blood` | The dispatch gate, run by hand on a built binary. It expects the verbs in its `PORTED` list to run natively and every other verb's malformed command line to be refused as not ported under `CREW_NO_NODE=1`, so porting a verb adds it to that list. `onboard` runs natively, `--boards` and `--board <draft.json>` too; only a roster with a muse seat goes to Node whole, with a line on standard error, and `CREW_NO_NODE=1` refuses that one case. It also runs the two board setup commands, the card moves, `record-pr` and `show` beside Node on one scripted `gh`, and times their limits through `crew.board_gate.main`, which it builds; the hang cases take about two minutes. `start` is native up to the launch and starts the Node loop even under `CREW_NO_NODE=1`, unless `CREW_BLOOD_LOOP=1` is set. `lean` is checked for its usage and flag refusal. It also runs one claude `seat-turn` against `testdata/seat-replay.mjs` and one pi `seat-turn` against `testdata/pi-double.mjs`. It runs `ci-checks list` and `accept` on a synthetic project and compares them with Node, including the question on an open standard input and a relative `TMPDIR` |
 | `node --test testdata/dispatch-check.mjs` | The two checks of that gate that need no built binary: each builds `crew.main`; one compares a `crew onboard --board` install and refusal with Node, the other has Node's `show` read the board row `crew record-pr` wrote |
@@ -157,4 +148,3 @@ Each line is a compile error or a failed run from writing the first 11 tests.
 ## Not known yet
 
 - `pkg/verify` is untried in this folder.
-- Whether a read-only seat can run `blood guide`. If it cannot, it reads the files under `share/guide/`.

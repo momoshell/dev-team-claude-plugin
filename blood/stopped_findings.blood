@@ -1,0 +1,668 @@
+/// The open findings `crew show` and `crew finish` list for a stopped lane, as `stoppedFindingsReport`
+/// in `crew/finish.mjs` does. It reads the journal's rows, `lean.json` and the previous `finish.json`,
+/// and writes nothing.
+namespace crew.stopped_findings
+
+/// One stop of a lane, as its caller read the journal.
+pub struct Stopped {
+    pub task: str
+    /// The lane folder `lean.json` and `finish.json` must resolve inside, as `show` requires. `crew finish`
+    /// reads them wherever they lead, as Node does.
+    pub inside: Option<str>
+    /// Every row of the journal.
+    pub rows: Vec<std.json.Value>
+    /// The index of the stop's row, or the row count where no row records it.
+    pub at: u64
+    pub reason: str
+    /// The journal's lines before the stop that are no row.
+    pub skipped: Vec<u64>
+}
+
+/// The place of a tier in the order they are raised, and 0 for what is no tier.
+pub fn rank(tier: str) -> u64 {
+    if tier == "mechanical" { 1 } else if tier == "build" { 2 } else if tier == "judge" { 3 } else { 0 }
+}
+
+struct Unread {
+    message: str
+}
+
+fn get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    crew.published_points.get(v, key)
+}
+
+fn member(v: Option<std.json.Value>, key: str) -> Option<std.json.Value> {
+    let .Some(got) = v else { return .None }
+    get(got, key)
+}
+
+fn text(v: std.json.Value, key: str) -> str {
+    crew.lane_core.text(v, key) ?? ""
+}
+
+fn is(v: std.json.Value, key: str, want: str) -> bool {
+    crew.lane_core.is(v, key, want)
+}
+
+fn truthy(v: Option<std.json.Value>) -> bool {
+    crew.published_points.truthy(v)
+}
+
+fn line_of(value: str) -> str {
+    crew.published_points.terminal(value)
+}
+
+fn items(v: Option<std.json.Value>) -> Vec<std.json.Value> {
+    crew.published_points.items_of(v)
+}
+
+/// `===`: two objects or lists of two rows are never the same one.
+fn strict(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    let .Some(x) = a else { return b is .None }
+    let .Some(y) = b else { return false }
+    !x.is_object() && !x.is_array() && crew.published_points.same(x, y)
+}
+
+fn without(list: Vec<str>, gone: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in list {
+        if one != gone { out.push(one.clone()) }
+    }
+    out
+}
+
+fn has_valid_id(finding: std.json.Value) -> bool {
+    crew.published_points.finding_id(finding) is .Some(_)
+}
+
+// ---- what the rows record about their reviews ----
+
+struct Attempt {
+    part: str
+    row: std.json.Value
+}
+
+/// One review of a seat: its turns, the last return of each part (`""` is unsplit) and its stage-end.
+struct Review {
+    role: str
+    /// Each turn's ID as a key, and its name.
+    turns: Vec<(str, str)>
+    returned: Vec<str>
+    attempts: Vec<Attempt>
+    end: Option<std.json.Value>
+}
+
+fn blank(role: str) -> Review {
+    Review { role: role.clone(), turns: [], returned: [], attempts: [], end: .None }
+}
+
+/// The key of a row's `id` in a set.
+fn id_key(row: std.json.Value, at: u64) -> str {
+    let .Some(id) = get(row, "id") else { return "" }
+    if id.is_object() || id.is_array() { return "@$at" }
+    "=${id.encode()}"
+}
+
+/// The newest review of `role`. One with its stage-end takes no more rows: the next stage-start was lost.
+fn current(mut waiting: Vec<Review>, role: str) -> u64 {
+    let last: u64 = 0
+    for i in 0..waiting.len() {
+        if waiting[i].role == role { last = i }
+    }
+    if !truthy(waiting[last].end.clone()) { return last }
+    waiting.push(blank(role))
+    waiting.len() - 1
+}
+
+fn accepting_end(end: Option<std.json.Value>) -> bool {
+    truthy(member(end, "envelope")) && !truthy(member(end, "reused")) && !truthy(member(end, "halt"))
+}
+
+/// Its own stage-end proves the loop accepted no review, so it owes no verdict.
+fn refused_end(end: Option<std.json.Value>) -> bool {
+    truthy(end) && (truthy(member(end, "halt")) || truthy(member(end, "threw")) || !truthy(member(end, "envelope")))
+}
+
+/// `findings_omitted`: an absent count is 0, and any other value that is not a count is unknown.
+fn omitted_count(details: Option<std.json.Value>) -> Option<u64> {
+    let .Some(got) = details else { return .Some(0) }
+    if get(got, "findings_omitted") is .None { return .Some(0) }
+    crew.lane_core.safe_uint(got, "findings_omitted")
+}
+
+fn review_name(role: str, part: str) -> str {
+    if part.is_empty() { role.clone() } else { "$role part ${line_of(part)}" }
+}
+
+fn turn_name(role: str, id: Option<std.json.Value>) -> str {
+    let named = if id is .Some(value) { line_of(value.as_str() ?? "") } else { "" }
+    if named.is_empty() { "$role turn" } else { "$role turn $named" }
+}
+
+fn attempt_of(review: Review, part: str) -> Option<std.json.Value> {
+    for one in review.attempts {
+        if one.part == part { return .Some(one.row.clone()) }
+    }
+    .None
+}
+
+/// The details of a return the loop accepted.
+fn attempt_details(row: std.json.Value) -> Option<std.json.Value> {
+    let parsed = get(row, "parsed")
+    let listed = if get(row, "defects") is .Some(defects) { defects.is_array() && defects.len() == 0 } else { false }
+    let unfailed = if get(row, "error") is .Some(error) { error.is_null() } else { false }
+    if !listed || !unfailed || !is(parsed.clone() ?? .Null, "status", "done") || !strict(member(parsed, "id"), get(row, "id")) { return .None }
+    member(parsed, "details")
+}
+
+struct Omitted {
+    count: u64
+    unknown: Vec<str>
+}
+
+/// The omitted count of a verdict whose stage-end gives none, from that review's returns.
+fn recorded_omissions(review: Review, verdict: std.json.Value) -> Omitted {
+    let out = Omitted { count: 0, unknown: [] }
+    if review.turns.len() == 0 && review.attempts.len() == 0 && !accepting_end(review.end) { return out }
+    let split = false
+    for one in review.attempts {
+        if !one.part.is_empty() { split = true }
+    }
+    let seam = member(attempt_of(review, "seam"), "reviewAssignment")
+    let parts = member(seam, "parts")
+    let listed = if parts is .Some(got) { got.is_array() } else { false }
+    // A part that is no text matches no return.
+    let expected: Vec<(str, bool)> = []
+    if !split {
+        expected.push(("", true))
+    } else {
+        if listed {
+            for part in items(parts) {
+                let id = member(.Some(part.clone()), "id")
+                let name: Option<str> = .None
+                if id is .Some(value) && value.as_str() is .Some(found) { name = .Some(found.clone()) }
+                let named = name is .Some(_)
+                expected.push(((name ?? "").clone(), named))
+            }
+        }
+        expected.push(("seam", true))
+    }
+    for (part, named) in expected {
+        let row: Option<std.json.Value> = if named { attempt_of(review, part) } else { .None }
+        let count: Option<u64> = .None
+        if row is .Some(found) && attempt_details(found) is .Some(details) && truthy(.Some(details.clone())) {
+            // Combined IDs are rewritten, so a part is matched by its round and an unsplit return by what it said.
+            let matches = if split {
+                listed && strict(member(get(found, "reviewAssignment"), "roundId"), member(seam, "roundId"))
+            } else {
+                strict(get(details, "verdict"), get(verdict, "verdict"))
+                    && crew.published_points.same(get(details, "findings") ?? .Null, get(verdict, "findings") ?? .Null)
+            }
+            if matches { count = omitted_count(.Some(details)) }
+        }
+        if count is .Some(n) { out.count += n } else { out.unknown.push(review_name(review.role, part)) }
+    }
+    out
+}
+
+/// A seat's newest verdict.
+struct Latest {
+    role: str
+    findings: Vec<std.json.Value>
+    omitted: u64
+    unknown: Vec<str>
+}
+
+fn drop_latest(latest: Vec<Latest>, role: str) -> Vec<Latest> {
+    let out: Vec<Latest> = []
+    for one in latest {
+        if one.role != role { out.push(one.clone()) }
+    }
+    out
+}
+
+fn set_latest(mut latest: Vec<Latest>, move found: Latest) {
+    for i in 0..latest.len() {
+        if latest[i].role == found.role {
+            latest[i] = found
+            return
+        }
+    }
+    latest.push(found)
+}
+
+/// The outward scan the rows are in.
+struct Scan {
+    id: Option<std.json.Value>
+    ended: bool
+    returned: bool
+}
+
+fn blank_scan() -> Scan {
+    Scan { id: .None, ended: false, returned: false }
+}
+
+/// A scan that ran and has no envelope row.
+struct Lost {
+    id: Option<std.json.Value>
+    why: str
+}
+
+/// A scan with its stage-end takes no more rows, nor does one with another id: the next stage-start was lost.
+fn scan_row(mut scan: Scan, id: Option<std.json.Value>) {
+    if scan.ended || (id is .Some(_) && scan.id is .Some(_) && !strict(scan.id, id)) { scan = blank_scan() }
+    let unnamed = if scan.id is .Some(known) { known.is_null() } else { true }
+    if unnamed { scan.id = id.clone() }
+}
+
+/// What the rows record about their reviews beyond what a finish pass imports.
+struct Evidence {
+    reviewed: bool
+    /// The seats with no verdict since a builder turn ended.
+    stale: Vec<str>
+    latest: Vec<Latest>
+    advisories: Vec<crew.published_points.Seated>
+    records: Vec<str>
+    lost: Option<str>
+}
+
+fn evidence(rows: Vec<std.json.Value>) -> Evidence {
+    let roles: Vec<str> = ["reviewer", "tech-lead"].to_vec()
+    let latest: Vec<Latest> = []
+    let advisories: Vec<crew.published_points.Seated> = []
+    let records: Vec<str> = []
+    let pending = crew.published_points.no_pending()
+    // The reviews of each seat that no verdict covers yet, the newest of a seat last.
+    let waiting: Vec<Review> = [blank("reviewer"), blank("tech-lead")].to_vec()
+    let stale: Vec<str> = []
+    let scan = blank_scan()
+    let lost: Option<Lost> = .None
+    let reviewed = false
+    for at in 0..rows.len() {
+        let row = rows[at].clone()
+        let logical = crew.published_points.journal_review(row, mut pending)
+        let kind = text(row, "event")
+        let stage = text(row, "stage")
+        let role = text(row, "role")
+        let outcome = get(row, "outcome")
+        // Any of a builder turn's rows shows it ended. A turn before the first review leaves nothing unreviewed.
+        let built = role == "builder" && (kind == "seat-turn" || kind == "envelope")
+        if kind == "stage-end" {
+            if is(member(outcome, "envelope") ?? .Null, "role", "builder") { built = true }
+            if stage == "build" && crew.lane_core.text(outcome.clone() ?? .Null, "skippedOpenFindings") is .Some(_) { built = true }
+        }
+        if built {
+            let seen = reviewed
+            for review in waiting {
+                if review.turns.len() > 0 || review.attempts.len() > 0 || truthy(review.end) { seen = true }
+            }
+            if seen {
+                for one in roles {
+                    if !stale.contains(one) { stale.push(one.clone()) }
+                }
+            }
+        }
+        if crew.published_points.publication_start(row) || crew.published_points.stage_start(row, "base-paths") {
+            for one in roles { waiting.push(blank(one)) }
+        }
+        let seat = if stage == "review" { "reviewer" } else if stage == "second-review" { "tech-lead" } else { "" }
+        if !seat.is_empty() && kind == "stage-start" { waiting.push(blank(seat)) }
+        if !seat.is_empty() && kind == "stage-end" {
+            let i = current(mut waiting, seat)
+            let end = outcome.clone() ?? .Null
+            waiting[i].end = .Some(if end.is_null() { std.json.Value.parse("{}") catch { std.json.Bad { .. } => std.json.Value.Null } } else { end })
+        }
+        // A reused pass covers the current tree. Its row and its stage-end each say so.
+        if kind == "review-reused" { stale = without(stale, role) }
+        if !seat.is_empty() && kind == "stage-end" && member(outcome, "reused") is .Some(reused) && reused.as_bool() == .Some(true) {
+            stale = without(stale, seat)
+        }
+        // Only an envelope row holds an outward report, so only a later one retires a scan that lost its own.
+        if crew.published_points.stage_start(row, "outward-review") { scan = blank_scan() }
+        if kind == "seat-turn" && role == "reviewer" && stage == "outward-review" {
+            scan_row(mut scan, get(row, "id"))
+            if !scan.returned { lost = .Some(Lost { id: scan.id.clone(), why: "" }) }
+        }
+        let outward_return = kind == "envelope" && member(.Some(row.clone()), "outwardReview") is .Some(flag) && flag.as_bool() == .Some(true)
+        if outward_return {
+            scan_row(mut scan, get(row, "id"))
+            scan.returned = true
+            lost = .None
+        }
+        if kind == "stage-end" && stage == "outward-review" {
+            scan_row(mut scan, .None)
+            scan.ended = true
+            let status = crew.lane_core.text(outcome.clone() ?? .Null, "status") ?? ""
+            if !scan.returned && (status == "done" || status == "unmeasured") {
+                lost = .Some(Lost { id: scan.id.clone(), why: line_of(text(outcome.clone() ?? .Null, "reason")) })
+            }
+        }
+        // A run can die between a review turn and its envelope row. Old check turns are uncounted.
+        let uncounted = if get(row, "counted") is .Some(counted) { counted.as_bool() == .Some(false) } else { false }
+        if kind == "seat-turn" && roles.contains(role) && !uncounted && !stage.starts_with("outward-") {
+            let i = current(mut waiting, role)
+            let key = id_key(row, at)
+            let known = false
+            for (other, _) in waiting[i].turns {
+                if other == key { known = true }
+            }
+            if !known { waiting[i].turns.push((key.clone(), turn_name(role, get(row, "id")))) }
+        }
+        // The last attempt of a seat or split part stands for it within its review. The removed outward-check
+        // rows are marked, or are uncounted and have no `dropped` list.
+        let checked = if get(row, "outwardCheck") is .Some(flag) { flag.as_bool() == .Some(true) } else { false }
+        if kind == "envelope" && roles.contains(role) && !truthy(get(row, "outwardReview")) && !checked
+            && !(uncounted && get(row, "dropped") is .None) {
+            let i = current(mut waiting, role)
+            let assigned = member(get(row, "reviewAssignment"), "id")
+            let part = if assigned is .Some(value) { value.as_str() ?? "" } else { "" }
+            waiting[i].returned.push(id_key(row, at))
+            let found = false
+            for n in 0..waiting[i].attempts.len() {
+                if waiting[i].attempts[n].part != part { continue }
+                waiting[i].attempts[n] = Attempt { part: part.clone(), row: row.clone() }
+                found = true
+            }
+            if !found { waiting[i].attempts.push(Attempt { part: part.clone(), row: row.clone() }) }
+        }
+        if kind != "verdict" || !is(row, "status", "reviewed") { continue }
+        let seated = crew.published_points.role_of(row)
+        if !roles.contains(seated) { continue }
+        reviewed = true
+        stale = without(stale, seated)
+        // A verdict covers the newest review only. An earlier one that may have been accepted stays unread.
+        let newest: u64 = 0
+        for i in 0..waiting.len() {
+            if waiting[i].role == seated { newest = i }
+        }
+        let own = waiting[newest].clone()
+        let kept: Vec<Review> = []
+        for i in 0..waiting.len() {
+            if waiting[i].role != seated || (i != newest && !refused_end(waiting[i].end.clone())) { kept.push(waiting[i].clone()) }
+        }
+        kept.push(blank(seated))
+        waiting = kept
+        let listed = if get(row, "findings") is .Some(findings) { findings.is_array() } else { false }
+        let judged = is(row, "verdict", "pass") || is(row, "verdict", "changes-needed")
+        if logical is .None || !judged || !listed {
+            latest = drop_latest(latest, seated)
+            records.push("$seated verdict")
+            continue
+        }
+        let .Some(verdict) = logical else { continue }
+        // A stage-end matched without its own review's is an earlier review's, so its count is not this one's.
+        let omitted: Option<u64> = .None
+        if verdict.review is .Some(review) && truthy(own.end) { omitted = omitted_count(.Some(review.clone())) }
+        let counted = if omitted is .Some(n) { Omitted { count: n, unknown: [] } } else { recorded_omissions(own, row) }
+        set_latest(mut latest, Latest { role: seated.clone(), findings: verdict.findings.clone(), omitted: counted.count, unknown: counted.unknown.clone() })
+        let settled: Vec<str> = []
+        for entry in verdict.closed {
+            if crew.lane_core.text(entry, "id") is .Some(id) { settled.push("$id") }
+        }
+        for finding in verdict.findings {
+            if (is(finding, "severity", "should-fix") || is(finding, "severity", "consider")) && crew.lane_core.text(finding, "id") is .Some(id) {
+                settled.push("$id")
+            }
+        }
+        let still: Vec<crew.published_points.Seated> = []
+        for one in advisories {
+            if one.role != seated || !has_valid_id(one.finding) || !settled.contains(text(one.finding, "id")) { still.push(one.clone()) }
+        }
+        advisories = still
+        // The carries hold a should-fix with a valid ID and apply its closures. Any other advisory is kept here.
+        for i in 0..verdict.findings.len() {
+            let finding = verdict.findings[i].clone()
+            if !is(finding, "severity", "must-fix") && !is(finding, "severity", "consider") && !(is(finding, "severity", "should-fix") && has_valid_id(finding)) {
+                advisories.push(crew.published_points.Seated { slot: crew.published_points.slot(at, i), role: seated.clone(), finding })
+            }
+        }
+    }
+    for role in roles {
+        for review in waiting {
+            if review.role != role { continue }
+            let names: Vec<str> = []
+            for one in review.attempts {
+                let name = review_name(role, one.part)
+                if !names.contains(name) { names.push(name.clone()) }
+            }
+            for (key, name) in review.turns {
+                if !review.returned.contains(key) && !names.contains(name) { names.push(name.clone()) }
+            }
+            if names.len() == 0 && accepting_end(review.end) { names.push(role.clone()) }
+            for name in names { records.push(name.clone()) }
+        }
+    }
+    for one in latest {
+        for name in one.unknown { records.push(name.clone()) }
+    }
+    let lost_line: Option<str> = .None
+    if lost is .Some(gone) {
+        let why = if gone.why.is_empty() { "" } else { ", ${gone.why}" }
+        lost_line = .Some("${turn_name("outward review", gone.id)}$why")
+    }
+    let any = reviewed || records.len() > 0 || lost_line is .Some(_)
+    Evidence { reviewed: any, stale, latest, advisories, records, lost: lost_line }
+}
+
+// ---- the lane's two files ----
+
+/// The text of a lane file, or the code or reason Node gives for not reading it.
+fn source(path: str, inside: Option<str>) -> Result<str, str> needs { std.sys.Fs, crew.show.ShowRead } {
+    if inside is .Some(dir) && !crew.lane_core.within(dir, path) {
+        // A missing file is outside too: only one that is there leads out.
+        try {
+            let _ = std.sys.Fs.stat(path)?
+            return .Err("resolves outside the lane")
+        } catch {
+            std.sys.IoError { kind, .. } => { return .Err(crew.journal.error_code(kind)) },
+        }
+    }
+    match crew.show.ShowRead.read(path) {
+        .Ok(bytes) => .Ok(std.sys.decode_utf8_lossy(bytes)),
+        .Err(code) => .Err(code.clone()),
+    }
+}
+
+fn parsed(content: str, what: str) -> std.json.Value fails { Unread } {
+    try {
+        crew.show_json.parse_seat(content)?
+    } catch {
+        crew.show_json.Bad { message } => { fail Unread { message: "cannot read $what: $message" } },
+    }
+}
+
+/// Whether the lane's tier, with its raises, is `judge`. An unknown tier leaves the list unknown.
+fn judged(stop: Stopped) -> bool needs { std.sys.Fs, crew.show.ShowRead } fails { Unread } {
+    let path = std.path.join(stop.task, "lean.json")
+    let content = match source(path, stop.inside) {
+        .Ok(found) => found.clone(),
+        .Err(code) => { fail Unread { message: "cannot read the lane spec $path: $code" } },
+    }
+    let tier = text(parsed(content, "the lane spec $path")?, "tier")
+    for row in stop.rows {
+        if is(row, "event", "tier-raised") && rank(text(row, "to")) > rank(tier) { tier = text(row, "to") }
+    }
+    if rank(tier) == 0 { fail Unread { message: "the lane spec has no known tier" } }
+    tier == "judge"
+}
+
+/// The recovery boundary an earlier pass left in `finish.json`, else the stop.
+fn recovered(stop: Stopped) -> u64 needs { std.sys.Fs, crew.show.ShowRead } fails { Unread } {
+    let content = match source(std.path.join(stop.task, "finish.json"), stop.inside) {
+        .Ok(found) => found.clone(),
+        .Err(code) => {
+            if code == "ENOENT" { return stop.at }
+            fail Unread { message: "cannot read the previous finish spec: $code" }
+        },
+    }
+    let previous = get(parsed(content, "the previous finish spec")?, "finish") ?? .Null
+    let at = crew.lane_core.safe_uint(previous, "recoveredStopAt")
+    if !previous.is_object() || (get(previous, "recoveredStopAt") is .Some(_) && (at is .None || (at ?? 0) > stop.at)) {
+        let lane = crew.inbox.basename(std.path.parent_view(stop.task).map({ move p => "$p" }) ?? "")
+        fail Unread { message: "lane $lane has invalid recovery metadata" }
+    }
+    if truthy(get(previous, "planning")) { stop.at } else { at ?? stop.at }
+}
+
+// ---- the lines ----
+
+fn readable(finding: std.json.Value) -> bool {
+    if !is(finding, "severity", "must-fix") && !is(finding, "severity", "should-fix") { return false }
+    for key in ["id", "location", "summary"].to_vec() {
+        if line_of(text(finding, key)).is_empty() { return false }
+    }
+    true
+}
+
+fn first_line(value: str) -> str {
+    let out = crew.published_points.trim(value)
+    for mark in ["\r", "\n", "\u{2028}", "\u{2029}"].to_vec() { out = out.split(mark)[0].clone() }
+    out
+}
+
+/// With no verdict since the builder turn, no seat is named. Otherwise only a stale seat with findings is.
+fn since(stale: Vec<str>, seats: Vec<str>) -> str {
+    let behind = ""
+    if stale.len() < 2 {
+        for role in stale {
+            if seats.contains(role) { behind = "$role " }
+        }
+        if behind.is_empty() { return "" }
+    }
+    ", ${behind}not reviewed since the last builder turn (they may already be fixed)"
+}
+
+/// The outward items a return would also send to the builder, and the scan's note.
+fn outward(prefix: Vec<std.json.Value>, start: u64) -> Vec<str> fails { crew.published_points.Refused } {
+    let out: Vec<str> = []
+    let .Some(seed) = crew.published_points.outward_seed(prefix, start)? else { return out }
+    let report = get(seed, "report") ?? .Null
+    if member(.Some(seed.clone()), "batchPending") is .Some(pending) && pending.as_bool() == .Some(true) {
+        let closed: Vec<str> = []
+        for id in items(get(seed, "closedDocs")) { closed.push(id.as_str() ?? "") }
+        let ids = items(get(report, "docsIds"))
+        let docs: u64 = 0
+        let open: Vec<str> = []
+        for point in crew.published_points.outward_points(report, closed, .None) {
+            let id = text(point.item, "id")
+            if is(point.item, "kind", "docs") {
+                if docs < ids.len() { id = ids[docs].as_str() ?? id }
+                docs += 1
+            }
+            if point.resolved { continue }
+            let item = crew.published_points.set_member(point.item, "summary", .Str { value: first_line(text(point.item, "summary")) })
+            let bare = crew.published_points.Outward { item, check: .None, state: .None, resolved: false }
+            open.push("  ${line_of(id)} ${crew.open_point_text.outward_line(bare, .None)}")
+        }
+        if open.len() > 0 {
+            out.push("Open outward items: ${open.len()}")
+            for one in open { out.push(one.clone()) }
+        }
+    }
+    if crew.open_point_text.report_note(report) is .Some(note) { out.push("Outward review: ${line_of(note)}") }
+    out
+}
+
+struct Listed {
+    key: str
+    role: str
+    finding: std.json.Value
+}
+
+/// The lines a stop report adds: the open findings `--return` would import at the stop. Empty before any
+/// review.
+pub fn lines(stop: Stopped) -> Vec<str> needs { std.sys.Fs, crew.show.ShowRead } {
+    let prefix = stop.rows.slice(0, stop.at)
+    let seen = evidence(prefix)
+    if !seen.reviewed { return [] }
+    let judge = false
+    let start: u64 = 0
+    try {
+        judge = judged(stop)?
+        start = crew.published_points.review_start(stop.rows, stop.at, recovered(stop)?)
+    } catch {
+        Unread { message } => {
+            let seats: Vec<str> = []
+            for one in seen.latest { seats.push(one.role.clone()) }
+            return ["Open findings${since(seen.stale, seats)}: unread (${line_of(message)})"].to_vec()
+        },
+    }
+    let published = stop.reason == "published-rebase"
+    let records = seen.records.clone()
+    if seen.lost is .Some(lost) && !published { records.push(lost.clone()) }
+    // A return also sends a pending outward batch to the builder. After that batch the items go to the PR.
+    let scanned: Vec<str> = []
+    if !published {
+        try { scanned = outward(prefix, start)? } catch {
+            crew.published_points.Refused { message } => { records.push("outward review: ${line_of(message)}") },
+        }
+    }
+    let seated = crew.published_points.seated(stop.rows, stop.at, judge, start, published)
+    // Equal copies are listed once. The same ID with another severity or text is another finding.
+    let open: Vec<Listed> = []
+    let listed_slots: Vec<u64> = []
+    for severity in ["must-fix", "should-fix"].to_vec() {
+        for one in seated {
+            if !is(one.finding, "severity", severity) || !readable(one.finding) { continue }
+            let key = "${one.role} ${crew.published_points.with_member(one.finding, "role", .None).encode()}"
+            listed_slots.push(one.slot)
+            let found = false
+            for i in 0..open.len() {
+                if open[i].key == key { found = true }
+            }
+            if !found { open.push(Listed { key: key.clone(), role: one.role.clone(), finding: one.finding.clone() }) }
+        }
+    }
+    let unread = seen.advisories.clone()
+    for one in seated {
+        if is(one.finding, "severity", "consider") || readable(one.finding) { continue }
+        let found = false
+        for i in 0..unread.len() {
+            if unread[i].slot != one.slot { continue }
+            unread[i] = one.clone()
+            found = true
+        }
+        if !found { unread.push(one.clone()) }
+    }
+    let names: Vec<str> = []
+    for one in unread {
+        if listed_slots.contains(one.slot) { continue }
+        let id = line_of(text(one.finding, "id"))
+        names.push("${one.role} ${if id.is_empty() { "finding without an ID" } else { id.clone() }}")
+    }
+    let unread_count: u64 = names.len()
+    let considers: u64 = 0
+    for one in seen.latest {
+        let ids: Vec<str> = []
+        for i in 0..one.findings.len() {
+            let finding = one.findings[i].clone()
+            if !is(finding, "severity", "consider") { continue }
+            let id = get(finding, "id") ?? .Null
+            let key = if id.is_null() || id.is_object() || id.is_array() { "@$i" } else { "=${id.encode()}" }
+            if !ids.contains(key) { ids.push(key.clone()) }
+        }
+        considers += ids.len()
+        if one.omitted > 0 {
+            unread_count += one.omitted
+            names.push("${one.omitted} omitted by ${one.role}")
+        }
+    }
+    for line in stop.skipped { records.push("journal row $line") }
+    let seats: Vec<str> = []
+    let must: u64 = 0
+    for one in open {
+        seats.push(one.role.clone())
+        if is(one.finding, "severity", "must-fix") { must += 1 }
+    }
+    let partial = if unread_count > 0 || records.len() > 0 { "Readable open findings" } else { "Open findings" }
+    let out: Vec<str> = []
+    out.push("$partial${since(seen.stale, seats)}: $must must-fix, ${open.len() - must} should-fix, $considers consider")
+    for one in open {
+        let f = one.finding.clone()
+        out.push("  ${text(f, "severity")} ${one.role} ${line_of(text(f, "id"))} ${line_of(text(f, "location"))} — ${line_of(first_line(text(f, "summary")))}")
+    }
+    for line in scanned { out.push(line.clone()) }
+    if unread_count > 0 { out.push("Unread findings: $unread_count (${std.text.join(names, "; ")})") }
+    if records.len() > 0 { out.push("Unread records: ${records.len()} (${std.text.join(records, "; ")}); their findings are unknown") }
+    out
+}

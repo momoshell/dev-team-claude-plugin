@@ -674,13 +674,27 @@ fn checkpoint_line(rows: Vec<std.json.Value>, lane: str, archived: bool) -> str 
     "$label ${crew.checkpoint.checkpoint_ref(lane)}$recorded$latest\n"
 }
 
-/// The current stop of a lane, then its warnings.
-fn heading(journal: Journal, died: bool) -> str needs { std.sys.Clock } {
+/// The open findings of the stop at row `at`, one line each.
+fn open_findings(journal: Journal, dir: str, at: u64, reason: str) -> str needs { std.sys.Fs, ShowRead } {
+    let skipped: Vec<u64> = []
+    for line in journal.skipped_lines {
+        if at >= journal.lines.len() || line <= journal.lines[at] { skipped.push(line) }
+    }
+    let out = ""
+    let stopped = crew.stopped_findings.Stopped {
+        task: join(dir, "task"), inside: .Some(dir.clone()), rows: journal.rows.clone(), at, reason: reason.clone(), skipped,
+    }
+    for line in crew.stopped_findings.lines(stopped) { out.push("$line\n") }
+    out
+}
+
+/// The current stop of the lane in `dir`, then its warnings.
+fn heading(journal: Journal, dir: str, died: bool) -> str needs { std.sys.Fs, std.sys.Clock, ShowRead } {
     let rows = journal.rows.clone()
     let out = ""
     let state = crew.lane_source.journal_state(rows)
     if died {
-        out = "Stop reason: run-died\n\n"
+        out = "Stop reason: run-died\n${open_findings(journal, dir, rows.len(), "run-died")}\n"
     } else if state.status == "stopped" && state.last is .Some(at) {
         let row = rows[at].clone()
         let reason = state.reason ?? ""
@@ -709,6 +723,7 @@ fn heading(journal: Journal, died: bool) -> str needs { std.sys.Clock } {
             if facts.len() == 0 && present(row, "observation") is .Some(_) { facts.push("see the observation in journal row ${journal.lines[at]}") }
             if facts.len() > 0 { out.push("${std.text.join(facts, "\n")}\n") }
         }
+        out.push(open_findings(journal, dir, at, reason))
         out.push("\n")
     }
     if crew.review_size.first_review(rows, journal.lines, journal.skipped_lines) is .Some(count) {
@@ -795,7 +810,7 @@ fn listing(lane: str, found: Lane, journal: Journal, members: Vec<Member>, incom
 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, ShowRead, crew.run_pid.ProbeIo } fails { Refusal } {
     let journal_path = join(found.dir, "task/journal.jsonl")
     let died = !found.archived && crew.lane_core.within(found.dir, journal_path) && crew.lane_source.dead_run(found.dir, journal.rows)
-    let out = heading(journal, died)
+    let out = heading(journal, found.dir, died)
     if crew.board.show_warning(found.dir, join(found.dir, "task")) is .Some(warning) {
         out.push("Warning: ${crew.show_json.hold(warning)}\n\n")
     }

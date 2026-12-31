@@ -77,7 +77,7 @@ pub fn truthy(v: Option<std.json.Value>) -> bool {
     }
 }
 
-fn items_of(v: Option<std.json.Value>) -> Vec<std.json.Value> {
+pub fn items_of(v: Option<std.json.Value>) -> Vec<std.json.Value> {
     let out: Vec<std.json.Value> = []
     let .Some(got) = v else { return out }
     if !got.is_array() { return out }
@@ -112,7 +112,7 @@ fn let_keys(v: std.json.Value) -> Option<Vec<str>> {
 }
 
 /// `isDeepStrictEqual` for parsed JSON.
-fn same(a: std.json.Value, b: std.json.Value) -> bool {
+pub fn same(a: std.json.Value, b: std.json.Value) -> bool {
     if a.is_object() {
         if !b.is_object() { return false }
         let keys = keys_of(a)
@@ -252,7 +252,7 @@ fn oid_member(v: std.json.Value, key: str) -> Option<str> {
     if valid_oid(got) { .Some(got) } else { .None }
 }
 
-fn finding_id(v: std.json.Value) -> Option<str> {
+pub fn finding_id(v: std.json.Value) -> Option<str> {
     let .Some(id) = text(v, "id") else { return .None }
     if id.is_empty() || id.len() > 64 { return .None }
     for i in 0..id.len() {
@@ -736,11 +736,11 @@ fn seen_missing(mut seen: Seen) {
 
 // ---- journal rows ----
 
-fn event(row: std.json.Value, name: str) -> bool {
+pub fn event(row: std.json.Value, name: str) -> bool {
     is(row, "event", name)
 }
 
-fn stage_start(row: std.json.Value, stage: str) -> bool {
+pub fn stage_start(row: std.json.Value, stage: str) -> bool {
     event(row, "stage-start") && is(row, "stage", stage)
 }
 
@@ -754,13 +754,13 @@ fn open_fixes(row: std.json.Value) -> Option<(u64, bool)> {
 }
 
 /// `row.role ?? 'reviewer'`. A role that is not text names no seat.
-fn role_of(row: std.json.Value) -> str {
+pub fn role_of(row: std.json.Value) -> str {
     let .Some(role) = get(row, "role") else { return "reviewer" }
     if role.is_null() { return "reviewer" }
     role.as_str() ?? ""
 }
 
-fn reviewed_verdict(row: std.json.Value) -> bool {
+pub fn reviewed_verdict(row: std.json.Value) -> bool {
     event(row, "verdict") && is(row, "status", "reviewed")
 }
 
@@ -787,24 +787,26 @@ fn accepted(details: Option<std.json.Value>, row: std.json.Value) -> Option<std.
 }
 
 /// The review each seat has returned and not yet had a verdict for.
-struct Pending {
-    reviewer: Option<std.json.Value>
-    tech_lead: Option<std.json.Value>
+pub struct Pending {
+    pub reviewer: Option<std.json.Value>
+    pub tech_lead: Option<std.json.Value>
 }
 
-fn no_pending() -> Pending {
+pub fn no_pending() -> Pending {
     Pending { reviewer: .None, tech_lead: .None }
 }
 
-struct Verdict {
-    role: str
-    findings: Vec<std.json.Value>
-    closed: Vec<std.json.Value>
+pub struct Verdict {
+    pub role: str
+    pub findings: Vec<std.json.Value>
+    pub closed: Vec<std.json.Value>
     quality: Vec<std.json.Value>
     matched: bool
+    /// The details of the accepted review, when one matches this verdict.
+    pub review: Option<std.json.Value>
 }
 
-fn publication_start(row: std.json.Value) -> bool {
+pub fn publication_start(row: std.json.Value) -> bool {
     event(row, "run-start") || event(row, "finish-ready") || boundary_stop(row)
         || stage_start(row, "discard") || stage_start(row, "republish-checkout")
 }
@@ -813,7 +815,7 @@ fn boundary_stop(row: std.json.Value) -> bool {
     event(row, "verdict") && is(row, "status", "stopped") && !is(row, "reason", "paused")
 }
 
-fn journal_review(row: std.json.Value, mut pending: Pending) -> Option<Verdict> {
+pub fn journal_review(row: std.json.Value, mut pending: Pending) -> Option<Verdict> {
     if publication_start(row) || stage_start(row, "base-paths") { pending = no_pending() }
     if stage_start(row, "review") { pending.reviewer = .None }
     if stage_start(row, "second-review") { pending.tech_lead = .None }
@@ -836,7 +838,7 @@ fn journal_review(row: std.json.Value, mut pending: Pending) -> Option<Verdict> 
         if !own.is_null() && !own.is_array() { return .None }
         let closed = items_of(member(review.clone(), "closed"))
         let quality = items_of(member(review.clone(), "quality"))
-        return .Some(Verdict { role, findings: items_of(.Some(own)), closed, quality, matched: review is .Some(_) })
+        return .Some(Verdict { role, findings: items_of(.Some(own)), closed, quality, matched: review is .Some(_), review })
     }
     .None
 }
@@ -852,7 +854,8 @@ fn valid_ids(findings: Vec<std.json.Value>) -> Vec<std.json.Value> {
 // ---- the open and considered findings ----
 
 /// `import` numbers a tech-lead should-fix imported into a finish; `carried` marks a carry seed.
-/// Both stand for Node's object identity, and a re-reported finding has neither.
+/// Both stand for Node's object identity, and a re-reported finding has neither. In the carries of a
+/// finish pass `import` is the journal slot the should-fix came from.
 struct Entry {
     key: str
     role: str
@@ -928,11 +931,19 @@ struct Imported {
     /// How many seats have open findings, and the last of them. A finding may name a role other than its seat's.
     seats: u64
     seat: str
+    /// The journal slot each finding came from.
+    slots: Vec<u64>
 }
 
 struct Latest {
     role: str
     findings: Vec<std.json.Value>
+    slots: Vec<u64>
+}
+
+/// One place in the findings of a journal row, which tells two equal findings apart.
+pub fn slot(row: u64, at: u64) -> u64 {
+    row * 4294967296 + at
 }
 
 fn finish_review_start(rows: Vec<std.json.Value>, before: u64) -> u64 {
@@ -952,21 +963,14 @@ fn finish_review_start(rows: Vec<std.json.Value>, before: u64) -> u64 {
     before
 }
 
-fn latest_of(latest: Vec<Latest>, role: str) -> Vec<std.json.Value> {
-    for one in latest {
-        if one.role == role { return one.findings.clone() }
-    }
-    []
-}
-
-fn set_latest(mut latest: Vec<Latest>, role: str, move findings: Vec<std.json.Value>) {
+fn set_latest(mut latest: Vec<Latest>, role: str, move findings: Vec<std.json.Value>, move slots: Vec<u64>) {
     for i in 0..latest.len() {
         if latest[i].role == role {
-            latest[i] = Latest { role: role.clone(), findings }
+            latest[i] = Latest { role: role.clone(), findings, slots }
             return
         }
     }
-    latest.push(Latest { role: role.clone(), findings })
+    latest.push(Latest { role: role.clone(), findings, slots })
 }
 
 fn contains_same(list: Vec<std.json.Value>, want: std.json.Value) -> bool {
@@ -996,16 +1000,24 @@ fn finish_findings(rows: Vec<std.json.Value>, before: u64, judge: bool, review_s
         if is(row, "verdict", "changes-needed") { findings = items_of(get(row, "findings")) }
         // A tech-lead verdict without its paired reviewer did not address the imported blockers.
         let next: Vec<std.json.Value> = []
+        let slots: Vec<u64> = []
         if imported && role == "tech-lead" {
-            for f in latest_of(latest, role) {
-                if is(f, "severity", "must-fix") { next.push(f.clone()) }
+            for one in latest {
+                if one.role != role { continue }
+                for i in 0..one.findings.len() {
+                    if !is(one.findings[i], "severity", "must-fix") { continue }
+                    next.push(one.findings[i].clone())
+                    slots.push(one.slots[i])
+                }
             }
         }
         let carried = next.clone()
-        for f in findings {
-            if !contains_same(carried, f) { next.push(f.clone()) }
+        for i in 0..findings.len() {
+            if contains_same(carried, findings[i]) { continue }
+            next.push(findings[i].clone())
+            slots.push(slot(index, i))
         }
-        set_latest(mut latest, role, move next)
+        set_latest(mut latest, role, move next, move slots)
     }
     let open: u64 = 0
     let only = ""
@@ -1015,9 +1027,11 @@ fn finish_findings(rows: Vec<std.json.Value>, before: u64, judge: bool, review_s
             only = one.role.clone()
         }
     }
-    let out = Imported { roles: [], findings: [], seats: open, seat: only.clone() }
+    let out = Imported { roles: [], findings: [], seats: open, seat: only.clone(), slots: [] }
     for one in latest {
-        for finding in one.findings {
+        for i in 0..one.findings.len() {
+            let finding = one.findings[i].clone()
+            out.slots.push(one.slots[i])
             let tagged = text(finding, "role") == .Some("tech-lead") || (open > 1 && one.role == "tech-lead")
             let lead = tagged || (open == 1 && only == "tech-lead")
             out.roles.push(if lead { "tech-lead" } else { "reviewer" })
@@ -1027,18 +1041,27 @@ fn finish_findings(rows: Vec<std.json.Value>, before: u64, judge: bool, review_s
     out
 }
 
-fn finish_should_fixes(rows: Vec<std.json.Value>, role: str, blocking: Imported) -> Vec<std.json.Value> {
+/// The findings of row `at` with a usable ID, and the slot of each. `considers` keeps those too.
+fn id_slots(findings: Vec<std.json.Value>, at: u64, considers: bool) -> (Vec<std.json.Value>, Vec<u64>) {
+    let kept: Vec<std.json.Value> = []
+    let slots: Vec<u64> = []
+    for i in 0..findings.len() {
+        if finding_id(findings[i]) is .None || (!considers && is(findings[i], "severity", "consider")) { continue }
+        kept.push(findings[i].clone())
+        slots.push(slot(at, i))
+    }
+    (kept, slots)
+}
+
+fn finish_should_fixes(rows: Vec<std.json.Value>, role: str, blocking: Imported) -> Vec<Entry> {
     let state = new_state()
     let pending = no_pending()
-    for row in rows {
-        if journal_review(row, mut pending) is .Some(v) {
+    for at in 0..rows.len() {
+        if journal_review(rows[at], mut pending) is .Some(v) {
             if v.role != role { continue }
             // Node's state here keeps no considers, so one never replaces a should-fix.
-            let findings: Vec<std.json.Value> = []
-            for f in valid_ids(v.findings) {
-                if !is(f, "severity", "consider") { findings.push(f.clone()) }
-            }
-            merge(mut state, role, findings, v.closed, false, .None, [], false)
+            let (findings, slots) = id_slots(v.findings, at, false)
+            merge(mut state, role, findings, v.closed, false, .None, slots, false)
         }
     }
     let seeded: Vec<std.json.Value> = []
@@ -1048,9 +1071,9 @@ fn finish_should_fixes(rows: Vec<std.json.Value>, role: str, blocking: Imported)
             if get(finding, "id") is .Some(id) { seeded.push(id) }
         }
     }
-    let out: Vec<std.json.Value> = []
-    for finding in found_in(state.open) {
-        if !contains_same(seeded, get(finding, "id") ?? .Null) { out.push(finding.clone()) }
+    let out: Vec<Entry> = []
+    for e in state.open {
+        if !contains_same(seeded, get(e.finding, "id") ?? .Null) { out.push(e.clone()) }
     }
     out
 }
@@ -1066,7 +1089,7 @@ fn green_tree(row: std.json.Value) -> Option<str> {
 /// The tree and findings of the tech lead's last pass, or `.None` without such a pass.
 struct LeadPass {
     tree: str
-    findings: Vec<std.json.Value>
+    findings: Vec<Entry>
 }
 
 fn finish_tech_lead_pass(rows: Vec<std.json.Value>) -> Option<LeadPass> {
@@ -1076,7 +1099,8 @@ fn finish_tech_lead_pass(rows: Vec<std.json.Value>) -> Option<LeadPass> {
     let pass_tree: Option<str> = .None
     let state = new_state()
     let resets = ["checked-tree", "base-paths", "build", "suite-repair", "ci-repair", "rebase", "uncommit", "conflict"].to_vec()
-    for row in rows {
+    for at in 0..rows.len() {
+        let row = rows[at].clone()
         if stage_start(row, "second-review") {
             second = checked
             checked = .None
@@ -1098,7 +1122,8 @@ fn finish_tech_lead_pass(rows: Vec<std.json.Value>) -> Option<LeadPass> {
             if !reused || is_list(get(row, "findings")) {
                 let closed: Vec<std.json.Value> = []
                 if !reused { closed = items_of(member(accepted(details.clone(), row), "closed")) }
-                merge(mut state, "tech-lead", valid_ids(items_of(get(row, "findings"))), closed, false, .None, [], false)
+                let (findings, slots) = id_slots(items_of(get(row, "findings")), at, true)
+                merge(mut state, "tech-lead", findings, closed, false, .None, slots, false)
             }
             pass_tree = .None
             if is(row, "verdict", "pass") && tree is .Some(t) {
@@ -1110,9 +1135,9 @@ fn finish_tech_lead_pass(rows: Vec<std.json.Value>) -> Option<LeadPass> {
         }
     }
     let .Some(tree) = pass_tree else { return .None }
-    let out = found_in(state.open)
-    for f in found_in(state.consider) {
-        out.push(f.clone())
+    let out = state.open.clone()
+    for e in state.consider {
+        out.push(e.clone())
     }
     .Some(LeadPass { tree, findings: out })
 }
@@ -1205,11 +1230,66 @@ fn open_findings(state: State) -> std.json.Value {
     list_value(found_in(state.open))
 }
 
+/// What a finish pass imports from the `before` rows: the blocking findings and the carries.
+struct View {
+    blocking: Imported
+    reviewer: Vec<Entry>
+    pass: Option<LeadPass>
+    lead: Vec<Entry>
+}
+
+/// `importedFindings`. A published rebase carries the blocking findings alone.
+priv fn import_view(rows: Vec<std.json.Value>, before: u64, judge: bool, start: u64, published_rebase: bool) -> View {
+    let blocking = finish_findings(rows, before, judge, start)
+    if published_rebase { return View { blocking, reviewer: [], pass: .None, lead: [] } }
+    let prefix = rows.slice(0, before)
+    let reviewer = finish_should_fixes(prefix, "reviewer", blocking)
+    let pass = finish_tech_lead_pass(prefix)
+    let lead: Vec<Entry> = []
+    if pass is .None { lead = finish_should_fixes(prefix, "tech-lead", blocking) }
+    View { blocking, reviewer, pass, lead }
+}
+
+/// One finding a finish pass would import, with the seat that owns it and the journal slot it came from.
+pub struct Seated {
+    pub slot: u64
+    pub role: str
+    pub finding: std.json.Value
+}
+
+fn seat(mut out: Vec<Seated>, role: str, entries: Vec<Entry>) {
+    for e in entries {
+        out.push(Seated { slot: e.import ?? 0, role: role.clone(), finding: e.finding.clone() })
+    }
+}
+
+/// The findings `carried` would import, in Node's order, for a report that launches nothing.
+pub fn seated(rows: Vec<std.json.Value>, before: u64, judge: bool, start: u64, published_rebase: bool) -> Vec<Seated> {
+    let view = import_view(rows, before, judge, start, published_rebase)
+    let out: Vec<Seated> = []
+    for i in 0..view.blocking.findings.len() {
+        out.push(Seated { slot: view.blocking.slots[i], role: view.blocking.roles[i].clone(), finding: view.blocking.findings[i].clone() })
+    }
+    seat(mut out, "reviewer", view.reviewer)
+    seat(mut out, "tech-lead", view.lead)
+    // Only the should-fixes of the pass have a slot; its considers are listed nowhere.
+    if view.pass is .Some(pass) { seat(mut out, "tech-lead", pass.findings) }
+    out
+}
+
+/// The outward review a finish pass from `rows` starts with: `finishOpenHistory`'s `outwardSeed`.
+pub fn outward_seed(rows: Vec<std.json.Value>, start: u64) -> Option<std.json.Value> fails { Refused } {
+    for (key, value) in open_history(rows, start)?.members {
+        if key == "outwardSeed" { return .Some(value.clone()) }
+    }
+    .None
+}
+
 /// The fields `finishFor` takes from the `before` rows of the journal. A published rebase carries the
 /// blocking findings alone.
 pub fn carried(rows: Vec<std.json.Value>, before: u64, judge: bool, start: u64, published_rebase: bool) -> Carried fails { Refused } {
-    let initial = finish_findings(rows, before, judge, start)
-    let prefix = rows.slice(0, before)
+    let view = import_view(rows, before, judge, start, published_rebase)
+    let initial = view.blocking
     let blocking: Vec<std.json.Value> = []
     let retained: u64 = 0
     for i in 0..initial.findings.len() {
@@ -1222,17 +1302,15 @@ pub fn carried(rows: Vec<std.json.Value>, before: u64, judge: bool, start: u64, 
     out.members.push(("findings", list_value(blocking)))
     if initial.seats == 1 && initial.seat == "tech-lead" { out.members.push(("findingsRole", text_value("tech-lead"))) }
     if published_rebase { return out }
-    let history = open_history(prefix, start)?
+    let history = open_history(rows.slice(0, before), start)?
     out.dropped = if history.dropped > retained { history.dropped - retained } else { 0 }
     for (key, value) in history.members { out.members.push((key.clone(), value.clone())) }
-    let reviewer = finish_should_fixes(prefix, "reviewer", initial)
-    if reviewer.len() > 0 { out.members.push(("reviewerShouldFixes", list_value(reviewer))) }
-    if finish_tech_lead_pass(prefix) is .Some(pass) {
+    if view.reviewer.len() > 0 { out.members.push(("reviewerShouldFixes", list_value(found_in(view.reviewer)))) }
+    if view.pass is .Some(pass) {
         out.members.push(("techLeadPassTree", text_value(pass.tree)))
-        if pass.findings.len() > 0 { out.members.push(("techLeadPassFindings", list_value(pass.findings.clone()))) }
-    } else {
-        let lead = finish_should_fixes(prefix, "tech-lead", initial)
-        if lead.len() > 0 { out.members.push(("techLeadShouldFixes", list_value(lead))) }
+        if pass.findings.len() > 0 { out.members.push(("techLeadPassFindings", list_value(found_in(pass.findings)))) }
+    } else if view.lead.len() > 0 {
+        out.members.push(("techLeadShouldFixes", list_value(found_in(view.lead))))
     }
     out
 }
@@ -1709,15 +1787,15 @@ fn body_seed(rows: Vec<std.json.Value>, publication: u64, repaired: bool, tier: 
                 }
                 merge(mut out.state, role, seeds, [], false, out.seen.report.clone(), imports, false)
             }
-            let reviewer = finish_should_fixes(prefix, "reviewer", initial)
+            let reviewer = found_in(finish_should_fixes(prefix, "reviewer", initial))
             let pass = finish_tech_lead_pass(prefix)
             let lead: Vec<std.json.Value> = []
             if pass is .Some(found) {
-                for f in found.findings {
+                for f in found_in(found.findings) {
                     if is(f, "severity", "should-fix") { lead.push(f.clone()) }
                 }
             } else {
-                lead = finish_should_fixes(prefix, "tech-lead", initial)
+                lead = found_in(finish_should_fixes(prefix, "tech-lead", initial))
             }
             merge(mut out.state, "reviewer", reviewer, [], true, .None, [], true)
             merge(mut out.state, "tech-lead", lead, [], true, .None, [], true)

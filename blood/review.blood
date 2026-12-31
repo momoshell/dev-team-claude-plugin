@@ -109,6 +109,14 @@ fn halt(why: crew.r#loop.Stop, observation: std.json.Value) -> Outcome {
     .Halt { why, observation: observation.clone() }
 }
 
+/// The halt of a review whose tree the worktree no longer holds, with the file error that hid it.
+fn unheld(checkout: crew.publish.Checkout, why: str) -> Outcome
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let seen: Vec<(str, std.json.Value)> = [("paths", strings(crew.publish.dirty(checkout))), ("busy", .Bool { value: crew.publish.busy(checkout) })].to_vec()
+    if !why.is_empty() { seen.push(("detail", string("the lane tree could not be read: $why"))) }
+    halt(.DirtyWorktree, object(seen))
+}
+
 fn at(v: std.json.Value, key: str) -> std.json.Value {
     crew.seat_value.at(v, key)
 }
@@ -179,7 +187,10 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     check_row(mut lane, "checked-tree", "checked-tree", result)
     crew.lean_turn.row(mut lane, "stage-end", .Some("checked-tree"), [("outcome", result.clone())].to_vec())
     let tree = written.stdout.trim().clone()
-    if written.status != "green" || tree.len() < 40 || crew.publish.snapshot(checkout) != .Some(tree.clone()) { return .Some(result) }
+    if written.status != "green" || tree.len() < 40 { return .Some(result) }
+    if crew.publish.not_held(checkout, tree) is .Some(why) {
+        return .Some(if why.is_empty() { result } else { crew.published_points.set_member(result, "detail", string("the lane tree could not be read: $why")) })
+    }
     s.checked = tree
     .None
 }
@@ -760,7 +771,7 @@ enum Prepared {
     Reused { role: str, tree: str }
     Ready { pending: Pending }
     /// A turn ahead of the seat's own failed, as `Seen.Threw` says it.
-    Threw { unseated: str, path: str }
+    Threw { unseated: str, path: str, kind: std.sys.IoKind }
 }
 
 /// Node's bar to reusing a pass: a builder's answer in the context. A check seat's repro is heard by
@@ -777,9 +788,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let second = role == "tech-lead"
     let stage = if second { "second-review" } else { "review" }
     let tree = s.checked.clone()
-    if crew.publish.snapshot(checkout) != .Some(tree.clone()) {
-        return .Over { outcome: halt(.DirtyWorktree, object([("paths", strings(crew.publish.dirty(checkout))), ("busy", .Bool { value: crew.publish.busy(checkout) })].to_vec())) }
-    }
+    if crew.publish.not_held(checkout, tree) is .Some(why) { return .Over { outcome: unheld(checkout, why) } }
     let passed = if second { s.tech.passed.clone() } else { s.reviewer.passed.clone() }
     // A builder's answers are owed a fresh review, even on a tree that passed.
     if passed == tree && !builder_answered(input.answers) && !input.no_reuse {
@@ -904,8 +913,9 @@ pub enum Seen {
     Over { outcome: Outcome, at: u64 }
     Reused { role: str, tree: str, at: u64 }
     Came { pending: Pending, got: Returned, at: u64 }
-    /// A turn failed: `unseated` says why, else `path` is where the I/O did. `journaled` as below.
-    Threw { role: str, journaled: bool, unseated: str, path: str, at: u64 }
+    /// A turn failed: `unseated` says why, else `path` is where the I/O did, for `kind`.
+    /// `journaled` as below.
+    Threw { role: str, journaled: bool, unseated: str, path: str, kind: std.sys.IoKind, at: u64 }
 }
 
 /// Whether `send` has written this seat's `stage-end` row: its one turn of a pair was its whole stage.
@@ -932,7 +942,7 @@ pub fn Seen.ended(seen: Seen) -> u64 {
 enum Sent {
     Came { got: Returned }
     Unseated { why: str }
-    Io { path: str }
+    Io { path: str, kind: std.sys.IoKind }
 }
 
 struct Took {
@@ -968,7 +978,7 @@ fn turn_over(mut lane: crew.lean_turn.Lane, stage: str, sent: Sent) needs { std.
             .None => object([("envelope", got.envelope.clone())].to_vec()),
         },
         .Unseated { why } => threw(why),
-        .Io { path } => threw(path),
+        .Io { path, kind } => threw(crew.onboard_record.lane_io_text(path, kind)),
     }
     crew.lean_turn.row(mut lane, "stage-end", .Some(stage.clone()), [("outcome", outcome)].to_vec())
 }
@@ -985,7 +995,7 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, 
     let files = copy_files(work.files)
     let sent: Sent = try { .Came { got: took(mut lane, stage, role, crew.record_json.fields(request) ?? [], files, work.hidden.map({ id => id.clone() }))? } } catch {
         crew.lean_turn.Unseated { why } => .Unseated { why: why.clone() },
-        std.sys.IoError { path, .. } => .Io { path: path.clone() },
+        std.sys.IoError { path, kind } => .Io { path: path.clone(), kind },
     }
     if work.ends && !crew.child.ending() { turn_over(mut lane, work.stage.clone(), sent) }
     let at = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(order, |cell: std.sync.Atomic<u64>| -> u64 { cell.fetch_add(1, .SeqCst) })
@@ -1005,7 +1015,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         for one in ready {
             let sent: Sent = try { .Came { got: took(mut lane, one.stage, one.role, crew.record_json.fields(one.requests[0]) ?? [], copy_files(one.input.files), one.hidden.map({ id => id.clone() }))? } } catch {
                 crew.lean_turn.Unseated { why } => .Unseated { why: why.clone() },
-                std.sys.IoError { path, .. } => .Io { path: path.clone() },
+                std.sys.IoError { path, kind } => .Io { path: path.clone(), kind },
             }
             if ends && !crew.child.ending() { turn_over(mut lane, one.stage.clone(), sent) }
             results.push(Took { sent, at: 1, unwritten: 0, journal_error: "" })
@@ -1051,6 +1061,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         let last = 0u64
         let unseated = ""
         let path: Option<str> = .None
+        let kind: std.sys.IoKind = .Other { code: 0 }
         for _ in one.requests {
             let result = results[used].clone()
             used += 1
@@ -1060,13 +1071,18 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             match result.sent {
                 .Came { got: came } => { got.push(came) },
                 .Unseated { why } => { if unseated.is_empty() && path is .None { unseated = why.clone() } },
-                .Io { path: at_path } => { if unseated.is_empty() && path is .None { path = .Some(at_path.clone()) } },
+                .Io { path: at_path, kind: cause } => {
+                    if unseated.is_empty() && path is .None {
+                        path = .Some(at_path.clone())
+                        kind = cause
+                    }
+                },
             }
         }
         // Raised by `settle`, once every seat's turn is in.
         if !unseated.is_empty() || path is .Some(_) {
             let journaled = one.requests.len() == 1
-            out.push(.Threw { role: one.role.clone(), journaled, unseated, path: path ?? "", at: after + last })
+            out.push(.Threw { role: one.role.clone(), journaled, unseated, path: path ?? "", kind, at: after + last })
             continue
         }
         let fused_from: Returned = if one.split is .Some(plan) { fused(plan, got) } else { got[0].clone() }
@@ -1089,8 +1105,8 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     for late in [false, true] {
         if late_first == late && stopped.is_none() {
             let asked: Prepared = try { prepare(mut lane, mut ledger, mut s, checkout, "reviewer", copy_input(first))? } catch {
-                crew.lean_turn.Unseated { why } => .Threw { unseated: why.clone(), path: "" },
-                std.sys.IoError { path, .. } => .Threw { unseated: "", path: path.clone() },
+                crew.lean_turn.Unseated { why } => .Threw { unseated: why.clone(), path: "", kind: .Other { code: 0 } },
+                std.sys.IoError { path, kind } => .Threw { unseated: "", path: path.clone(), kind },
             }
             match asked {
                 .Over { outcome } => {
@@ -1100,16 +1116,16 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
                 .Reused { role, tree } => { found_first = .Some(.Reused { role, tree, at: 0 }) },
                 .Ready { pending } => { ready.push(pending) },
                 // Its stage's end is not written yet.
-                .Threw { unseated, path } => {
+                .Threw { unseated, path, kind } => {
                     stopped = .Some(.Changes)
-                    found_first = .Some(.Threw { role: "reviewer", journaled: false, unseated, path, at: if late { 1000 } else { 0 } })
+                    found_first = .Some(.Threw { role: "reviewer", journaled: false, unseated, path, kind, at: if late { 1000 } else { 0 } })
                 },
             }
         }
         if late_second == late && stopped.is_none() {
             let asked: Prepared = try { prepare(mut lane, mut ledger, mut s, checkout, "tech-lead", copy_input(second))? } catch {
-                crew.lean_turn.Unseated { why } => .Threw { unseated: why.clone(), path: "" },
-                std.sys.IoError { path, .. } => .Threw { unseated: "", path: path.clone() },
+                crew.lean_turn.Unseated { why } => .Threw { unseated: why.clone(), path: "", kind: .Other { code: 0 } },
+                std.sys.IoError { path, kind } => .Threw { unseated: "", path: path.clone(), kind },
             }
             match asked {
                 .Over { outcome } => {
@@ -1119,9 +1135,9 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
                 .Reused { role, tree } => { found_second = .Some(.Reused { role, tree, at: 0 }) },
                 .Ready { pending } => { ready.push(pending) },
                 // Its stage's end is not written yet.
-                .Threw { unseated, path } => {
+                .Threw { unseated, path, kind } => {
                     stopped = .Some(.Changes)
-                    found_second = .Some(.Threw { role: "tech-lead", journaled: false, unseated, path, at: if late { 1000 } else { 0 } })
+                    found_second = .Some(.Threw { role: "tech-lead", journaled: false, unseated, path, kind, at: if late { 1000 } else { 0 } })
                 },
             }
         }
@@ -1178,9 +1194,9 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
             return .Pass
         },
         .Came { pending, got, .. } => (pending, got),
-        .Threw { unseated, path, .. } => {
+        .Threw { unseated, path, kind, .. } => {
             if !unseated.is_empty() { fail crew.lean_turn.Unseated { why: unseated.clone() } }
-            fail std.sys.IoError { path: path.clone(), kind: .Other { code: 0 } }
+            fail std.sys.IoError { path: path.clone(), kind }
         },
     }
     let role = pending.role.clone()
@@ -1201,9 +1217,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     if head is .None || now != head {
         return halt(.HeadMoved, object([("base", string(head ?? "")), ("head", string(now ?? ""))].to_vec()))
     }
-    if crew.publish.snapshot(checkout) != .Some(tree.clone()) {
-        return halt(.DirtyWorktree, object([("paths", strings(crew.publish.dirty(checkout))), ("busy", .Bool { value: crew.publish.busy(checkout) })].to_vec()))
-    }
+    if crew.publish.not_held(checkout, tree) is .Some(why) { return unheld(checkout, why) }
     let covered = crew.record_json.boolean(at(at(details, "coverage"), "complete")) == .Some(true)
     let row: Vec<(str, std.json.Value)> = [("status", string("reviewed"))].to_vec()
     if second { row.push(("role", string(role))) }

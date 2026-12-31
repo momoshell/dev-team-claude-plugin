@@ -351,8 +351,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         run.observation = object(paused_at(run, next, name))
         "paused"
     } catch {
-        std.sys.IoError { path, .. } => {
-            run.observation = object([("threw", string("io error at '$path'"))].to_vec())
+        std.sys.IoError { path, kind } => {
+            run.observation = object([("threw", string(crew.onboard_record.lane_io_text(path, kind)))].to_vec())
             "runner-threw"
         },
     }
@@ -451,6 +451,11 @@ fn could_not(mut run: Run, detail: str, why: crew.r#loop.Stop) -> crew.r#loop.Ev
     failed(why)
 }
 
+/// `detail`, with the file error that kept the tree from being read, where there was one.
+fn tree_unread(detail: str, why: str) -> str {
+    if why.is_empty() { detail.clone() } else { "$detail: $why" }
+}
+
 fn details_of(envelope: std.json.Value) -> std.json.Value {
     at(envelope, "details")
 }
@@ -472,9 +477,23 @@ fn listed(all: Vec<str>) -> std.json.Value {
     .List { items: out.items }
 }
 
-fn dirtied(at_checkout: crew.publish.Checkout) -> std.json.Value
+fn dirtied(at_checkout: crew.publish.Checkout, why: str = "") -> std.json.Value
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    object([("paths", listed(crew.publish.dirty(at_checkout))), ("busy", .Bool { value: crew.publish.busy(at_checkout) })].to_vec())
+    let seen: Vec<(str, std.json.Value)> = [("paths", listed(crew.publish.dirty(at_checkout))), ("busy", .Bool { value: crew.publish.busy(at_checkout) })].to_vec()
+    if !why.is_empty() { seen.push(("detail", string(tree_unread("the lane tree could not be read", why)))) }
+    object(seen)
+}
+
+/// The tree the worktree holds. A file error that hides it is left in the observation.
+fn lane_tree(mut run: Run) -> Option<str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    match crew.publish.snapshot_or_why(run.checkout) {
+        .Ok(tree) => .Some(tree.clone()),
+        .Err(why) => {
+            if !why.is_empty() { run.observation = object([("detail", string(tree_unread("the lane tree could not be read", why)))].to_vec()) }
+            .None
+        },
+    }
 }
 
 fn moved(base: str, at_checkout: crew.publish.Checkout) -> std.json.Value
@@ -694,14 +713,14 @@ fn unremoved(left: (str, str), stopped_for: str, observation: std.json.Value) ->
 enum Turned {
     Came { turn: crew.lean_turn.Turned }
     Unseated { why: str }
-    Io { path: str }
+    Io { path: str, kind: std.sys.IoKind }
 }
 
 fn turn_beside(mut run: Run, stage: str, role: str, request: std.json.Value, files: Option<Vec<str>>) -> Turned
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals } {
     try { .Came { turn: crew.lean_turn.turn(mut run.lane, stage, role, request, files)? } } catch {
         crew.lean_turn.Unseated { why } => .Unseated { why: why.clone() },
-        std.sys.IoError { path, .. } => .Io { path: path.clone() },
+        std.sys.IoError { path, kind } => .Io { path: path.clone(), kind },
     }
 }
 
@@ -715,7 +734,7 @@ enum Job {
 enum Done {
     Build { out: Turned }
     Checked { event: crew.r#loop.Event }
-    Io { path: str }
+    Io { path: str, kind: std.sys.IoKind }
 }
 
 /// Runs `job` while the old source of the entries in `only`, or of every entry, is built. A turn that
@@ -745,7 +764,7 @@ fails { std.sys.IoError } {
         let out: Done = provide { std.sys.Signals.Piece(stop, never) } {
             match job {
                 .Build { request, files } => .Build { out: turn_beside(mut run, stage, "builder", request, files) },
-                .Checks => try { .Checked { event: fast_checks(mut run)? } } catch { std.sys.IoError { path, .. } => .Io { path: path.clone() } },
+                .Checks => try { .Checked { event: fast_checks(mut run)? } } catch { std.sys.IoError { path, kind } => .Io { path: path.clone(), kind } },
             }
         }
         // What stops the lane, or sends the build back, does not wait for the old source.
@@ -822,9 +841,9 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         .Build { out } => match out {
             .Came { turn } => turn,
             .Unseated { why } => fail crew.lean_turn.Unseated { why: why.clone() },
-            .Io { path } => fail std.sys.IoError { path: path.clone(), kind: .Other { code: 0 } },
+            .Io { path, kind } => fail std.sys.IoError { path: path.clone(), kind },
         },
-        .Io { path } => fail std.sys.IoError { path: path.clone(), kind: .Other { code: 0 } },
+        .Io { path, kind } => fail std.sys.IoError { path: path.clone(), kind },
         .Checked { .. } => crew.lean_turn.Turned { envelope: .None, stop: .Some(.RunnerThrew) },
     }
 }
@@ -849,7 +868,7 @@ fails { std.sys.IoError } {
     if only.len() == 0 { return fast_checks(mut run)? }
     match prepare_beside(mut run, "fast-check", .Some(only), .Checks)? {
         .Checked { event } => event,
-        .Io { path } => fail std.sys.IoError { path: path.clone(), kind: .Other { code: 0 } },
+        .Io { path, kind } => fail std.sys.IoError { path: path.clone(), kind },
         .Build { .. } => failed(.RunnerThrew),
     }
 }
@@ -913,7 +932,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     match turned {
         .Came { turn } => turn,
         .Unseated { why } => fail crew.lean_turn.Unseated { why: why.clone() },
-        .Io { path } => fail std.sys.IoError { path: path.clone(), kind: .Other { code: 0 } },
+        .Io { path, kind } => fail std.sys.IoError { path: path.clone(), kind },
     }
 }
 
@@ -930,7 +949,7 @@ enum Went {
     On { state: crew.r#loop.State }
     Ended { reason: Option<str> }
     Unseated { why: str }
-    Io { path: str }
+    Io { path: str, kind: std.sys.IoKind }
 }
 
 /// Drops every checkout held. One that cannot be removed replaces the reason the lane stops with.
@@ -969,7 +988,7 @@ fails { std.sys.IoError } {
                 }
             } catch {
                 crew.lean_turn.Unseated { why } => .Unseated { why: why.clone() },
-                std.sys.IoError { path, .. } => .Io { path: path.clone() },
+                std.sys.IoError { path, kind } => .Io { path: path.clone(), kind },
             }
         }
         crew.child.raise(over)
@@ -983,8 +1002,8 @@ fails { std.sys.IoError } {
                 .Ended { reason } => went = .Ended { reason: drop_held(mut run, reason) },
                 .On { .. } => { let _ = drop_held(mut run, .None) },
                 // As `verb` words a step that threw, so a checkout left behind replaces that stop.
-                .Io { path } => {
-                    run.observation = object([("detail", string("io error at '$path'"))].to_vec())
+                .Io { path, kind } => {
+                    run.observation = object([("detail", string(crew.onboard_record.lane_io_text(path, kind)))].to_vec())
                     let reason = drop_held(mut run, .Some("runner-threw"))
                     if reason != .Some("runner-threw") { went = .Ended { reason } }
                 },
@@ -1103,9 +1122,13 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
                 run.observation = moved(head, run.checkout)
                 return failed(.HeadMoved)
             }
-            let .Some(tree) = crew.publish.snapshot(run.checkout) else {
-                run.observation = object([("role", string("builder")), ("detail", string("the worktree could not be read"))].to_vec())
-                return failed(.PathsUnmeasured)
+            let tree = ""
+            match crew.publish.snapshot_or_why(run.checkout) {
+                .Ok(seen) => tree = seen.clone(),
+                .Err(why) => {
+                    run.observation = object([("role", string("builder")), ("detail", string(tree_unread("the worktree could not be read", why)))].to_vec())
+                    return failed(.PathsUnmeasured)
+                },
             }
             run.changed = before != .Some(tree.clone())
             run.built = returned.clone()
@@ -1634,7 +1657,11 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     for item in run.feedback { if text(item, "id") != "suite-repair" { others.push(item.clone()) } }
     run.feedback = others
     if !run.lock_only && crew.recheck.changes(run.checkout) is .None { return .Some(could_not(mut run, "the changed paths could not be read or name an unsafe path", .PathsUnmeasured)) }
-    let .Some(tree) = crew.publish.snapshot(run.checkout) else { return .Some(could_not(mut run, "the lane tree could not be read", .PathsUnmeasured)) }
+    let tree = ""
+    match crew.publish.snapshot_or_why(run.checkout) {
+        .Ok(seen) => tree = seen.clone(),
+        .Err(why) => return .Some(could_not(mut run, tree_unread("the lane tree could not be read", why), .PathsUnmeasured)),
+    }
     let .Some(paths) = touched(run, tree) else { return .Some(could_not(mut run, "the changed paths could not be read", .PathsUnmeasured)) }
     let guarded = protected(run.lane.spec, paths)
     if guarded.len() > 0 {
@@ -2133,8 +2160,9 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     match outcome {
         .Green { code, signature } => {
             // Only a green run is committed; a red or unmeasured one keeps its own reason.
-            if crew.publish.head(run.checkout) != head || crew.publish.snapshot(run.checkout) != .Some(tree.clone()) {
-                run.observation = dirtied(run.checkout)
+            let unheld = crew.publish.not_held(run.checkout, tree)
+            if crew.publish.head(run.checkout) != head || unheld is .Some(_) {
+                run.observation = dirtied(run.checkout, unheld ?? "")
                 return failed(.DirtyWorktree)
             }
             suite_passed(mut run, code, signature, "tree $tree")
@@ -2236,7 +2264,11 @@ enum Asked {
 
 fn asked_review(mut run: Run) -> Asked
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    let .Some(tree) = crew.publish.snapshot(run.checkout) else { return .Ended { event: could_not(mut run, "the lane tree could not be read", .PathsUnmeasured) } }
+    let tree = ""
+    match crew.publish.snapshot_or_why(run.checkout) {
+        .Ok(seen) => tree = seen.clone(),
+        .Err(why) => return .Ended { event: could_not(mut run, tree_unread("the lane tree could not be read", why), .PathsUnmeasured) },
+    }
     let .Some(paths) = touched(run, tree) else { return .Ended { event: could_not(mut run, "the changed paths could not be read", .PathsUnmeasured) } }
     if tree != run.reviews.checked {
         run.observation = dirtied(run.checkout)
@@ -2372,8 +2404,9 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         run.observation = moved(head, run.checkout)
         return failed(.HeadMoved)
     }
-    if crew.publish.snapshot(run.checkout) != .Some(tree) || index_tree(run) != index {
-        run.observation = dirtied(run.checkout)
+    let unheld = crew.publish.not_held(run.checkout, tree)
+    if unheld is .Some(_) || index_tree(run) != index {
+        run.observation = dirtied(run.checkout, unheld ?? "")
         return failed(.DirtyWorktree)
     }
     // With nothing the builder could answer with a test, the warmed checkout has no use.
@@ -2446,7 +2479,7 @@ fails { std.sys.IoError } {
     let tree = run.reviews.checked.clone()
     let head = crew.publish.head(run.checkout)
     let index = index_tree(run)
-    let files = crew.publish.snapshot(run.checkout)
+    let files = lane_tree(mut run)
     if head is .None || index.is_empty() || files is .None { return unguarded(mut run, .PathsUnmeasured) }
     // The tests were saved on the build's base, which a resolved conflict has since moved.
     let base = run.start.clone()
@@ -2469,7 +2502,7 @@ fails { std.sys.IoError } {
     }
     let now = crew.publish.head(run.checkout)
     let staged = index_tree(run)
-    let after = crew.publish.snapshot(run.checkout)
+    let after = lane_tree(mut run)
     if now is .None || staged.is_empty() || after is .None { return unguarded(mut run, .PathsUnmeasured) }
     if now != head {
         run.observation = moved(base, run.checkout)
@@ -2699,8 +2732,12 @@ fails { std.sys.IoError } {
     let judge = run.lane.tier == "judge"
     let read = if mechanical(run) { run.passed == passed } else { run.reviews.reviewer.passed == passed }
     // A tech lead's pass is owed only where this run seats one.
-    if passed.is_empty() || !read || (reviewed_tier(run) == .Judge && run.reviews.tech.passed != passed) || crew.publish.snapshot(run.checkout) != .Some(passed.clone()) {
+    if passed.is_empty() || !read || (reviewed_tier(run) == .Judge && run.reviews.tech.passed != passed) {
         run.observation = dirtied(run.checkout)
+        return failed(.DirtyWorktree)
+    }
+    if crew.publish.not_held(run.checkout, passed) is .Some(why) {
+        run.observation = dirtied(run.checkout, why)
         return failed(.DirtyWorktree)
     }
     // A rebase fetches again before its push, after a lock-only review too.
@@ -2749,6 +2786,8 @@ fails { std.sys.IoError } {
         },
         .Refused { why, detail } => {
             run.observation = if why == .DirtyWorktree { dirtied(run.checkout) } else { object([("detail", string(detail))].to_vec()) }
+            // A file error that hid the tree from the commit stays beside what the checkout shows.
+            if why == .DirtyWorktree && detail.starts_with("the lane tree could not be read: ") { run.observation = crew.published_points.set_member(run.observation, "detail", string(detail)) }
             failed(if detail == "nothing-to-commit" { .NothingToCommit } else { why })
         },
     }
@@ -3236,9 +3275,10 @@ fn second_lane(lane: view crew.lean_turn.Lane, stage: str) -> crew.lean_turn.Lan
 
 /// How the suite of a side by side pair came out, with what its lane could not write.
 struct SuiteSide {
-    /// `.None` when its I/O failed at `path`.
+    /// `.None` when its I/O failed at `path`, for `kind`.
     outcome: Option<crew.suite.Outcome>
     path: str
+    kind: std.sys.IoKind
     unwritten: u64
     journal_error: str
 }
@@ -3250,24 +3290,30 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, 
     let lane = second_lane(shared, "suite")
     let outcome: Option<crew.suite.Outcome> = .None
     let path = ""
-    try { outcome = .Some(crew.suite.run(mut lane)?) } catch { std.sys.IoError { path: at_path, .. } => path = at_path.clone() }
+    let kind: std.sys.IoKind = .Other { code: 0 }
+    try { outcome = .Some(crew.suite.run(mut lane)?) } catch {
+        std.sys.IoError { path: at_path, kind: cause } => {
+            path = at_path.clone()
+            kind = cause
+        },
+    }
     if !crew.child.told(stop) {
         let row: std.json.Value = match outcome {
             .Some(.Green { .. }) => object([("status", string("done"))].to_vec()),
             .Some(.Red { ran }) => object([("status", string(ran.status)), ("reason", string(ran.reason))].to_vec()),
             .Some(.Unmeasured { ran, .. }) => object([("status", string(ran.status)), ("reason", string(ran.reason))].to_vec()),
-            .None => crew.review.threw(path),
+            .None => crew.review.threw(crew.onboard_record.lane_io_text(path, kind)),
         }
         crew.lean_turn.row(mut lane, "stage-end", .Some("suite"), [("outcome", row)].to_vec())
     }
-    SuiteSide { outcome, path, unwritten: lane.unwritten, journal_error: lane.journal_error.clone() }
+    SuiteSide { outcome, path, kind, unwritten: lane.unwritten, journal_error: lane.journal_error.clone() }
 }
 
 /// How the review of a side by side pair came out, held until the suite is over.
 enum Reviewed {
     Came { event: crew.r#loop.Event }
     Unseated { why: str }
-    Io { path: str }
+    Io { path: str, kind: std.sys.IoKind }
 }
 
 /// The review of a side by side pair. A stop, a failure or a request for changes cancels the suite.
@@ -3275,7 +3321,7 @@ fn review_beside(mut run: Run, stop: std.sync.Shared<std.sync.Atomic<bool>>, can
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
     let found: Reviewed = try { .Came { event: review_under(mut run, "reviewer", stop, false)? } } catch {
         crew.lean_turn.Unseated { why } => .Unseated { why: why.clone() },
-        std.sys.IoError { path, .. } => .Io { path: path.clone() },
+        std.sys.IoError { path, kind } => .Io { path: path.clone(), kind },
     }
     if !(found is .Came { event: .Passed }) { crew.child.raise(cancel) }
     found
@@ -3327,7 +3373,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let event = match reviewed {
         .Came { event } => event,
         .Unseated { why } => fail crew.lean_turn.Unseated { why: why.clone() },
-        .Io { path } => fail std.sys.IoError { path: path.clone(), kind: .Other { code: 0 } },
+        .Io { path, kind } => fail std.sys.IoError { path: path.clone(), kind },
     }
     stage_over(mut run, .Review, "review", true, event)
     // A spent reserve is no halt of the review: Node judges it after the suite's own stop.
@@ -3336,7 +3382,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         // As Node, the review's stop is taken ahead of the suite's failure.
         if event is .Failed { .. } && !spent { return crew.r#loop.beside(.Passed, event) }
         run.lane.stage = .Some("suite")
-        fail std.sys.IoError { path: tested.path.clone(), kind: .Other { code: 0 } }
+        fail std.sys.IoError { path: tested.path.clone(), kind: tested.kind }
     }
     let cancelled = if outcome is .Unmeasured { ran, .. } { ran.status == "cancelled" } else { false }
     let unmeasured = outcome is .Unmeasured { .. }
@@ -3367,7 +3413,13 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
 struct Thrown {
     unseated: str
     path: str
+    kind: std.sys.IoKind
     stage: str
+}
+
+/// What the stage of a seat that failed says it threw.
+fn thrown_text(unseated: str, path: str, kind: std.sys.IoKind) -> str {
+    if unseated.is_empty() { crew.onboard_record.lane_io_text(path, kind) } else { unseated.clone() }
 }
 
 /// Both reviews of a judge lane, run side by side. Returns the events the dispatcher takes: the stop
@@ -3400,8 +3452,8 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let first_stage = if led && first is .Over { .. } { "lead" } else { "review" }
     let second_stage = if led && second is .Over { .. } { "lead" } else { "second-review" }
     let thrown: Option<Thrown> = .None
-    if second is .Threw { unseated, path, .. } { thrown = .Some(Thrown { unseated: unseated.clone(), path: path.clone(), stage: "second-review" }) }
-    if first is .Threw { unseated, path, .. } { thrown = .Some(Thrown { unseated: unseated.clone(), path: path.clone(), stage: "review" }) }
+    if second is .Threw { unseated, path, kind, .. } { thrown = .Some(Thrown { unseated: unseated.clone(), path: path.clone(), kind, stage: "second-review" }) }
+    if first is .Threw { unseated, path, kind, .. } { thrown = .Some(Thrown { unseated: unseated.clone(), path: path.clone(), kind, stage: "review" }) }
     let first_threw = first is .Threw { .. }
     let second_threw = second is .Threw { .. }
     let first_journaled = first.journaled()
@@ -3412,7 +3464,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         // Beside a seat that threw, neither is the batch's last.
         event = reviewed(mut run, "reviewer", false, found)
     } else if thrown is .Some(failure) {
-        run.outcome = crew.review.threw("${failure.unseated}${failure.path}")
+        run.outcome = crew.review.threw(thrown_text(failure.unseated, failure.path, failure.kind))
     }
     stage_over(mut run, .Review, "review", first_journaled, event)
     let seen = run.observation.clone()
@@ -3421,8 +3473,8 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         let found = crew.review.settle(mut run.lane, mut run.ledger, mut run.reviews, run.checkout, second)?
         // After a stop, Node takes nothing more from the reviews: only the last one's tail changes the lane.
         later = reviewed(mut run, "tech-lead", !(event is .Failed { .. } || thrown is .Some(_)), found)
-    } else if second is .Threw { unseated, path, .. } {
-        run.outcome = crew.review.threw("$unseated$path")
+    } else if second is .Threw { unseated, path, kind, .. } {
+        run.outcome = crew.review.threw(thrown_text(unseated, path, kind))
     }
     stage_over(mut run, .SecondReview, "second-review", second_journaled, later)
     // The last row is the second review's, which a pause names.
@@ -3435,7 +3487,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     } else if thrown is .Some(failure) {
         run.lane.stage = .Some(failure.stage.clone())
         if !failure.unseated.is_empty() { fail crew.lean_turn.Unseated { why: failure.unseated.clone() } }
-        fail std.sys.IoError { path: failure.path.clone(), kind: .Other { code: 0 } }
+        fail std.sys.IoError { path: failure.path.clone(), kind: failure.kind }
     }
     let events = crew.r#loop.both(event, later, second_at < first_at)
     // The stop names the stage and carries what it saw of the seat that stopped first.
@@ -3535,7 +3587,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             .On { state: next } => { state = next },
             .Ended { reason } => { return reason },
             .Unseated { why } => { fail crew.lean_turn.Unseated { why: why.clone() } },
-            .Io { path } => { fail std.sys.IoError { path: path.clone(), kind: .Other { code: 0 } } },
+            .Io { path, kind } => { fail std.sys.IoError { path: path.clone(), kind } },
         }
     }
     .Some("runner-threw")
@@ -3611,14 +3663,13 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, 
 }
 
 /// The one verdict row of a lane refused before any seat ran, when the spec names its lane and task
-/// directory. Returns whether it was written.
-fn refused_row(spec: std.json.Value, reason: str, why: str) -> bool
+/// directory. Returns the lane it was written through, and whether it was.
+fn refused_row(spec: std.json.Value, reason: str, why: str) -> (crew.lean_turn.Lane, bool)
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals } {
-    let id = text(spec, "id")
-    let task_dir = text(spec, "taskDir")
-    if id.is_empty() || task_dir.is_empty() { return false }
-    let lane = crew.lean_turn.Lane { spec: spec.clone(), root: "", id: id.clone(), cwd: "", task_dir: task_dir.clone(), tier: "", journal: "$task_dir/journal.jsonl" }
-    verdict(mut lane, reason, crew.record_json.object([("message", string(why))].to_vec()), .None)
+    let lane = lane_of(spec, "")
+    if lane.id.is_empty() || lane.task_dir.is_empty() { return (lane, false) }
+    let written = verdict(mut lane, reason, crew.record_json.object([("message", string(why))].to_vec()), .None)
+    (lane, written)
 }
 
 fn result_line(status: str, reason: Option<str>, pr: str, unwritten: u64, error: str, head: str = "") -> str {
@@ -3682,8 +3733,9 @@ fn queue(moves: std.sync.Channel<str>, event: str) {
 
 fn refused(spec: std.json.Value, reason: str, why: str, moves: std.sync.Channel<str>) -> Ending
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals } {
-    if refused_row(spec, reason, why) { queue(moves, "stopped") }
-    Ending { lane: lane_of(spec, ""), reason: .Some(reason.clone()) }
+    let (lane, written) = refused_row(spec, reason, why)
+    if written { queue(moves, "stopped") }
+    Ending { lane, reason: .Some(reason.clone()) }
 }
 
 /// Makes the queued board moves one after another until the queue is closed, and returns their
@@ -3874,8 +3926,8 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
     }
     // A stage that cannot go on still ends the run with one verdict.
     let reason: Option<str> = try { drive(mut run, state, invocation, moves)? } catch {
-        std.sys.IoError { path, .. } => {
-            run.observation = crew.record_json.object([("detail", string("io error at '$path'"))].to_vec())
+        std.sys.IoError { path, kind } => {
+            run.observation = crew.record_json.object([("detail", string(crew.onboard_record.lane_io_text(path, kind)))].to_vec())
             .Some("runner-threw")
         },
         crew.lean_turn.Unseated { why } => {
@@ -3888,8 +3940,8 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
     reason = drop_held(mut run, reason)
     if reason is .None && handed(spec) {
         try { ready(mut run)? } catch {
-            std.sys.IoError { path, .. } => {
-                run.observation = crew.record_json.object([("detail", string("io error at '$path'"))].to_vec())
+            std.sys.IoError { path, kind } => {
+                run.observation = crew.record_json.object([("detail", string(crew.onboard_record.lane_io_text(path, kind)))].to_vec())
                 reason = .Some("runner-threw")
             },
         }
@@ -3937,8 +3989,8 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
         let end = boarded(holding_parts(spec, source), root)?
         ended(mut end.lane, end.reason, end.pr, end.head)?
         } catch {
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("crew lean: io error at '$path'")
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("crew lean: ${crew.onboard_record.lane_io_text(path, kind)}")
             unreadable()
         },
         std.Malformed { .. } => {

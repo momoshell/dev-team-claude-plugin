@@ -192,8 +192,11 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     if unsettled is .Some(why) { return why }
     let found_head = crew.publish.head(at)
     let .Some(head) = found_head else { return detail(.RunnerThrew, "HEAD could not be read") }
-    let found_tree = crew.publish.snapshot(at)
-    let .Some(tree) = found_tree else { return detail(.PathsUnmeasured, "the worktree could not be read") }
+    let tree = ""
+    match crew.publish.snapshot_or_why(at) {
+        .Ok(seen) => tree = seen.clone(),
+        .Err(why) => return detail(.PathsUnmeasured, if why.is_empty() { "the worktree could not be read" } else { "the worktree could not be read: $why" }),
+    }
     let held = crew.publish.changed(at, tree)
     let .Some(paths) = held else { return detail(.PathsUnmeasured, "the changed paths could not be read") }
     let wip = ""

@@ -169,6 +169,11 @@ pub fn io_text(path: str, kind: std.sys.IoKind) -> str {
     "$path: ${std.sys.IoKind.message(kind)}"
 }
 
+/// `io_text` for a lane's records, which say so when the cause is not known.
+pub fn lane_io_text(path: str, kind: std.sys.IoKind) -> str {
+    if kind is .Other { code } && code == 0 { "$path: cause unknown" } else { io_text(path, kind) }
+}
+
 /// The project's record folder under `crew_root`, from the checkout's origin.
 pub fn project_dir(checkout: str, crew_root: str, timeout_ms: u64, watcher: std.sys.SignalWatcher) -> str
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }

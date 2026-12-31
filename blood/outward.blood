@@ -25,7 +25,7 @@ pub fn failure(authentication: bool, cut: str, turn_failed: bool, error: str, cl
     if cut == "acp-seat-refused" { return .Some("turn-refused") }
     if cut == "acp-seat-deadline" || cut == "acp-permission-stall" { return .Some("turn-timeout") }
     if turn_failed { return .Some("turn-failed") }
-    if error == "no return file" || error == "return file unreadable" { return .Some("return-unreadable") }
+    if error == "no return file" || error.starts_with("return file unreadable") { return .Some("return-unreadable") }
     if error == "the seat returned an empty file" { return .Some("return-empty") }
     if !error.is_empty() { return .Some("return-invalid-json") }
     if !clean { return .Some("report-refused") }

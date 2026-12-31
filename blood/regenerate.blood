@@ -229,7 +229,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
             let file = "${tree.cwd}/$path"
             if std.sys.Fs.lstat(file)?.kind is .File && marked(std.sys.Fs.read(file)?.view_of().to_vec()) { return .Err(.Undeclared { paths: stopped.clone() }) }
         } catch {
-            std.sys.IoError { kind, .. } => { if !(kind is .NotFound) { return .Err(unproven("cannot read $path")) } },
+            std.sys.IoError { path, kind } => { if !(kind is .NotFound) { return .Err(unproven("cannot read ${crew.onboard_record.lane_io_text(path, kind)}")) } },
         }
     }
     if kept.len() > 0 {
@@ -257,8 +257,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
             try {
                 if !(std.sys.Fs.lstat(seen)?.kind is .Dir) || i + 1 == parts.len() { return .Failed { why: .DirtyWorktree, detail: "a regenerated file is already in the checkout: $path" } }
             } catch {
-                std.sys.IoError { kind, .. } => {
-                    if !(kind is .NotFound) { return unproven("cannot inspect $path") }
+                std.sys.IoError { path, kind } => {
+                    if !(kind is .NotFound) { return unproven("cannot inspect ${crew.onboard_record.lane_io_text(path, kind)}") }
                     break
                 },
             }

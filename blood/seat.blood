@@ -696,7 +696,7 @@ fails { Failure } {
         }
     } catch {
         crew.claude.Refused { reason, message, detail } => fail Failure { reason: reason.clone(), message: message.clone(), usage_partial: usage_partial.clone(), detail: detail.clone(), teardown: ended.clone(), left: std.text.join(survivors.clone(), ", ") },
-        std.sys.IoError { path, kind } => fail Failure { reason: "", message: "io error at '$path'", io: crew.onboard_record.io_text(path, kind), usage_partial: usage_partial.clone(), teardown: ended.clone(), left: std.text.join(survivors.clone(), ", ") },
+        std.sys.IoError { path, kind } => fail Failure { reason: "", message: "io error at '$path'", io: crew.onboard_record.lane_io_text(path, kind), usage_partial: usage_partial.clone(), teardown: ended.clone(), left: std.text.join(survivors.clone(), ", ") },
         std.os.Errno { code } => fail Failure { reason: "", message: "system error $code", usage_partial: usage_partial.clone(), teardown: ended.clone(), left: std.text.join(survivors.clone(), ", ") },
     }
     Ran { result, teardown: ended, left: std.text.join(survivors, ", ") }

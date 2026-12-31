@@ -1591,6 +1591,7 @@ fails { std.sys.IoError } {
     let r = runner(st, input.cwd, input.base)
     let watcher = crew.child.stop_signals()?
     let reason = ""
+    let detail = ""
     try {
         let found = config(input.spec)?
         if input.cwd.is_empty() || input.base.is_empty() || input.base.starts_with("-") { fail Unmeasured { reason: "invalid-input" } }
@@ -1611,12 +1612,14 @@ fails { std.sys.IoError } {
         reason = measure(mut st, mut scratch, mut reuse, input, found, claimed, commit, mut rows, mut builds, warm, watcher)?
     } catch {
         Unmeasured { reason: why } => reason = why,
-        std.sys.IoError { .. } => reason = "runner-threw",
+        std.sys.IoError { path, kind } => {
+            reason = "runner-threw"
+            detail = crew.onboard_record.lane_io_text(path, kind)
+        },
     }
     // What a stop signal cut short was not measured; one during the cleanup below changes no result.
     if st.stopped && !reason.is_empty() { reason = "cancelled" }
     let kept = ""
-    let detail = ""
     // What no row took over is dropped with the rest.
     let _ = take_over(mut st, mut scratch.trees, mut prepared, "", reuse.hits)
     if dispose_all(mut st, mut scratch.trees, r, watcher) is .Some(left) {
@@ -1696,10 +1699,8 @@ fn result_value(got: Attempt, streams: bool) -> std.json.Value {
     if !got.setup_reason.is_empty() { out.push(("setupReason", string(got.setup_reason))) }
     out.push(("rows", listed(got.rows.map({ row => row_value(row) }))))
     if got.builds.len() > 0 { out.push(("build", listed(got.builds))) }
-    if !got.kept.is_empty() {
-        out.push(("kept", string(got.kept)))
-        out.push(("detail", string(got.detail)))
-    }
+    if !got.kept.is_empty() { out.push(("kept", string(got.kept))) }
+    if !got.kept.is_empty() || !got.detail.is_empty() { out.push(("detail", string(got.detail))) }
     if streams && got.status != "green" {
         for (key, stream) in [("stdout", got.stdout.clone()), ("stderr", got.stderr.clone())] {
             if stream is .Some(said) {
@@ -1881,6 +1882,7 @@ fails { std.sys.IoError } {
     let status = "green"
     let reason = ""
     let failed = ""
+    let detail = ""
     let tail_lines: Vec<str> = []
     try {
         let found = config(input.spec)?
@@ -1904,9 +1906,10 @@ fails { std.sys.IoError } {
             status = "unmeasured"
             reason = why
         },
-        std.sys.IoError { .. } => {
+        std.sys.IoError { path, kind } => {
             status = "unmeasured"
             reason = "runner-threw"
+            detail = crew.onboard_record.lane_io_text(path, kind)
         },
     }
     let kept = ""
@@ -1920,6 +1923,7 @@ fails { std.sys.IoError } {
         result.push(("outputTail", tails.clone()))
     }
     if !kept.is_empty() { result = [("status", string("unmeasured")), ("reason", string("cleanup-unproven")), ("kept", string(kept))].to_vec() }
+    if !detail.is_empty() { result.push(("detail", string(detail))) }
     for (key, value) in crew.host_sleep.fields(st.slept_ns, st.clock_lost) { result.push((key.clone(), value.clone())) }
     for fields in st.setups { crew.lean_turn.row(mut lane, "worktree-setup", .Some("base-fast-check"), crew.record_json.fields(fields) ?? []) }
     crew.lean_turn.row(mut lane, "check", .Some("base-fast-check"), [("check", string("base-fast-check")), ("onto", string(input.base)), ("result", object(result))].to_vec())

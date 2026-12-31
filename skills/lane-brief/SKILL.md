@@ -32,6 +32,10 @@ reports the number it reached, and missing it alone does not block the PR.
    Keep one behaviour per lane. If the issue lists parts that could each be merged and tested alone, propose
    the split to the operator, then file and start each part as its own lane. If the parts need each other, keep
    them in one lane and say why in the issue. This guides how the issue is written; no seat stops on size.
+   A running lane can still show `first review: N must-fixes; this lane may be too big, consider splitting it`
+   in `crew lanes`, `crew show <lane>` and `crew inbox`: its first review round held 9 or more must-fixes.
+   It is a hint and stops nothing. At the lane's next stop, split what is left or finish it by hand,
+   instead of returning it whole.
 2. Fetch origin, then check premises on the base branch (`git grep`, `git show origin/main:<path>`, a quick run).
    Leave unchecked premises out or mark them unmeasured in the issue. A decision or measured answer on the
    issue must leave no behaviour undefined: when it adds or changes a setting, state its default and what

@@ -9,9 +9,11 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { summarizeBaseCi } from './base-ci-summary.mjs'
-import { createLeanSource } from './lean-source.mjs'
+import { createLeanSource, isTooBig, sizeHintLine } from './lean-source.mjs'
 import { liveInvocation } from './pause-state.mjs'
 import { probeAlive } from './run-pid.mjs'
+
+export { isTooBig, sizeHintLine }
 
 const shown = (value) => (typeof value === 'string' && value !== '' ? value : 'not recorded')
 
@@ -26,14 +28,14 @@ function withPause(source, run, alive) {
 }
 
 function listedRuns({ root, archiveRoot, all, alive = probeAlive }) {
-  const source = createLeanSource({ crewRoot: root, archiveRoot, alive, includeStopText: true })
+  const source = createLeanSource({ crewRoot: root, archiveRoot, alive, includeStopText: true, includeSizeHint: true })
   return source.listRuns({ liveOnly: !all }).map((run) => withPause(source, run, alive))
 }
 
 // The rows `crew inbox` and `crew wait` read: `run.inbox` carries what their decisions need. Each
 // reader probes PIDs afresh, so a long-running caller makes a new one for every sample.
-export function inboxReader({ root, archiveRoot, alive = probeAlive }) {
-  const source = createLeanSource({ crewRoot: root, archiveRoot, alive, includeStopText: true, includeInbox: true })
+export function inboxReader({ root, archiveRoot, alive = probeAlive, includeSizeHint = false }) {
+  const source = createLeanSource({ crewRoot: root, archiveRoot, alive, includeStopText: true, includeInbox: true, includeSizeHint })
   return {
     live: () => source.liveRuns().map((run) => withPause(source, run, alive)),
     named: (lane) => {
@@ -69,7 +71,7 @@ export function laneLine(run) {
   const row = laneRow(run)
   const orders = row.merge_orders?.map((order) => ` | merge order: ${order.join(' -> ')}`).join('') ?? ''
   const status = row.pause_requested ? `${shown(row.status)} (pause requested)` : shown(row.status)
-  return `${[row.lane, row.unreadable_rows > 0 ? `${status} (journal has ${row.unreadable_rows} unreadable rows)` : status, shown(row.latest_stage), shown(row.reason), shown(row.pr), row.archived ? 'archived' : 'not archived'].join(' | ')}${row.warning ? ` | Warning: ${row.warning}` : ''}${orders}${run.overlap_chained ? ` | ${row.stop_summary}` : ''}`
+  return `${[row.lane, row.unreadable_rows > 0 ? `${status} (journal has ${row.unreadable_rows} unreadable rows)` : status, shown(row.latest_stage), shown(row.reason), shown(row.pr), row.archived ? 'archived' : 'not archived'].join(' | ')}${row.warning ? ` | Warning: ${row.warning}` : ''}${orders}${run.overlap_chained ? ` | ${row.stop_summary}` : ''}${run.first_review_must_fixes ? ` | ${sizeHintLine(run.first_review_must_fixes)}` : ''}`
 }
 
 export function main(argv = process.argv.slice(2), deps = {}) {

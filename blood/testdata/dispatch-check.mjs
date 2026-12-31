@@ -2,7 +2,7 @@
 //
 //   blood build crew.main -o /tmp/crew-blood && node testdata/dispatch-check.mjs /tmp/crew-blood
 //
-// `node --test testdata/dispatch-check.mjs` runs only the board install and record-pr checks, on binaries it builds.
+// `node --test testdata/dispatch-check.mjs` runs only the board install, record-pr and file error checks, on binaries it builds.
 //
 // Everything runs in a temporary folder with fake crew homes. It reads no
 // journal, starts no lane and leaves nothing behind.
@@ -852,7 +852,8 @@ function recordProof() {
 
 function buildCrew(name) {
   const built = join(scratch, name)
-  const out = spawnSync('blood', ['build', 'crew.main', '-o', built], { cwd: join(checkout, 'blood') })
+  // The proof also runs a Blood found under `~/.blood/bin`, which need not be on PATH.
+  const out = spawnSync('sh', ['-c', 'PATH="$PATH:$HOME/.blood/bin" exec "${BLOOD_BIN:-blood}" build crew.main -o "$0"', built], { cwd: join(checkout, 'blood') })
   assert.equal(out.status, 0, `${out.error ?? ''}${out.stdout}${out.stderr}`)
   return built
 }
@@ -885,6 +886,36 @@ function installProof() {
   assert.deepEqual(kept(), ['{}\n', '{}\n'])
 }
 
+// Under `node --test`: one request read that fails two ways, and a seat that cannot make its runtime,
+// each name the path and the cause.
+function fileCauses() {
+  const built = buildCrew('crew-causes')
+  const env = { CREW_HOME: checkout, CREW_NO_NODE: '1' }
+  const message = (request) => {
+    const out = run(built, ['seat-turn', request], { env })
+    assert.equal(out.status, 1, String(out.stderr))
+    assert.equal(out.signal, null)
+    const lines = String(out.stdout).split('\n')
+    assert.equal(lines.length, 2, String(out.stdout))
+    const said = JSON.parse(lines[0])
+    assert.deepEqual(Object.keys(said), ['reason', 'message'])
+    assert.equal(said.reason, '')
+    return said.message
+  }
+  const parent = dir('causes', 'parent')
+  const request = join(parent, 'request.json')
+  assert.equal(message(request), `${request}: No such file or directory`)
+  rmSync(parent, { recursive: true })
+  file(parent, '')
+  assert.equal(message(request), `${request}: Not a directory`)
+  const wrapped = file(join(scratch, 'causes', 'claude.json'), JSON.stringify({
+    definition: { agent: 'claude', model: 'anthropic/x', effort: 'low', role: 'builder', writes: 'repo', wait_s: 20 },
+    cwd: dir('causes', 'work'), taskDir: join(parent, 'task'), prompt: 'hi', sessionFile: join(scratch, 'causes', 'turn.jsonl'),
+    binaries: { claudeAcp: join(checkout, 'blood/testdata/seat-replay.mjs'), claude: process.execPath },
+  }))
+  assert.equal(message(wrapped), `${join(parent, 'seat-runtime')}: File exists`)
+}
+
 if (process.argv[2]) {
   try {
     await main()
@@ -905,4 +936,5 @@ if (process.argv[2]) {
   after(() => rmSync(scratch, { recursive: true, force: true }))
   test('Blood onboard validates before replacing board.json', () => installProof())
   test('Blood record-pr writes a board attempt Node show can read', () => recordProof())
+  test('Blood seat-turn reports paths and distinct file error causes', () => fileCauses())
 }

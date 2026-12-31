@@ -217,8 +217,8 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs,
             std.sys.Stdio.eprintln("Error: lean root $root unreadable: $code")
             1
         },
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("crew lanes: io error at '$path'")
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("crew lanes: ${crew.onboard_record.io_text(path, kind)}")
             1
         },
         std.json.Bad { .. } => {

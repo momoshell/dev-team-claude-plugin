@@ -921,8 +921,8 @@ pub fn run(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio
             std.sys.Stdio.eprintln("crew show: ${one_line(crew.show_json.plain(message))}")
             1
         },
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("crew show: io error at '$path'")
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("crew show: ${crew.onboard_record.io_text(path, kind)}")
             1
         },
     }

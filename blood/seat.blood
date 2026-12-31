@@ -277,6 +277,8 @@ pub struct Failure {
     pub teardown: str = "not-started"
     /// As `Ran.left`.
     pub left: str = ""
+    /// The path and cause of a file error, which `seat-turn` prints in place of `message`.
+    pub io: str = ""
 }
 
 /// A turn that came back, and how its seat was torn down: `proven`, `failed` (the group is still
@@ -581,7 +583,7 @@ fails { Failure } {
     let ran: Result<Ran, Failure> = try {
         provide { crew.seat_transport.Stop.Watching(watcher) } { .Ok(run_controlled(req, host, .None, check)?) }
     } catch {
-        Failure { reason, message, usage_partial, detail, teardown, left } => .Err(Failure { reason: reason.clone(), message: message.clone(), usage_partial: usage_partial.clone(), detail: detail.clone(), teardown: teardown.clone(), left: left.clone() }),
+        Failure { reason, message, usage_partial, detail, teardown, left, io } => .Err(Failure { reason: reason.clone(), message: message.clone(), usage_partial: usage_partial.clone(), detail: detail.clone(), teardown: teardown.clone(), left: left.clone(), io: io.clone() }),
     }
     let stopped = crew.start.close_watcher(move watcher)
     match ran {
@@ -694,7 +696,7 @@ fails { Failure } {
         }
     } catch {
         crew.claude.Refused { reason, message, detail } => fail Failure { reason: reason.clone(), message: message.clone(), usage_partial: usage_partial.clone(), detail: detail.clone(), teardown: ended.clone(), left: std.text.join(survivors.clone(), ", ") },
-        std.sys.IoError { path, .. } => fail Failure { reason: "", message: "io error at '$path'", usage_partial: usage_partial.clone(), teardown: ended.clone(), left: std.text.join(survivors.clone(), ", ") },
+        std.sys.IoError { path, kind } => fail Failure { reason: "", message: "io error at '$path'", io: crew.onboard_record.io_text(path, kind), usage_partial: usage_partial.clone(), teardown: ended.clone(), left: std.text.join(survivors.clone(), ", ") },
         std.os.Errno { code } => fail Failure { reason: "", message: "system error $code", usage_partial: usage_partial.clone(), teardown: ended.clone(), left: std.text.join(survivors.clone(), ", ") },
     }
     Ran { result, teardown: ended, left: std.text.join(survivors, ", ") }

@@ -155,7 +155,7 @@ pub fn mark(paths: Paths, pid: Option<u32>) needs { std.sys.Fs, std.sys.Process,
     try {
         std.sys.write_text("${paths.marker}.tmp", marker)?
         std.sys.Fs.rename("${paths.marker}.tmp", paths.marker)?
-    } catch { std.sys.IoError { path, .. } => fail acp("acp-spawn-failed", "acp seat could not write its marker $path") }
+    } catch { std.sys.IoError { path, kind } => fail acp("acp-spawn-failed", "acp seat could not write its marker ${crew.onboard_record.io_text(path, kind)}") }
 }
 
 /// Spawns the wrapper in its own group, detached, after reserving its marker. It is never
@@ -164,7 +164,7 @@ pub fn spawn(launch: crew.claude.Launch, cwd: str, runtime: str, paths: Paths) -
 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { crew.claude.Refused } {
     try {
         make_private(runtime, paths)?
-    } catch { std.sys.IoError { path, .. } => fail acp("acp-spawn-failed", "acp seat could not prepare $path") }
+    } catch { std.sys.IoError { path, kind } => fail acp("acp-spawn-failed", "acp seat could not prepare ${crew.onboard_record.io_text(path, kind)}") }
     mark(paths, .None)?
     let pgid_tmp = "${paths.pgid}.tmp"
     let exit_tmp = "${paths.exit}.tmp"
@@ -186,7 +186,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { crew.claude.Refused
             },
         }
     } catch {
-        std.sys.IoError { path, .. } => fail acp("acp-spawn-failed", "acp seat could not spawn: $path"),
+        std.sys.IoError { path, kind } => fail acp("acp-spawn-failed", "acp seat could not spawn: ${crew.onboard_record.io_text(path, kind)}"),
         _ => ?,
     }
     pid

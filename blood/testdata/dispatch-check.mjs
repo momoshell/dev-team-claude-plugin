@@ -72,12 +72,23 @@ async function main() {
     if (PORTED.includes(args[0])) assert.deepEqual(run(binary, args, { env: { ...noNode, ...env } }), node, args.join(' '))
     else refusal(run(binary, args, { env: noNode }), 1, new RegExp(`^crew ${args[0]}: not ported`))
   }
-  for (const args of [[], [''], ['boot'], ['handshake'], ['a"b\\c\n\t\r\b\f\u0001\u001f\u007f é \u2028']]) {
+  // `crew help` lists every verb a person uses and no verb that only programs call; a bare `crew`
+  // puts the same list on standard error. Any other unknown verb is Node's refusal plus the hint.
+  const unlaned = [noNode, { PATH: join(scratch, 'tripwire'), CREW_HOME: join(scratch, 'absent') }]
+  for (const env of unlaned) {
+    const help = run(binary, ['help'], { env })
+    assert.deepEqual([help.status, help.signal, String(help.stderr)], [0, null, ''])
+    for (const args of [['--help'], ['-h']]) assert.deepEqual(run(binary, args, { env }), help, args.join(' '))
+    assert.deepEqual(run(binary, [], { env }), { status: 2, signal: null, stdout: Buffer.alloc(0), stderr: help.stdout })
+    const listed = [...String(help.stdout).matchAll(/^  crew (\S+).*?\s{2,}\S.*$/gm)].map((match) => match[1])
+    assert.equal(listed.length, String(help.stdout).match(/^  crew /gm).length, 'a line lacks a description')
+    assert.deepEqual([...new Set(listed)], [...VERBS, 'help'])
+  }
+  for (const args of [[''], ['boot'], ['handshake'], ['a"b\\c\n\t\r\b\f\u0001\u001f\u007f é \u2028']]) {
     const node = run(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args], { env: { CREW_HOME: checkout } })
     assert.equal(node.status, 2)
-    for (const env of [noNode, { PATH: join(scratch, 'tripwire'), CREW_HOME: join(scratch, 'absent') }]) {
-      assert.deepEqual(run(binary, args, { env }), node, JSON.stringify(args))
-    }
+    const hinted = { ...node, stderr: Buffer.from(String(node.stderr).replace(/\n$/, '; run `crew help`\n')) }
+    for (const env of unlaned) assert.deepEqual(run(binary, args, { env }), hinted, JSON.stringify(args))
   }
   assert.equal(existsSync(trip), false, 'a refusal started node')
 

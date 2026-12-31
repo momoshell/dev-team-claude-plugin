@@ -467,19 +467,20 @@ exec '${real}' "$@"
   }
   const rows = () => existsSync(journal) ? readFileSync(journal, 'utf8').trim().split('\n').map(parsed) : []
   // What each runtime's `lanes`, `show` and `steps` print over this lane.
-  const read = (program, args) => {
+  const read = (program, args, edit = (text) => text) => {
     const ran = spawnSync(program, args, { cwd: work, env, encoding: 'utf8', timeout: 60000 })
-    return { status: ran.status, stdout: ran.stdout.replace(/\d+s ago|\d+m ago/g, 'ago'), stderr: ran.stderr }
+    return { status: ran.status, stdout: edit(ran.stdout).replace(/\d+s ago|\d+m ago/g, 'ago'), stderr: ran.stderr }
   }
   // Pending issue 3054: `show` in Node lists a stopped lane's open findings, and Blood does not yet. These
-  // lanes have no spec where Node looks for it, so that is one of two exact lines.
+  // lanes have no spec where Node looks for it, so that is one line of two forms.
   const unread = `unread (cannot read the lane spec ${join(task, 'lean.json')}: ENOENT)\n`
-  const withoutFindings = (text) => ['Open findings: ', 'Open findings, not reviewed since the last builder turn (they may already be fixed): ']
-    .reduce((left, start) => left.replace(`\n${start}${unread}`, () => '\n'), text)
+  const withoutFindings = (text) => {
+    const line = ['Open findings: ', 'Open findings, not reviewed since the last builder turn (they may already be fixed): '].find((start) => text.includes(`\n${start}${unread}`))
+    return line ? text.replace(`\n${line}${unread}`, () => '\n') : text
+  }
   const readers = () => {
     for (const args of [['lanes'], ['show', 'lane'], ['steps']]) {
-      const node = read(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args])
-      if (args[0] === 'show') node.stdout = withoutFindings(node.stdout)
+      const node = read(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args], args[0] === 'show' ? withoutFindings : undefined)
       assert.equal(node.status, 0, `${mode}: ${args}: ${node.stderr}`)
       assert.deepEqual(read(crew, args), node, `${mode}: ${args}`)
     }

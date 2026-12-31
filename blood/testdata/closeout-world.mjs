@@ -210,11 +210,12 @@ const startNode = (program, code, ...args) => {
 }
 const seat = (change = {}, argument, code = '') => () => {
   const acp = join(laneDir, lane, 'seat-runtime/acp-seat-x/acp'), file = join(acp, 'builder/pgid')
-  // As in a real seat, the marker's time comes first: `ps` rounds the start down, and a loaded host boots Node slowly.
-  const at = Date.now()
+  // The seat starts between these two times, however slow the host: `ps` rounds its start down.
+  const startedAt = Date.now()
   const pid = startNode(process.execPath, code, argument ?? file)
+  const at = Date.now()
   write(file, `${pid}\n`)
-  write(join(acp, '.builder.active.json'), JSON.stringify({ evidence: { kind: 'pgid', file }, pid, phase: 'running', dir: dirname(file), owner: { pid: deadPid, startedAt: at }, startedAt: at, at, ...change }))
+  write(join(acp, '.builder.active.json'), JSON.stringify({ evidence: { kind: 'pgid', file }, pid, phase: 'running', dir: dirname(file), owner: { pid: deadPid, startedAt }, startedAt, at, ...change }))
   return () => {
     const after = end(pid)
     // The marker differs between the two runs by its PID and times.

@@ -31,7 +31,8 @@ crew update [--force]                                # fast-forward the crew hom
 operator, done, unknown or has an unreadable journal, and a Claude session that
 is waiting or a background session that is blocked. A done lane stays listed
 until closeout, because the journal does not record a merge. Running lanes, busy
-and idle sessions and snoozed items are counts, and `--all` lists them. A session
+and idle sessions and snoozed items are counts, and `--all` lists them, except
+that a running lane with the size line below is listed. A session
 in a live lane's worktree is a lane's seat, as is a busy or idle one in a crew
 scratch checkout, which `--all` still lists.
 The text listing cuts a need after 240 characters. Sessions come from
@@ -39,6 +40,16 @@ The text listing cuts a need after 240 characters. Sessions come from
 that cannot be read is named with its reason and its counts are `null` (`unknown`
 in text). It calls no model and changes no lane. `--json` prints one object with
 `items`, `counts` and `sources`.
+
+When the first review round of a lane holds 9 or more must-fixes, from the
+reviewer and the tech-lead together, `crew lanes`, `crew show <lane>` and
+`crew inbox` add `first review: N must-fixes; this lane may be too big, consider
+splitting it`. The inbox shows it while the lane runs or is stopped, and that
+item can be snoozed; a running lane's snooze also ends at a new stop or PR.
+`--json` of `crew inbox` carries the count as `first_review_must_fixes`. The line
+is a hint: it stops nothing and no seat sees it. It is read from the journal, so
+older lanes show it too. No line does not mean the lane is small: a first round
+with an unreadable or unrecorded review shows none.
 
 The listing also shows this machine's pending CI-check suggestions (see
 [CI checks learned from failures](#ci-checks-learned-from-failures)) and those

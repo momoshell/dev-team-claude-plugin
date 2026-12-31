@@ -14,6 +14,12 @@ Read first, decide second, remove last.
 
 ## Read a stopped lane
 
+A `first review: N must-fixes; this lane may be too big, consider splitting it`
+line in `crew lanes`, `crew show <lane>` or `crew inbox` means the lane's first
+review round held 9 or more must-fixes. It is a hint: it stops nothing and
+splits nothing. At the next stop, split what is left or finish it by hand,
+instead of returning the lane whole.
+
 - `crew inbox [--all] [--json]` lists what needs the operator, lanes and Claude
   sessions, on this machine and each `DEVTEAM_VIZ_REMOTES` peer
   (`crew/inbox.mjs`). `crew inbox snooze <id> <duration>` and `unsnooze <id>`
@@ -259,7 +265,9 @@ protected paths.
   edit recorded returns or the journal to make the stop look valid.
 - `round-bound`, `no-progress`, `seat-escalated`, `lead-escalated`: read the held
   return, findings or question in the stop observation. Address the repeated
-  blocker or answer the question in return guidance if the lane can resume.
+  blocker or answer the question in return guidance if the lane can resume. If
+  the lane shows the first-review size line, split what is left or finish it by
+  hand instead.
 - `paths-unmeasured`, `head-moved`, `dirty-worktree`, `nothing-to-commit`,
   `commit-failed`, `rebase-conflict`, `rebase-failed`: compare Git status, HEAD
   and the diff with the recorded paths and commits. Keep wanted work before
@@ -327,8 +335,9 @@ reviews follow proof and the CI wait follows publication. The lane opens and
 records the PR without `--accept`.
 Merging stays with you. Another planning stop before any build can resume the
 same way. Baseline-only stops still refuse.
-After a build, use `--return` when the existing plan still fits. That finish pass
-keeps the plan and recorded roster; it cannot return work to the planner.
+After a build, use `--return` when the existing plan still fits, unless the lane
+shows the first-review size line: then split what is left or finish it by hand.
+That finish pass keeps the plan and recorded roster; it cannot return work to the planner.
 If a post-build stop's lead names a plan gap or asks to reopen planning, run
 `crew closeout <lane> --discard` and start again from the brief. If a returned
 finish pass stopped, run `crew finish <lane> --abandon` before discarding.

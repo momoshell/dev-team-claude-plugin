@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url'
 import { HEX_OID, LANE, isObject, journalTime, within } from './lane-core.mjs'
 import { checkpointRef } from './checkpoint.mjs'
 import { deriveMembers } from './protocols.mjs'
-import { chainGuidance, createLeanSource, FAST_CHECK_TIMEOUT_WARNING, fastCheckTimedOut, journalState } from './lean-source.mjs'
+import { chainGuidance, createLeanSource, FAST_CHECK_TIMEOUT_WARNING, fastCheckTimedOut, journalState, sizeHint, sizeHintLine } from './lean-source.mjs'
 import { deadRun } from './run-pid.mjs'
 
 const ROLE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/
@@ -194,7 +194,8 @@ export function showLane({ lane, role, json = false, deps = {} }) {
   }
   const taskDir = join(crewDir, 'task'), journalPath = join(taskDir, 'journal.jsonl')
   const journal = text(journalPath)
-  const { rows, skipped_malformed } = source.readJournalRows({ dir: crewDir }, journal ?? '')
+  const read = source.readJournalRows({ dir: crewDir }, journal ?? '')
+  const { rows, skipped_malformed } = read
   const journalIncomplete = journal === null || skipped_malformed > 0
   const leanRoles = rows.some((row) => row.event === 'tier-raised')
     ? (attempt(join(crewDir, 'task', 'lean'), (path) => d.readdirSync(path, { withFileTypes: true })) ?? []).filter((entry) => entry.isDirectory()).map((entry) => entry.name)
@@ -243,6 +244,8 @@ export function showLane({ lane, role, json = false, deps = {} }) {
       }
       heading += '\n'
     }
+    const mustFixes = sizeHint(read)
+    if (mustFixes) heading += `${sizeHintLine(mustFixes)}\n\n`
     if (rows.some(fastCheckTimedOut)) heading += `Warning: ${FAST_CHECK_TIMEOUT_WARNING}\n\n`
     const unlabeled = rows.findLast((row) => row.event === 'wave-label-failed')
     if (unlabeled) heading += `Warning: PR ${unlabeled.pr} label ${unlabeled.label} failed at ${unlabeled.operation}: ${unlabeled.reason}\n\n`

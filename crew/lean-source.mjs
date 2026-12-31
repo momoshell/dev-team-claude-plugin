@@ -160,6 +160,43 @@ export function journalState(rows) {
   return { last, status, reason, running, stop: status === 'stopped' ? stopDetails(last.observation) : null }
 }
 
+// A starting value from ten lanes (#3047), not a proven limit.
+const TOO_BIG_MUST_FIXES = 9
+export const isTooBig = (count) => Number.isSafeInteger(count) && count >= TOO_BIG_MUST_FIXES
+export const sizeHintLine = (count) => `first review: ${count} must-fixes; this lane may be too big, consider splitting it`
+
+const readableFinding = (finding) => isObject(finding) && ['must-fix', 'should-fix', 'consider'].includes(finding.severity)
+  && typeof finding.location === 'string' && typeof finding.summary === 'string'
+
+// A review stage that ends with a new envelope, neither reused nor halted, owes a verdict row.
+const freshReturn = (row) => row.event === 'stage-end' && row.stage === 'review'
+  && Boolean(row.outcome?.envelope) && !row.outcome.reused && !row.outcome.halt
+
+// The first review round's must-fix count when it reaches the limit, else null: unknown is not "small".
+// The round is the first reviewer verdict, with split parts already joined, and the tech-lead verdict written after it.
+export function sizeHint({ rows, skipped_line_numbers }) {
+  const reviewed = (row) => row?.event === VERDICT_EVENT && row.status === 'reviewed'
+  const first = (row) => reviewed(row) && (row.role ?? 'reviewer') === 'reviewer'
+  const starts = (row) => row?.event === 'stage-start' && row.stage === 'review'
+  const returned = rows.findIndex((row) => first(row) || freshReturn(row))
+  // That return's verdict comes before the next review starts, or it was lost or is not written yet.
+  const at = rows.findIndex((row, index) => index >= returned && (first(row) || starts(row)))
+  if (!first(rows[at])) return null
+  const next = rows.slice(at + 1).find((row) => [VERDICT_EVENT, 'stage-start', 'run-start', 'finish-ready'].includes(row.event))
+  const second = reviewed(next) && next.role === 'tech-lead' ? next : null
+  // A tech-lead stage in this round with no verdict is unmeasured, however it ended; a reused pass adds nothing.
+  const batch = rows.slice(rows.slice(0, at).findLastIndex(starts) + 1, at)
+  const techLead = batch.findLast((row) => row.stage === 'second-review' && ['stage-start', 'stage-end'].includes(row.event))
+  if (!second && techLead && !techLead.outcome?.reused) return null
+  // A skipped line could hide an earlier round, or this round's tech-lead verdict.
+  const end = (second ?? rows[at + 1])?.line_number ?? Infinity
+  if (skipped_line_numbers.some((line) => line < end)) return null
+  const round = second ? [rows[at], second] : [rows[at]]
+  if (!round.every((row) => Array.isArray(row.findings) && row.findings.every(readableFinding))) return null
+  const count = round.flatMap((row) => row.findings).filter((finding) => finding.severity === 'must-fix').length
+  return isTooBig(count) ? count : null
+}
+
 export const FAST_CHECK_TIMEOUT_WARNING = 'fast-check timeout'
 export const fastCheckTimedOut = (row) => row.event === 'check' && row.check === 'fast-check'
   && row.result?.status === 'unmeasured' && row.result.reason === 'timeout'
@@ -186,7 +223,7 @@ export function stopDetails(observation) {
   }
 }
 
-export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, now = Date.now, includeStopText = false, visualizerDetail = false, includeInbox = false } = {}) {
+export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, now = Date.now, includeStopText = false, visualizerDetail = false, includeInbox = false, includeSizeHint = false } = {}) {
   if (!nonEmpty(crewRoot)) throw new TypeError('crewRoot must be a non-empty path')
   const root = resolve(crewRoot)
   const archive = resolve(archiveRoot ?? join(dirname(root), '.crew-journal-archive'))
@@ -737,6 +774,7 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       active: running || !!returning || (!!launched && launched.alive !== false),
       worktree: typeof cwd === 'string' && isAbsolute(cwd) ? cwd : null,
       earlier, unlaunched,
+      stopped_line: rows.findLast((row) => row.event === VERDICT_EVENT && row.status === 'stopped')?.line_number ?? null,
       generation: [rows[0]?.at, last?.line_number, last?.at, published?.line_number, published?.at, launched?.pid, launched?.startedAt].map((value) => value ?? null),
     }
   }
@@ -833,6 +871,7 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       role, agent: nonEmpty(member.agent) ? member.agent : null, model: nonEmpty(member.model) ? member.model : null,
       transport: nonEmpty(member.transport) ? member.transport : null,
     }))
+    const firstReviewMustFixes = includeSizeHint ? sizeHint(journal) : null
     const chain = includeStopText && status === 'stopped' && reason === 'lane-overlap' ? chainGuidance(rows, last) : null
     const mergeOrders = includeStopText && !visualizerDetail ? rows.flatMap((row) => row.event === 'lane-overlap-decision' && row.choice === 'accept' && Array.isArray(row.mergeOrder) ? [row.mergeOrder] : []) : []
     const activity = new Map()
@@ -852,6 +891,7 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
         process_alive: state.process_alive, decision_at: rowTime(decision?.at), max_outward_checks: MAX_OUTWARD_CHECKS,
         ...presentation(found.spec, pr, baseCheck?.repository) } : {}),
       ...(chain ? { overlap_chained: true } : {}),
+      ...(firstReviewMustFixes ? { first_review_must_fixes: firstReviewMustFixes } : {}),
       ...(rows.some(fastCheckTimedOut) ? { warning: FAST_CHECK_TIMEOUT_WARNING } : {}),
       ...(mergeOrders.length ? { merge_orders: mergeOrders } : {}),
       ...(ci ? { ci } : {}),

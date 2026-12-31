@@ -21,7 +21,7 @@
 //                                a quiet lane without a journal can be discarded; unpushed tips are refused
 //                                an absent worktree is skipped on retry; use crew finish for other finish records
 //   crew lanes [--all] [--json]  list lean lanes from their journals (crew/lanes.mjs)
-//   crew inbox [--all] [--json]  list only what needs the operator, on this machine and its peers (crew/inbox.mjs)
+//   crew inbox [--all] [--json]  list what needs the operator, and running lanes that may be too big, here and on peers (crew/inbox.mjs)
 //   crew inbox snooze <id> <duration>  hide an item on this machine for 30m, 2h or 1d, or until it changes
 //   crew inbox unsnooze <id>     show a snoozed item again
 //   crew ci-checks list | dismiss <id> | accept <id> [--command <text>] [--checkout <dir>]

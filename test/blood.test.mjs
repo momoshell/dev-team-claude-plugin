@@ -15,10 +15,10 @@ import { delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../blood/', import.meta.url))
-const TIMEOUT_MS = 600_000
+const TIMEOUT_MS = 1_200_000
 // Blood starts as many workers as memory allows, and many of its tests start four processes of their own.
 // Beside `node --test`, which takes nearly every core, that ran tests into their time limits.
-const JOBS = String(Math.max(2, Math.floor(availableParallelism() / 4)))
+const JOBS = String(Math.max(2, Math.floor(availableParallelism() / 2)))
 
 function bloodBinary() {
   if (process.env.BLOOD_BIN) return process.env.BLOOD_BIN

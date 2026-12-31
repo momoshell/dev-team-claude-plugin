@@ -46,9 +46,12 @@ async function play(method, id) {
   }
 }
 
+// A silent turn ends in the seat's cancel, with SIGTERM right behind it: stay to read and log the cancel.
+if (process.env.SEAT_MODE === 'silent') process.on('SIGTERM', () => {})
 createInterface({ input: process.stdin }).on('line', (line) => {
   log(line)
   const frame = JSON.parse(line)
+  if (process.env.SEAT_MODE === 'silent' && frame.method === 'session/cancel') process.exit(0)
   if (frame.method === 'session/new') {
     model = frame.params._meta?.claudeCode?.options?.model ?? ''
     if (process.env.SEAT_LAUNCHES) appendFileSync(process.env.SEAT_LAUNCHES, `claude ${model}\n`)

@@ -159,24 +159,12 @@ fn describe(step: crew.ci_learning.Step) -> str fails { crew.onboard_record.Fail
     "${step.id}  ${title(step.names)}\n  $status; failed in ${step.lanes} lane(s)$unread; CI time $time\n$last"
 }
 
-/// The `suiteGate` of the personal `settings.json` that `crew start` applies, or "" when it sets none.
-fn personal_gate(path: str) -> str needs { std.sys.Fs } fails { crew.onboard_record.Failed } {
-    let text = try {
-        crew.lane_core.read_lossy(path)?
-    } catch {
-        std.sys.IoError { kind: .NotFound, .. } => return "",
-        std.sys.IoError { kind, .. } => fail crew.onboard_record.Failed { message: "cannot read $path for suiteLock: ${crew.journal.error_code(kind)}" },
+/// Whether the personal `settings.json` that `crew start` applies sets `suiteGate` to "lane".
+fn personal_gate(path: str) -> bool needs { std.sys.Fs } fails { crew.onboard_record.Failed } {
+    match crew.start.personal_settings(path) {
+        .Ok(own) => own.lane_gate,
+        .Err(why) => fail crew.onboard_record.Failed { message: why.clone() },
     }
-    let .Some(settings) = crew.record_json.parse_read(text) else {
-        fail crew.onboard_record.Failed { message: "invalid JSON in $path for suiteLock: ${crew.show_json.json_fault(text)}" }
-    }
-    if crew.record_json.fields(settings).is_none() { fail crew.onboard_record.Failed { message: "$path must contain a JSON object for suiteLock" } }
-    if crew.record_json.get(settings, "suiteLock") is .Some(lock) && crew.record_json.boolean(lock).is_none() {
-        fail crew.onboard_record.Failed { message: "$path: suiteLock must be a boolean" }
-    }
-    let .Some(gate) = crew.record_json.get(settings, "suiteGate") else { return "" }
-    if crew.record_json.text(gate) != .Some("lane") { fail crew.onboard_record.Failed { message: "$path: suiteGate must be \"lane\"" } }
-    "lane"
 }
 
 fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
@@ -564,7 +552,7 @@ fails { crew.onboard_record.Failed, crew.onboard_record.Refusal, crew.ci_learnin
         let settings = std.path.join(crew_root, "settings.json")
         if crew.record_json.text(gate) != .Some("ci") {
             std.sys.Stdio.write_out("Crew records CI failures only for a project with suiteGate \"ci\".\n")?
-        } else if personal_gate(settings)? == "lane" {
+        } else if personal_gate(settings)? {
             std.sys.Stdio.write_out("$settings sets suiteGate \"lane\", so lanes started on this machine record nothing.\n")?
         }
         return 0

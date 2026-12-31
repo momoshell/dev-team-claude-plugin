@@ -45,6 +45,11 @@ const rows = (...list) => write(join(task, 'journal.jsonl'), list.map((row) => `
 const pr = { event: 'pr', lane, at: 1, pr: { number: 7, url } }
 const done = { event: 'verdict', lane, at: 2, status: 'done' }
 const stopped = { event: 'verdict', lane, at: 2, status: 'stopped', reason: 'x' }
+// A commit and the steps it is owed: a journal with these has nothing for Blood's order check to say.
+const committed = (...more) => [
+  { event: 'envelope', stage: 'build', role: 'builder', id: 'b1', parsed: { role: 'builder', id: 'b1', status: 'done', summary: 's', details: { summary: 's' } }, defects: [] },
+  { event: 'verdict', status: 'reviewed', verdict: 'pass' }, ...more, { event: 'commit' },
+]
 const gh = (view, code = 0) => { write(join(home, 'gh.out'), typeof view === 'string' ? view : JSON.stringify(view)); write(join(home, 'gh.code'), String(code)) }
 const head = () => git(checkout, 'rev-parse', `refs/heads/${lane}`)
 const deadPid = spawnSync('true').pid
@@ -68,7 +73,7 @@ function build() {
   git(checkout, 'update-ref', `refs/remotes/origin/${lane}`, head())
   write(join(task, 'lean.json'), JSON.stringify({ id: lane, cwd: tree, branch: lane, base: 'main', tier: 'build' }))
   write(join(laneDir, lane, 'crew.json'), JSON.stringify({ members: { builder: {} } }))
-  rows(pr, done)
+  rows(...committed(), pr, done)
   gh({ state: 'MERGED', headRefOid: head() })
 }
 
@@ -135,15 +140,28 @@ function stalled(name, setup, args, when, expect, kinds = ['', '1']) {
   }
 }
 
+// Node has no order check. After a success on a published journal with no commit row, Blood says only this more.
+const UNCHECKED = 'order: not checked: the journal has a pull request and no commit row\n'
+const uncommitted = () => {
+  let journal = ''
+  try { journal = readFileSync(join(task, 'journal.jsonl'), 'utf8') } catch {}
+  return journal.includes('"event":"pr"') && !journal.includes('"event":"commit"')
+}
+
 // `setup` returns, when it starts processes, a function that reports what became of them.
 function compare(name, setup = () => {}, args = [lane], expect = null, wrap = null) {
   const seen = [[process.execPath, [crew, 'closeout']], [binary, ['closeout']]].map(([program, first]) => {
     build()
     const after = setup()
+    const unchecked = program === binary && uncommitted()
     const options = { cwd: scratch, env, encoding: 'utf8', timeout: 30000 }
     const result = wrap ? spawnSync('sh', ['-c', wrap, 'sh', program, ...first, ...args], options) : spawnSync(program, [...first, ...args], options)
     // Node adds the stack of its write error.
     if (wrap === UNREAD) result.stderr = ''
+    else if (unchecked && result.status === 0) {
+      assert.ok(result.stdout.endsWith(UNCHECKED), `${name}: ${result.stdout}`)
+      result.stdout = result.stdout.slice(0, -UNCHECKED.length)
+    }
     const processes = typeof after === 'function' ? after() : undefined
     return { ...observe(result), processes }
   })
@@ -629,7 +647,7 @@ const cases = {
     // A run that died while a pause was asked for.
     archived(compare('pause asked, run died', then(journal({ event: 'stage-start', stage: 'build', at: 1 }), kept(), () => note('run.pid', `${deadPid}\n`)), discard, /^0 discarded/))
     // The open-findings turns of the published build.
-    compare('open findings', journal({ event: 'run-start', lane }, { event: 'commit', sha: 'a'.repeat(40), openFixes: { turns: 3, boundEnded: true } }, pr, done), [lane], /^0 [^]*Open-findings turns: 3\. The three-turn cap ended fixing\./)
+    compare('open findings', journal({ event: 'run-start', lane }, ...committed().slice(0, -1), { event: 'commit', sha: 'a'.repeat(40), openFixes: { turns: 3, boundEnded: true } }, pr, done), [lane], /^0 [^]*Open-findings turns: 3\. The three-turn cap ended fixing\./)
   },
   57() {
     // A merged lane's card moves to the done column, and the row is archived with the journal, after what was there.
@@ -661,8 +679,8 @@ else console.log(JSON.stringify({ state: '${issue}', assignees: [], node_id: 'I'
     stalled('board, stalled output', boarded(), [lane], moved, /^0 settled closed out[^]*board: issue #9: column Done/)
     compare('board, a socket read after the exit', boarded(), [lane], /^0 closed out[^]*board: issue #9: column Done/, SOCKET)
     const long = Array.from({ length: 200 }, (_, index) => ({ id: `RV1-${index}`, severity: 'should-fix', location: `src/${index}.mjs:1`, summary: `Finding ${index} ${'x'.repeat(100)}` }))
-    stalled('board, stalled on a small socket', then(boarded(), journal(review(long), pr, done)), [lane], moved, /^0 settled closed out[^]*board: issue #9: column Done/, ['socket'])
-    compare('board, a socket too small for the output', then(boarded(), journal(review(long), pr, done)), [lane], /^0 closed out[^]*Finding 199 [^]*board: issue #9: column Done/, `export SMALL=1; ${SOCKET}`)
+    stalled('board, stalled on a small socket', then(boarded(), journal(...committed(review(long)), pr, done)), [lane], moved, /^0 settled closed out[^]*board: issue #9: column Done/, ['socket'])
+    compare('board, a socket too small for the output', then(boarded(), journal(...committed(review(long)), pr, done)), [lane], /^0 closed out[^]*Finding 199 [^]*board: issue #9: column Done/, `export SMALL=1; ${SOCKET}`)
     compare('board, refused', then(boarded(), () => gh({ state: 'OPEN', headRefOid: head() })), [lane], /^1 /)
   },
 }

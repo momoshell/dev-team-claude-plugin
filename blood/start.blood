@@ -176,36 +176,50 @@ pub fn run_brief(text: str, closes: Option<u64>, ask: Option<str>, title: Option
     "# Task\n$marker\n$out"
 }
 
+/// What the personal `settings.json` tightens; `false` leaves the project's setting as it is.
+@derive(Copy)
+pub struct Personal {
+    pub suite_lock: bool
+    pub lane_gate: bool
+}
+
+/// Reads and checks the personal `settings.json` at `path`; a missing file sets nothing.
+pub fn personal_settings(path: str) -> Result<Personal, str> needs { std.sys.Fs } {
+    let own = Personal { suite_lock: false, lane_gate: false }
+    let text = try {
+        crew.lane_core.read_lossy(path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Ok(own),
+        std.sys.IoError { kind, .. } => return .Err("cannot read $path for suiteLock: ${code_of(kind)}"),
+    }
+    let .Some(settings) = crew.record_json.parse_read(text) else {
+        return .Err("invalid JSON in $path for suiteLock: ${crew.show_json.json_fault(text)}")
+    }
+    if crew.record_json.fields(settings).is_none() { return .Err("$path must contain a JSON object for suiteLock") }
+    if get(settings, "suiteLock") is .Some(value) {
+        let .Some(on) = value.as_bool() else { return .Err("$path: suiteLock must be a boolean") }
+        own.suite_lock = on
+    }
+    if get(settings, "suiteGate") is .Some(value) {
+        if value.as_str() != .Some("lane") { return .Err("$path: suiteGate must be \"lane\"") }
+        own.lane_gate = true
+    }
+    .Ok(own)
+}
+
 /// The saved suite, lock and gate settings, the personal `settings.json` only ever tightening them.
 fn lane_settings(crew_root: str, project: std.json.Value) -> (Option<std.json.Value>, Option<std.json.Value>)
 needs { std.sys.Fs } fails { Refused } {
-    let path = std.path.join(crew_root, "settings.json")
     let lock = get(project, "suiteLock")
     let gate = get(project, "suiteGate")
     if gate is .None || (gate is .Some(v) && v.is_null()) { gate = .Some(str_value("lane")) }
     if lock is .Some(v) && v.is_null() { lock = .None }
-    let raw: Option<str> = try {
-        .Some(crew.lane_core.read_lossy(path)?)
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            if !(kind is .NotFound) { fail refused("cannot read $path for suiteLock: ${code_of(kind)}") }
-            .None
-        },
+    let own = match personal_settings(std.path.join(crew_root, "settings.json")) {
+        .Ok(own) => own,
+        .Err(why) => fail refused(why),
     }
-    if raw is .Some(text) {
-        let .Some(settings) = crew.record_json.parse_read(text) else {
-            fail refused("invalid JSON in $path for suiteLock: ${crew.show_json.json_fault(text)}")
-        }
-        if crew.record_json.fields(settings).is_none() { fail refused("$path must contain a JSON object for suiteLock") }
-        if get(settings, "suiteLock") is .Some(value) {
-            let .Some(on) = value.as_bool() else { fail refused("$path: suiteLock must be a boolean") }
-            if on { lock = .Some(.Bool { value: true }) }
-        }
-        if get(settings, "suiteGate") is .Some(value) {
-            if value.as_str() != .Some("lane") { fail refused("$path: suiteGate must be \"lane\"") }
-            gate = .Some(str_value("lane"))
-        }
-    }
+    if own.suite_lock { lock = .Some(.Bool { value: true }) }
+    if own.lane_gate { gate = .Some(str_value("lane")) }
     (lock, gate)
 }
 

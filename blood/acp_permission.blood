@@ -25,26 +25,6 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     Verdict { allowed, reason }
 }
 
-/// One permission option an ACP agent offers.
-pub struct Choice { kind: str, option_id: str }
-
-fn of_kind(options: [Choice], kind: str) -> Option<str> {
-    for option in options {
-        if option.kind == kind { return .Some(option.option_id.clone()) }
-    }
-    .None
-}
-
-/// The option to answer with: `allow_once` only when `allowed` and a reject option is offered too,
-/// else `reject_once` before `reject_always`, and `.None` when neither reject is offered.
-pub fn select_option(options: [Choice], allowed: bool) -> Option<str> {
-    let reject: Option<str> = of_kind(options, "reject_once")
-    if reject is .None { reject = of_kind(options, "reject_always") }
-    let .Some(refused) = reject else { return .None }
-    if allowed && of_kind(options, "allow_once") is .Some(id) { return .Some(id.clone()) }
-    .Some(refused.clone())
-}
-
 const NOT_LISTED: str = "not on the read-only list"
 const NONLITERAL: str = "unquoted glob or word-leading tilde or hash; quote the argument"
 

@@ -177,6 +177,12 @@ for (const seed of seeds) {
   }
 }
 for (const raw of ['null', '[]', '{}']) report(raw)
+// A one-item list where a string goes, a doubled role in a turn ID and U+FDD0 in a capped detail.
+const checked = (check) => JSON.stringify({ items: [item], reason: null, docsIds: [], checks: [check] })
+report(checked({ ...checks[2], repro: { ...repro, rerun: { state: 'green', reason: null, tree: [hex] } } }))
+report(checked({ ...checks[9], repro: { ...checks[9].repro, artifact: ['outward-repro-1-2.bin'], sha256: [hex], tree: [hex], base: [hex] } }))
+report(checked({ ...checks[7], turnId: 'l.builder.builder.1' }))
+report(checked({ verdict: 'unverified', reason: 'setup-failed', detail: `@@${'x'.repeat(160)}` }).replace('@@', '\\ufdd0'))
 for (const seed of [DETAILS.reviewer.quality[0], { id: 'Q', class: 'shape', location: 'l', summary: 's', better: 'b' }]) {
   for (const key of [...Object.keys(seed), 'existing', 'extra']) for (const value of [undefined, null, 1, '', ' ', 'shape', 'reuse', 'x', 'a:1', 'a:0']) {
     const raw = JSON.stringify({ ...seed, [key]: value })

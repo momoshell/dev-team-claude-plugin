@@ -1,14 +1,5 @@
-/// Watching a child until it exits or the operator signals crew.
+/// The signals crew stops for, and who hears them while children run.
 namespace crew.child
-
-/// How a watched child ended.
-@derive(Copy, std.Eq, std.Show)
-pub enum Ended {
-    /// The child exited by itself.
-    Exited { exit: std.sys.Exit }
-    /// SIGINT, SIGTERM or SIGHUP reached crew first. The child may still be running.
-    Signalled { signal: std.sys.Signal }
-}
 
 /// The signals crew stops for. Open the watcher once, before any child starts.
 pub fn stop_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } {
@@ -55,17 +46,6 @@ fn kill_self(name: str) needs { std.sys.Process } {
     try {
         let _ = std.sys.Process.run_status(kill)?
     } catch { std.sys.IoError { .. } => std.sys.Process.exit(143) }
-}
-
-/// Waits for `child` to exit or for a signal on `watcher`, whichever comes first.
-/// The caller owns `child`: `defer std.sys.IoChild.abort(move child)` kills its process group.
-pub fn watch(mut child: std.sys.IoChild, watcher: std.sys.SignalWatcher, poll_ns: u64) -> Ended
-needs { std.sys.Signals }
-fails { std.sys.IoError } {
-    loop {
-        if std.sys.Signals.wait(watcher, .Some(poll_ns))? is .Some(signal) { break .Signalled { signal } }
-        if child.try_wait()? is .Some(exit) { break .Exited { exit } }
-    }
 }
 
 /// The timeout no real wait asks for: `Signals.Piece` answers it with a signal no real wait of it

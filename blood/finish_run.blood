@@ -177,7 +177,7 @@ fn outward_seed_sound(seed: std.json.Value) -> bool {
     let tree = at(seed, "batchTree")
     let answered: u64 = 0
     for check in crew.seat_value.items(at(report, "checks")) { if contextual(check) { answered += 1 } }
-    crew.seat_value.plain_object(seed) && !text(seed, "id").is_empty() && crew.published_points.valid_report(report)
+    crew.seat_value.plain_object(seed) && !text(seed, "id").is_empty() && crew.published_points.sound_report(report)
         && unique(at(seed, "closedDocs"), { id => docs.contains(id) })
         && (!crew.seat_value.has(seed, "batchTree") || (pending && (tree.is_null() || oid(seed, "batchTree"))))
         && (!crew.seat_value.has(seed, "reproIds") || (!pending && unique(at(seed, "reproIds"), { id => repro_id(id) })
@@ -283,7 +283,7 @@ fn seed_sound(seed: std.json.Value) -> bool {
     for note in crew.seat_value.items(at(seed, "notes")) {
         if crew.readgate.trim_space(text(note, "text")).is_empty() || !note_file(text(note, "file")) { return false }
     }
-    if crew.seat_value.has(seed, "outward") && !crew.published_points.valid_report(at(seed, "outward")) { return false }
+    if crew.seat_value.has(seed, "outward") && !crew.published_points.sound_report(at(seed, "outward")) { return false }
     if !optional(seed, "openFixes", { v => open_fixes_sound(v) }) { return false }
     let docs: Vec<str> = []
     for one in crew.seat_value.items(at(at(seed, "outward"), "docsIds")) { docs.push(crew.record_json.text(one) ?? "") }

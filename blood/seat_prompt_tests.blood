@@ -45,6 +45,27 @@ fn prompts(all: std.json.Value, mut t: Tally) {
     }
 }
 
+fn str_list(all: Vec<str>) -> std.json.Value {
+    let out: Vec<str> = []
+    for one in all {
+        let b = std.bytes.Bytes.new()
+        crew.record_json.push_string(mut b, one)
+        out.push(std.sys.decode_utf8_lossy(b.view_of().to_vec()))
+    }
+    std.json.Value.parse("[${std.text.join(out, ",")}]") catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+/// `JSON.stringify` of what Node's `validateEnvelope` returns.
+fn encode(r: crew.seat_protocol.Checked) -> str {
+    let all: Vec<(str, std.json.Value)> = [("envelope", r.envelope.clone()), ("defects", str_list(r.defects))].to_vec()
+    if r.dropped is .Some(dropped) { all.push(("dropped", str_list(dropped))) }
+    if r.outward_drops is .Some(reasons) {
+        let drops: Vec<(str, std.json.Value)> = [("count", std.json.Value.from_u64(reasons.len())), ("reasons", str_list(reasons))].to_vec()
+        all.push(("outwardDrops", crew.record_json.object(drops)))
+    }
+    crew.show_json.plain(crew.show_json.compact(crew.record_json.object(all)))
+}
+
 fn returns(all: std.json.Value, mut t: Tally) needs { std.sys.Stdio } {
     for row in rows(all, "envelopes") {
         let o = crew.seat_protocol.options()
@@ -58,7 +79,7 @@ fn returns(all: std.json.Value, mut t: Tally) needs { std.sys.Stdio } {
         }
         let raw = plain_at(row, "raw")
         let role = plain_at(row, "role")
-        let got = crew.seat_protocol.encode(crew.seat_protocol.validate(role, read(raw), o))
+        let got = encode(crew.seat_protocol.validate(role, read(raw), o))
         let want = plain_at(row, "node")
         if !want.contains("\"defects\":[]") { t.refused += 1 }
         same(mut t, "return $role $raw", got, want)
@@ -85,7 +106,10 @@ fn others(all: std.json.Value, mut t: Tally) needs { std.sys.Stdio } {
     for row in rows(all, "reports") {
         let raw = plain_at(row, "raw")
         let got = crew.seat_protocol.valid_report(read(raw))
-        same(mut t, "report $raw", "$got", "${crew.seat_value.truthy(crew.seat_value.at(row, "node"))}")
+        let want = "${crew.seat_value.truthy(crew.seat_value.at(row, "node"))}"
+        same(mut t, "report $raw", "$got", want)
+        // The journal replay reads the same report with `std.json`.
+        if crew.record_json.parse(raw) is .Some(value) { same(mut t, "replayed report $raw", "${crew.published_points.sound_report(value)}", want) }
     }
     for row in rows(all, "qualities") {
         let raw = plain_at(row, "raw")

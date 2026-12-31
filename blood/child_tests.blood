@@ -10,9 +10,9 @@ fn alive(pid: u64) -> bool needs { std.sys.Process } {
 }
 
 @derive(Copy)
-/// What one signalled run saw: how it ended, and the pids of the shell and of the `sleep` it started.
+/// What one signalled run saw: the signal crew took, and the pids of the shell and of the `sleep` it started.
 struct Seen {
-    ended: Ended
+    signal: Option<std.sys.Signal>
     leader: u64
     grandchild: u64
 }
@@ -36,23 +36,13 @@ fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let leader = child.pid().to_u64()
     assert alive(grandchild) && alive(leader)
     std.sys.Signals.Test.inject(.Term)
-    Seen { ended: watch(mut child, watcher, 20000000)?, leader, grandchild }
-}
-
-test "a child that exits by itself reports its exit" {
-    provide { std.sys.Host } {
-        let child = std.sys.spawn_io(std.sys.command("true"), std.sys.SpawnOptions.piped())?
-        defer std.sys.IoChild.abort(move child)
-        let watcher = stop_signals()?
-        defer std.sys.Signals.close(move watcher)?
-        assert watch(mut child, watcher, 20000000)? == .Exited { exit: .Code { code: 0 } }
-    }
+    Seen { signal: std.sys.Signals.wait(watcher, .Some(20000000000))?, leader, grandchild }
 }
 
 test "after a signal, aborting the child kills its grandchild too" {
     provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Test } {
         let seen = signalled_run()?
-        assert seen.ended == .Signalled { signal: .Term }
+        assert seen.signal == .Some(.Term)
         assert !alive(seen.leader)
         // The grandchild is not ours to wait on, so a shell watches until it is gone.
         let gone = std.sys.command("sh")

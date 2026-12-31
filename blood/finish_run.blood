@@ -628,7 +628,9 @@ fails { std.sys.IoError } {
     // After any conflict turn of this rebase, no earlier review compares.
     let reviewed = run.reviewed == .Some(true) && run.conflicts.taken == 0
     let comparable = reviewed && !wrote && !generated && kept_base
-    let found: crew.recheck.Scope = if comparable { crew.recheck.scope(run.checkout, ends_of(run, old_base)) } else { .Unmeasured }
+    // Read once, and also where no review compares: the row still says whether the paths were measured.
+    let read = crew.recheck.compare(run.checkout, ends_of(run, old_base))
+    let found: crew.recheck.Scope = if comparable { crew.recheck.scope(read) } else { .Unmeasured }
     let fields = scope_fields(run)
     fields.push(("oldBase", string(old_base)))
     if found is .Disjoint {
@@ -653,7 +655,7 @@ fails { std.sys.IoError } {
     let narrowed = !(found is .Unmeasured) && !(found is .Disjoint)
     // Only lock files are shared: the named tests are proved again and the commit gets a scoped review.
     if narrowed && run.rechecks < crew.recheck.MAX_RECHECKS && crew.seat_value.items(at(run.lane.spec, "fastChecks")).len() > 0 {
-        if crew.recheck.lock_shared(run.checkout, ends_of(run, old_base)) is .Some(shared) {
+        if crew.recheck.shared_locks(read) is .Some(shared) {
             match lock_checks(mut run)? {
                 .Green => {
                     let row: Vec<(str, std.json.Value)> = [("scope", string("measured")), ("review", string("scoped")), ("reason", string("lockfile-only")), ("shared", listed(shared.0))].to_vec()
@@ -671,7 +673,7 @@ fails { std.sys.IoError } {
         }
     }
     // Node measures the paths of a rebase it has no comparable review for, and says why it narrows nothing.
-    let measured = if comparable { !(found is .Unmeasured) } else { !(crew.recheck.scope(run.checkout, ends_of(run, old_base)) is .Unmeasured) }
+    let measured = !(crew.recheck.scope(read) is .Unmeasured)
     let row: Vec<(str, std.json.Value)> = [("scope", string(if measured { "measured" } else { "unmeasured" })), ("review", string(if run.resolved { "fresh" } else if narrowed { "scoped" } else { "full" }))].to_vec()
     row.push(("reason", if wrote { string("fast-check-write") } else if !measured { string("scope-unmeasured") } else if !reviewed || !kept_base { string("no-comparable-review") } else if generated { string("generated-conflict") } else { .Null }))
     for (key, value) in fields { row.push((key.clone(), value.clone())) }

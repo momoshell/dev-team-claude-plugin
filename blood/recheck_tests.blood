@@ -24,9 +24,9 @@ test "only links the build adds or changes are named, and only shared lock files
         let ends = Ends { old_base: base.clone(), committed: built.clone(), onto: onto.clone(), rebased: rebased.clone() }
         assert lock_shared(at, ends) is .Some((shared, _)) && shared.len() == 1 && shared[0] == "yarn.lock"
         let again = Ends { old_base: base.clone(), committed: built.clone(), onto: onto.clone(), rebased: rebased.clone() }
-        assert crew.recheck.scope(at, again) is .Shared
+        assert crew.recheck.scope(compare(at, again)) is .Shared
         let unread = Ends { old_base: base.clone(), committed: "0000000000000000000000000000000000000000", onto: onto.clone(), rebased: rebased.clone() }
-        assert crew.recheck.scope(at, unread) is .Unmeasured
+        assert crew.recheck.scope(compare(at, unread)) is .Unmeasured
     } }
 }
 
@@ -71,7 +71,7 @@ test "a listing cut before its last name ends leaves the scope unmeasured" {
         std.sys.write_text("$root/git", "#!/bin/sh\nprintf 'a\\0b'\n")?
         let _ = sh(root, "chmod +x git")?
         let at = crew.publish.Checkout { cwd: root.clone(), task_dir: root.clone(), branch: "lane", base: "trunk", git: "$root/git" }
-        assert crew.recheck.scope(at, Ends { old_base: "a", committed: "b", onto: "c", rebased: "d" }) is .Unmeasured
+        assert crew.recheck.scope(compare(at, Ends { old_base: "a", committed: "b", onto: "c", rebased: "d" })) is .Unmeasured
     } }
 }
 

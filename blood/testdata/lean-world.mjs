@@ -32,6 +32,8 @@ const { spawn, spawnSync } = require('node:child_process')
 const { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } = require('node:fs')
 const { createInterface } = require('node:readline')
 const task = ${JSON.stringify(task)}, work = ${JSON.stringify(work)}, mode = ${JSON.stringify(mode.replace(/^republish-as-/, ''))}
+// The file the lane and the base each change in another line.
+const twice = mode === 'late-shared' ? 'notes.txt' : 'package-lock.json'
 const replay = spawn(process.execPath, [${JSON.stringify(join(here, 'seat-replay.mjs'))}], { stdio: ['pipe', 'inherit', 'inherit'], env: { ...process.env, SEAT_FIXTURE: ${JSON.stringify(join(checkout, 'test/fixtures/acp/claude-turn.ndjson'))} } })
 replay.on('exit', (code) => process.exit(code ?? 1))
 function act(prompt) {
@@ -150,7 +152,7 @@ function act(prompt) {
     if ((mode !== 'outward-answered' || nth === 1) && !(mode === 'republish-explain' && nth === 3) && !(mode === 'finish-explain' && nth > 1)) writeFileSync(work + '/a.txt', 'hello ' + nth + '\\n')
     // The base moves in a conflict while the builder answers.
     if (mode === 'outward-rebased' && owed.length) spawnSync('sh', ['-c', 'git clone -q -b trunk ../origin.git ../other && cd ../other && echo theirs > a.txt && git add -A && git commit -qm theirs && git push -q origin trunk'], { cwd: work })
-    if (mode.startsWith('late-lock') || ['republish-lock', 'finish-late-review-lock'].includes(mode)) writeFileSync(work + '/package-lock.json', readFileSync(work + '/package-lock.json', 'utf8').replace(/^one$/m, 'ours'))
+    if (mode.startsWith('late-lock') || ['late-shared', 'republish-lock', 'finish-late-review-lock'].includes(mode)) writeFileSync(work + '/' + twice, readFileSync(work + '/' + twice, 'utf8').replace(/^one$/m, 'ours'))
     // The PR is closed while the builder repairs its red CI.
     if (mode === 'republish-ci-closed' && existsSync(work + '/../down')) writeFileSync(work + '/../closed', '')
     if (mode.startsWith('split')) { mkdirSync(work + '/lib'); writeFileSync(work + '/lib/b.txt', 'b\\n') }
@@ -264,7 +266,7 @@ function act(prompt) {
     if ((mode === 'outward-staged' && nth === 3) || (mode === 'finish-staged' && nth === 2)) spawnSync('git', ['rm', '-q', '--cached', 'a.txt'], { cwd: work })
     // The base moves after the refresh and the prediction, so only the publication recheck sees it.
     if (['late-base', 'proof-late-base', 'late-conflict', 'late-raised', 'absorbed'].includes(mode)) spawnSync('sh', ['-c', 'git clone -q -b trunk ../origin.git ../other && cd ../other && ' + (mode === 'absorbed' ? 'echo hello 1 > a.txt' : ['late-conflict', 'late-raised'].includes(mode) ? 'echo theirs > a.txt' : 'echo theirs > b.txt') + ' && git add -A && git commit -qm theirs && git push -q origin trunk'], { cwd: work })
-    if (mode.startsWith('late-lock') && nth === 1) spawnSync('sh', ['-c', 'git clone -q -b trunk ../origin.git ../other && cd ../other && sed s/^nine$/theirs/ package-lock.json > next && mv next package-lock.json && git commit -qam theirs && git push -q origin trunk'], { cwd: work })
+    if ((mode.startsWith('late-lock') || mode === 'late-shared') && nth === 1) spawnSync('sh', ['-c', 'git clone -q -b trunk ../origin.git ../other && cd ../other && sed s/^nine$/theirs/ ' + twice + ' > next && mv next ' + twice + ' && git commit -qam theirs && git push -q origin trunk'], { cwd: work })
     // The base moves again during the lock-only review: the commit is published where it is.
     if (mode === 'late-lock' && nth === 3) spawnSync('sh', ['-c', 'cd ../other && echo again > b.txt && git add -A && git commit -qm again && git push -q origin trunk'], { cwd: work })
     // The base moves under the finish's review.
@@ -468,7 +470,7 @@ exec '${real}' "$@"
   const runner = "const f = require('node:fs'); if (!f.existsSync('a.txt')) process.exit(1); f.writeFileSync(process.argv[2], '<testsuite><testcase name=\"greets\"/></testsuite>')\n"
   writeFileSync(join(work, 'check.cjs'), ['proof-absent', 'proof-unmeasured', 'proof-base-red', 'proof-base-once', 'proof-base-kept'].includes(mode) || /^proof-(beside|held|after)/.test(mode) ? runner : mode === 'fast-differs' ? "const f = require('node:fs'); const said = f.existsSync('a.txt') ? f.readFileSync('a.txt', 'utf8') : 'hello 3'; if (!said.startsWith('hello 3')) { console.error(said + 'x'.repeat(3000)); process.exit(1) }\n" : "if (require('node:fs').existsSync('a.txt')) { console.error('greeting-broken'); process.exit(1) }\n")
   writeFileSync(join(work, 'suite.cjs'), suiteSource(task))
-  if (mode.startsWith('late-lock') || ['republish-lock', 'finish-late-review-lock'].includes(mode)) writeFileSync(join(work, 'package-lock.json'), 'one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\n')
+  if (mode.startsWith('late-lock') || ['late-shared', 'republish-lock', 'finish-late-review-lock'].includes(mode)) writeFileSync(join(work, mode === 'late-shared' ? 'notes.txt' : 'package-lock.json'), 'one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\n')
   git(work, 'add', '-A')
   git(work, 'commit', '-q', '-m', 'base')
   // A world named `templated` has a pull request template, and a builder that can fill it.
@@ -595,6 +597,7 @@ for (const [project, reason] of whole ? [[undefined, 'not-onboarded'], [unstampe
 if (!crew) {
   test('Blood and Node publish the same PR Purpose and source lines', () => proven('pr-source'))
   test('hand-finished red CI keeps the wait result without rereading the PR', () => proven('hand-ci'))
+  test('Blood reads each moved-base comparison range only once', () => proven('recheck-reads'))
   test('stopped show refuses report files outside the lane', () => {
     const dir = mkdtempSync(join(tmpdir(), 'lean-world-'))
     try {
@@ -2275,6 +2278,73 @@ function moveBase(lane, file = 'b.txt', content = 'theirs\n') {
   lane.git(other, 'add', '-A')
   lane.git(other, 'commit', '-qm', 'theirs')
   lane.git(other, 'push', '-q', 'origin', 'trunk')
+}
+
+// A recheck of one moved base reads each of its three lists once. The disjoint and published cases
+// count the reads; the others keep the outcome of their comparison. It is part of `all` too.
+if (mine(wanted === undefined ? wanted : 'recheck-reads')) {
+  // Runs the lane with a `git` that records each list read up to the recheck's scope row. With
+  // `fault`, the range read first fails however often it is asked for.
+  const rechecked = (lane, changes, fault = false) => {
+    const shim = join(lane.bin, 'git'), real = existsSync(shim) ? `${shim}-reads` : REAL_GIT
+    if (real !== REAL_GIT) cpSync(shim, real)
+    const seen = lane.rows().length, log = join(lane.root, 'reads')
+    gitDouble(lane, `case "$*" in 'diff --no-ext-diff --no-textconv --no-renames --no-relative --ignore-submodules=none --name-only -z '*)
+  if ! tail -n +${seen + 1} '${lane.journal}' 2>/dev/null | grep -q '"event":"recheck-scope"'; then
+    echo "$9 \${10}" >> '${log}'
+    ${fault ? `[ "$(head -n 1 '${log}')" != "$9 \${10}" ] || exit 128` : ''}
+  fi ;;
+esac
+exec '${real}' "$@"
+`)
+    const ran = lane.lean(changes)
+    const rows = lane.rows().slice(seen)
+    const context = `${ran.stderr}\n${ran.stdout}\n${JSON.stringify(rows.filter((row) => ['recheck-scope', 'stage-end', 'verdict'].includes(row.event))).slice(-4000)}`
+    assert.equal(ran.status, 0, context)
+    const scopes = rows.filter((row) => row.event === 'recheck-scope')
+    const reviewed = rows.findLast((row) => row.event === 'seat-turn' && row.role === 'reviewer' && row.stage !== 'outward-review')
+    return {
+      row: scopes[0], said: scopes.map((row) => [row.scope, row.review, row.reason ?? null, row.shared ?? null]), turns: turnsOf(rows),
+      prompt: lane.prompt('reviewer', Number(reviewed.id.split('.').at(-1))), reads: existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [], context,
+    }
+  }
+  const once = ({ row, reads, context }) => assert.deepEqual(reads.toSorted(), [`${row.oldBase} ${row.reviewed}`, `${row.onto} ${row.rebased}`, `${row.oldBase} ${row.onto}`].sort(), context)
+  const scoped = ({ row, prompt }) => {
+    assert.match(prompt, /\n## Recheck review\nCompare git diff /)
+    assert.ok(prompt.includes(`git diff ${row.onto} ${row.rebased}`), prompt)
+  }
+  const fastChecks = ['true']
+
+  const disjoint = rechecked(world('late-base', 'reads-disjoint'), { fastChecks })
+  assert.deepEqual(disjoint.said, [['measured', 'skipped', 'clean-disjoint', null]], disjoint.context)
+  assert.equal(disjoint.turns, 'planner builder reviewer', disjoint.context)
+  once(disjoint)
+
+  const published = world('republish-lock', 'reads-published')
+  const first = published.lean()
+  assert.equal(first.status, 0, `${first.stderr}\n${first.stdout}`)
+  moveBase(published, 'package-lock.json', 'one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\ntheirs\n')
+  writeFileSync(join(published.task, 'lean.json'), JSON.stringify({ ...published.spec, ...suite('green'), fastChecks }))
+  const locked = rechecked(published, nodeVerb(published, ['lane', '--rebase']))
+  assert.deepEqual(locked.said, [['measured', 'scoped', 'lockfile-only', ['package-lock.json']]], locked.context)
+  assert.equal(locked.turns, 'reviewer', locked.context)
+  assert.equal(published.git(published.origin, 'rev-parse', 'lane'), locked.row.rebased, locked.context)
+  scoped(locked)
+  once(locked)
+
+  const shared = rechecked(world('late-shared', 'reads-shared'), { fastChecks })
+  assert.deepEqual(shared.said, [['measured', 'scoped', null, null]], shared.context)
+  assert.equal(shared.turns, 'planner builder reviewer reviewer', shared.context)
+  scoped(shared)
+
+  const unread = rechecked(world('late-base', 'reads-unreadable'), { fastChecks }, true)
+  assert.deepEqual(unread.said, [['unmeasured', 'full', 'scope-unmeasured', null]], unread.context)
+  assert.equal(unread.turns, 'planner builder reviewer reviewer', unread.context)
+  assert.match(unread.prompt, /\n## Full review\n/, unread.context)
+
+  // A base that did not move compares nothing.
+  const unmoved = rechecked(world('pr', 'reads-unmoved'), { fastChecks })
+  assert.deepEqual([unmoved.said, unmoved.reads], [[], []], unmoved.context)
 }
 
 // Puts a `git` that runs `body` ahead of the real one.

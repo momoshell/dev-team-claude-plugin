@@ -1,5 +1,6 @@
 ---
 name: lane-brief
+user-invocable: false
 description: Use when starting a crew lane from a GitHub issue or an operator request. Writes one short P1 brief, checks its premises on the base and starts the lane with crew start.
 ---
 

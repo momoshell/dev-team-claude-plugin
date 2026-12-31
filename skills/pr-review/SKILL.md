@@ -1,5 +1,6 @@
 ---
 name: pr-review
+user-invocable: false
 description: >-
   Load when reviewing a pull request or change and deciding findings, grades, or
   reviewer posture. Governs reviewing a change for correctness, contract drift,

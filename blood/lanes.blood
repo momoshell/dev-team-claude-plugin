@@ -1,4 +1,6 @@
-/// `crew lanes [--all] [--json]`: list lean lanes from their journals, as `crew/lanes.mjs` does.
+/// `crew lanes [--all] [--json]`: list lean lanes from their journals, as `crew/lanes.mjs` does,
+/// except that the text line of a running lane also shows how long its stage has run. `crew wait`
+/// prints `line`, without it.
 namespace crew.lanes
 
 fn shown(value: Option<str>) -> str {
@@ -58,15 +60,38 @@ fn order_text(order: std.json.Value) -> str {
     std.text.join(names, " -> ")
 }
 
+/// Whole minutes, rounded down.
+fn age(ms: i64) -> str {
+    let minutes = ms / 60000
+    if minutes < 1 { return "<1m" }
+    if minutes < 60 { return "${minutes}m" }
+    let rest = minutes % 60
+    let pad = if rest < 10 { "0" } else { "" }
+    "${minutes / 60}h $pad${rest}m"
+}
+
 /// The text row of one lane.
 pub fn line(run: crew.lane_source.Run) -> str {
+    row_text(run, shown(run.latest_stage))
+}
+
+/// `line`, with how long a running lane's stage has run at `now_ms`, when its start is recorded.
+fn line_at(run: crew.lane_source.Run, now_ms: i64) -> str {
+    let stage = shown(run.latest_stage)
+    if run.running && run.latest_stage_started_ms is .Some(started) && started <= now_ms {
+        stage = "$stage (${age(now_ms - started)})"
+    }
+    row_text(run, stage)
+}
+
+fn row_text(run: crew.lane_source.Run, stage: str) -> str {
     let status = shown(.Some(run.status.clone()))
     if run.pause_requested { status = "$status (pause requested)" }
     if run.journal_error is .None && run.skipped > 0 { status = "$status (journal has ${run.skipped} unreadable rows)" }
     let url: Option<str> = .None
     if run.pr_url.as_str() is .Some(s) { url = .Some(s.clone()) }
     let archived = if run.archived { "archived" } else { "not archived" }
-    let out = "${run.lane} | $status | ${shown(run.latest_stage)} | ${shown(run.reason)} | ${shown(url)} | $archived"
+    let out = "${run.lane} | $status | $stage | ${shown(run.reason)} | ${shown(url)} | $archived"
     if run.timed_out { out = "$out | Warning: fast-check timeout" }
     for order in run.merge_orders {
         out = "$out | merge order: ${order_text(order)}"
@@ -147,7 +172,7 @@ fn base_ci_lines(runs: Vec<crew.lane_source.Run>) -> Vec<str> {
 }
 
 /// Runs the verb on the lanes under `$HOME` and returns its exit code.
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, crew.run_pid.ProbeIo } {
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo } {
     let all = false
     let json = false
     for arg in args {
@@ -180,8 +205,9 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs,
             for line_text in base_ci_lines(runs) {
                 out.push_str("$line_text\n")
             }
+            let now_ms = std.sys.Clock.wall().ns / 1000000
             for one in runs {
-                out.push_str("${line(one)}\n")
+                out.push_str("${line_at(one, now_ms)}\n")
             }
         }
         std.sys.Stdio.write_out(out.view_of())?

@@ -31,7 +31,10 @@ instead of returning the lane whole.
   `crew wait <lane> [<lane>…]` blocks until the first named local lane is no
   longer running (`crew/wait.mjs`).
 - `crew lanes [--all] [--json]` lists lanes with status, latest stage, stop
-  reason and PR, read from each lane journal (`crew/lanes.mjs`). `--json` also
+  reason and PR, read from each lane journal (`crew/lanes.mjs`). Under Blood, the
+  text line of a running lane shows the time since its stage started, such as
+  `build (42m)`; no time means the start was not recorded, is later than now or
+  may be hidden by a later unreadable row, and `--json` does not carry it. `--json` also
   carries `stop_summary` and `stop_question` from the latest stop, null while the
   lane runs, after it is done, or when the stop recorded neither. When Chain
   was recorded for the current overlap stop, `crew lanes`, `crew show` and

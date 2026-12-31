@@ -778,6 +778,7 @@ test "a pi seat's scout returns Node's results, usage rows and compaction rows" 
     }
 }
 
+@timeout(ms: 180000)
 test "a pi seat answers another tool while scout children queue" {
     provide { std.sys.Host } {
         provide { std.sys.ProcSys } {

@@ -161,7 +161,7 @@ test "an archived lane with no terminal row is archived-without-terminal-row, an
 }
 
 test "a bogus flag or positional prints usage and exits 2" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, crew.run_pid.ProbeIo.Live } {
         for arg in ["--bogus", "alpha"] {
             std.sys.Stdio.CaptureControl.clear_stderr()
             assert run([arg.clone()].to_vec()) == 2

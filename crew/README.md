@@ -8,7 +8,7 @@ plan, superseded by this README.
 ```
 crew onboard [--check <draft.json> | --seats | --boards | --board <draft.json>] [--checkout <dir>] # migrate, calibrate, probe seats or set up a board
 crew start <brief.md> [--checkout <dir>] [--allow-red-base] # worktree + journal + a detached lane
-crew lanes [--all] [--json]                          # list lanes from their journals
+crew lanes [--all] [--json]                          # list lanes from their journals; Blood adds how long a running lane's stage has run
 crew inbox [--all] [--json]                          # what needs the operator, here and on each peer
 crew inbox snooze <id> <duration> | unsnooze <id>    # hide an item on this machine until it expires or changes
 crew wait <lane> [<lane>…]                           # block until the first named lane is no longer running

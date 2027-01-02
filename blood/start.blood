@@ -665,6 +665,13 @@ fails { Refused } {
     let log = std.path.join(folder, "$name.run.log")
     let spec_path = std.path.join(lane.task_dir, "lean.json")
     let document = spec(lane, plan, brief_text, saved.0, saved.1)
+    // `crew check` in a seat compares with this commit until the lane takes a newer base.
+    let by_crew = crew.crew_check.opted_in(document)
+    if by_crew {
+        let members = crew.record_json.fields(document) ?? []
+        members.push(("checkBase", str_value(commit)))
+        document = crew.record_json.object(members)
+    }
     let cannot = "cannot record lean lane $name in ${lane.crew_dir}"
     try {
         let crew_file = crew.record_json.object([("members", members(plan.seats))].to_vec())
@@ -711,13 +718,20 @@ fails { Refused } {
     // The flag picks the Blood loop, this same executable; without it the Node loop runs.
     let program = "node"
     let entry = std.path.join(host.crew_home, "crew/lean.mjs")
-    if std.sys.Env.var("CREW_BLOOD_LOOP") == .Some("1") {
+    // A project whose checks are `crew check` needs it, so its lane takes the Blood loop without the flag.
+    if by_crew || std.sys.Env.var("CREW_BLOOD_LOOP") == .Some("1") {
         program = try { crew.seat_hooks.pinned("")? } catch {
             std.sys.IoError { .. } => fail refused("cannot launch lane $name; this executable's path is unreadable"),
         }
         entry = "lean"
     }
-    let .Some(pid) = crew.start_host.launch(program, [entry, spec_path.clone()].to_vec(), lane.worktree, log) else {
+    let argv: Vec<str> = [entry.clone(), spec_path.clone()].to_vec()
+    if by_crew {
+        // The loop asks for its flag; only the child gets it.
+        argv = ["CREW_BLOOD_LOOP=1", program, entry, spec_path.clone()].to_vec()
+        program = "/usr/bin/env"
+    }
+    let .Some(pid) = crew.start_host.launch(program, argv, lane.worktree, log) else {
         let cleanup = if clear_pending(pending) { recover.clone() } else { "$left; confirm no run is live, then $by_hand ($pending remains)" }
         fail refused("cannot launch lane $name; $cleanup")
     }
@@ -841,6 +855,11 @@ fails { Refused } {
                 for role in required {
                     if crew.brief.field(found, role).is_none() {
                         fail crew.agents.Refused { message: "$role.tiers.$t leaves a required seat unseated" }
+                    }
+                    // `checksBy: "crew"` forces the Blood loop, which has a turn for these two agents alone.
+                    let agent = crew.lane_core.text(crew.brief.field(found, role) ?? .Null, "agent") ?? ""
+                    if crew.lane_core.text(project, "checksBy") == .Some("crew") && agent != "claude" && agent != "pi" {
+                        fail crew.agents.Refused { message: "$role.tiers.$t seats agent \"$agent\", and checksBy \"crew\" runs the Blood loop, which has no $agent turn" }
                     }
                 }
                 if t == tier { seats = found.clone() }

@@ -243,6 +243,12 @@ reports it as invalid, calibrate one.
    Optionally set `builderChecks` to a list of non-empty, one-line commands,
    such as a lint or one package's tests. The builder runs them before returning
    and reports each result in `notes`; the loop does not run them or read results.
+   Optionally set `checksBy` to `"crew"` so the builder checks its work with
+   `crew check` alone. It is then not given `builderChecks`. Set `compileCheck`
+   to the one-line command that compiles or type-checks the changes, where
+   `{files}` as its own word stands for the changed files, and optionally
+   `checkTimeoutMs` (300000 when unset). These three settings are Blood only:
+   Node refuses a record that has any of them.
    Optionally set `verificationBoundary` to an object with a required `policy`
    (`"ask"` or `"drill"`) and an optional one-line string `note`. No other keys
    are allowed. Unset or `"ask"` leaves the verification-boundary question in

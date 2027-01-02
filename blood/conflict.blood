@@ -312,6 +312,9 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     if !held.is_empty() && before != held { return stopped(.HeadMoved, [("head", string(before)), ("expectedHead", string(held))].to_vec()) }
     turns.taken += 1
     turns.base = onto.clone()
+    // `crew check` in this turn compares with where HEAD leaves `onto`, the lane's own change on either
+    // side of the rebase the builder runs.
+    lane.base = onto.clone()
     let about: Vec<(str, std.json.Value)> = [("checkout", string(at.cwd)), ("base", string(at.base)), ("onto", string(onto)), ("conflicts", paths.clone())].to_vec()
     let conflict: Vec<(str, std.json.Value)> = [("id", string("rebase-conflict")), ("severity", string("must-fix"))].to_vec()
     for (key, value) in about { conflict.push((key.clone(), value.clone())) }

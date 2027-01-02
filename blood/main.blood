@@ -3,15 +3,15 @@ namespace crew
 
 /// Where a verb goes in `main`.
 @derive(Copy)
-enum Route { Onboard, Start, Show, RecordPr, Closeout, Finish, Pause, Lanes, Inbox, CiChecks, Wait, Leftovers, Steps, Viz, Where, Update, Help, Hook, Lean, SeatTurn, PiTurn, SuiteGate, Serve }
+enum Route { Onboard, Start, Show, RecordPr, Closeout, Finish, Pause, Lanes, Inbox, CiChecks, Wait, Leftovers, Steps, Viz, Where, Update, Help, Hook, Lean, SeatTurn, PiTurn, SuiteGate, Serve, Check }
 
 /// One spelling of a verb. `help` is what `crew help` prints for it; `.None` for a verb that only
 /// programs call and for another spelling of `help`.
 struct Verb { name: str, route: Route, help: Option<str> }
 
 /// Every verb `crew` knows, in the order help and the refusal name them. The listed rows other than
-/// `help` are the verbs of the Node crew.
-const VERBS: [Verb; 25] = [
+/// `help` and `check` are the verbs of the Node crew; the refusal leaves `check` out.
+const VERBS: [Verb; 26] = [
     Verb { name: "onboard", route: .Onboard, help: .Some("  crew onboard [--check <draft.json> | --seats] [--checkout <dir>]  set up a checkout for the crew\n  crew onboard --boards [--checkout <dir>]        list the linked project boards and propose a board.json\n  crew onboard --board <draft.json> [--checkout <dir>]  check a board.json against GitHub, then write it") },
     Verb { name: "start", route: .Start, help: .Some("  crew start <brief.md> [--checkout <dir>] [--allow-red-base]  start a lane from a brief") },
     Verb { name: "show", route: .Show, help: .Some("  crew show <lane> [<role>] [--json]              read a lane's recorded sessions") },
@@ -28,6 +28,7 @@ const VERBS: [Verb; 25] = [
     Verb { name: "viz", route: .Viz, help: .Some("  crew viz                                        serve the visualizer") },
     Verb { name: "where", route: .Where, help: .Some("  crew where                                      print the crew home, its branch and its commit") },
     Verb { name: "update", route: .Update, help: .Some("  crew update [--force | --wait]                  update the crew home and rebuild what changed") },
+    Verb { name: "check", route: .Check, help: .Some("  crew check [--test <file> <title>]              compile the lane's changes, and run one named test") },
     Verb { name: "help", route: .Help, help: .Some("  crew help | --help | -h                         list the commands") },
     Verb { name: "--help", route: .Help, help: .None },
     Verb { name: "-h", route: .Help, help: .None },
@@ -72,7 +73,8 @@ fn help() -> u8 needs { std.sys.Stdio } {
 pub fn refuse(verb: str, no_node: bool) -> Option<u8> needs { std.sys.Stdio } {
     let names: Vec<str> = []
     for i in 0..VERBS.len() {
-        if VERBS[i].help is .Some(_) && VERBS[i].name != "help" { names.push(VERBS[i].name.clone()) }
+        // Node has no `check`, so the refusal it shares does not name it.
+        if VERBS[i].help is .Some(_) && VERBS[i].name != "help" && VERBS[i].name != "check" { names.push(VERBS[i].name.clone()) }
     }
     if !names.contains(verb) {
         let first = std.text.join(names.slice(0, names.len() - 1), ", ")
@@ -310,6 +312,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         .Steps => return crew.steps.run(rest),
         .Closeout => return provide { std.sys.ProcSys } { crew.closeout.run(rest) },
         .Pause => return crew.pause.run(rest),
+        .Check => return provide { std.sys.ProcSys } { crew.crew_check.run() },
         .RecordPr => return provide { std.sys.ProcSys } { crew.record_pr.run(rest) },
         .Leftovers => return crew.leftovers.run(rest),
         .CiChecks => return provide { std.sys.ProcSys } { crew.ci_checks.run(rest, crew.ci_checks.Budgets.new()) },

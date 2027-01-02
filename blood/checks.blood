@@ -12,6 +12,8 @@ const TERM_GRACE_NS: u64 = 150000000
 const REAP_SETTLE_NS: u64 = 1000000000
 const POLL_NS: u64 = 25000000
 const READ_NS: u64 = 2000000
+/// The least time between two looks of `run_swept` at what its command started.
+const SAMPLE_NS: u64 = 100000000
 /// A gap between two samples over this is host sleep (`SUSPEND_GAP_MS` of `crew/host-sleep.mjs`).
 const SUSPEND_GAP_NS: u64 = 5000000000
 
@@ -41,6 +43,12 @@ pub struct Controls {
     hold_stop: bool
     /// Give back the time of a gap over five seconds, which a suspended host leaves.
     sleep_credit: bool = false
+    /// With `sleep_credit`, the hard deadline of `run_until` is given the same time back.
+    credit_hard: bool = false
+    /// Set by `run_swept`: the leader is left unreaped, so its group number stays the command's until
+    /// the caller's last signal. A closed command counts as ended, and the hard deadline hands the
+    /// child back unsignalled, with reason "cutoff".
+    pinned: bool = false
     /// Count `output_cap` on the bytes read, as `spawnSync` does. `runSuite` counts the text.
     raw_output: bool = false
 }
@@ -91,7 +99,7 @@ pub struct Run {
     clock_lost: bool = false
     /// The bytes of standard output, kept only with `Controls.raw_output`.
     raw: Vec<u8> = []
-    /// Why a `spawn-error` could not start the command.
+    /// Why a `spawn-error` could not start the command, or what a swept cutoff could not look at.
     error: str = ""
 }
 
@@ -229,7 +237,7 @@ needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
         let child = std.sys.spawn_io(cmd, options)?
         defer std.sys.IoChild.abort(move child)
         try {
-            supervise(mut child, spec.timeout_ms, controls, hard_deadline_ns, watcher)?
+            supervise(mut child, spec.timeout_ms, controls, hard_deadline_ns, watcher, { => () })?
         } catch {
             // The command started and was not watched to its end, so nothing proves its group gone.
             std.sys.IoError { .. } => Run {
@@ -240,6 +248,99 @@ needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     } catch {
         std.sys.IoError { path, kind } => unstarted(crew.onboard_record.lane_io_text(path, kind)),
     }
+}
+
+/// `run_until` whose hard deadline also ends the descendants that left the group, for a command
+/// that starts workers of its own. They are recorded while it runs, so one whose parent has exited
+/// since is still found. The group is signalled only while its leader is unreaped: an ended command
+/// gets one SIGKILL before the reap. `helper` is Darwin's process-identity reader.
+pub fn run_swept(spec: Spec, controls: Controls, hard_deadline_ns: u64, watcher: std.sys.SignalWatcher, helper: str) -> Run
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if spec.cwd == "" || spec.program == "" || spec.timeout_ms == 0 || spec.timeout_ms > MAX_TIMEOUT_MS {
+        return not_run("invalid-input")
+    }
+    let cmd = std.sys.command(spec.program)
+    for arg in spec.args { std.sys.arg(mut cmd, arg) }
+    std.sys.in_dir(mut cmd, spec.cwd)
+    cmd.env = .Some(spec.env.clone())
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    }
+    let pinning = controls
+    pinning.pinned = true
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        let reaped = false
+        let watched = try {
+            let pgid = child.pid().to_u64().to_i32()
+            let own = std.sys.Process.pid().to_u64().to_i32()
+            let kept: Vec<(i32, str)> = []
+            let due = std.sys.Clock.now() + SAMPLE_NS
+            let ran = supervise(mut child, spec.timeout_ms, pinning, hard_deadline_ns, watcher, { =>
+                let from = std.sys.Clock.now()
+                if from >= due {
+                    kept = crew.group_proof.still_owned(pgid, own, helper, kept)
+                    // Where reading the table is slow, it is read less often.
+                    let now = std.sys.Clock.now()
+                    due = now + std.num.max(SAMPLE_NS, (now - from) * 10)
+                }
+            })?
+            let cut = ran.reason == "cutoff"
+            let owed: Vec<(i32, str)> = []
+            if cut {
+                // What left the group is recorded before the kill reparents it out of reach.
+                let strays = crew.group_proof.record_descendants(pgid, .Some(own), helper, kept)
+                if !strays.unswept.is_empty() { ran.error = "workers outside the process group could not be checked (${strays.unswept})" }
+                owed = strays.strays.clone()
+            }
+            // The last signal to the group: the unreaped leader still holds the number.
+            let _ = signal_group(pgid, 9)
+            let until = std.sys.Clock.now() + REAP_SETTLE_NS
+            loop {
+                owed = crew.group_proof.end_strays(owed, helper)
+                if child.try_wait()?.is_some() { reaped = true }
+                // SIGKILL lands after the call returns, so what was signalled is asked again.
+                let gone = reaped && owed.is_empty() && group_state(controls.probe, pgid) == "dead"
+                if gone || std.sys.Clock.now() >= until {
+                    if cut {
+                        ran.reason = if gone { "timeout" } else { "cleanup-unproven" }
+                        ran.unproven = !gone
+                    } else if !gone {
+                        ran.status = "unmeasured"
+                        ran.reason = "cleanup-unproven"
+                        ran.unproven = true
+                    }
+                    break
+                }
+                std.sys.Clock.sleep(std.time.nanos(POLL_NS))
+            }
+            ran
+        } catch {
+            std.sys.IoError { .. } => Run {
+                status: "unmeasured", reason: "cleanup-unproven", code: .None, stdout: "", stderr: "",
+                timed_out: false, unproven: true, stopped: false,
+            },
+        }
+        // `abort` signals the group by number, which after a reap may name another job's group.
+        if reaped {
+            let _ = try {
+                let _ = std.sys.IoChild.close_exit(move child)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+        } else {
+            std.sys.IoChild.abort(move child)
+        }
+        watched
+    } catch {
+        std.sys.IoError { path, kind } => unstarted(crew.onboard_record.lane_io_text(path, kind)),
+    }
+}
+
+/// What a swept run that the limit ended could not make sure of, to follow "over the limit".
+pub fn left_behind(ran: Run) -> str {
+    let out = if ran.reason == "cleanup-unproven" { "; cleanup not proved" } else { "" }
+    if !ran.error.is_empty() { out.push("; ${ran.error}") }
+    out
 }
 
 /// `run` for a suite behind the `crew suite-gate` in `spec`: the group of `held` is published before
@@ -268,7 +369,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Sig
             },
         }
         try {
-            let ran = supervise(mut child, spec.timeout_ms, controls, 0, watcher)?
+            let ran = supervise(mut child, spec.timeout_ms, controls, 0, watcher, { => () })?
             if unopened is .Some(why) && !ran.unproven { unstarted(why) } else { ran }
         } catch {
             std.sys.IoError { .. } => Run {
@@ -281,7 +382,8 @@ needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Sig
     }
 }
 
-fn supervise(mut child: std.sys.IoChild, timeout_ms: u64, controls: Controls, hard_deadline_ns: u64, watcher: std.sys.SignalWatcher) -> Run
+/// `tick` is called once a turn while the command is watched.
+fn supervise(mut child: std.sys.IoChild, timeout_ms: u64, controls: Controls, hard_deadline_ns: u64, watcher: std.sys.SignalWatcher, tick: () -> ()) -> Run
 needs { std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
 fails { std.sys.IoError } {
     let pgid = child.pid().to_u64().to_i32()
@@ -335,10 +437,14 @@ fails { std.sys.IoError } {
                 }
             }
         }
-        if !exited && child.try_wait()? is .Some(exit) {
-            exited = true
-            if exit is .Code { code: status } { code = .Some(status) }
-            if exit is .Signal { number } { signal = .Some(signal_name(number)) }
+        if !exited {
+            // A peek leaves the exited leader unreaped.
+            let done = if controls.pinned { std.sys.peek_child_exit(pgid)? } else { child.try_wait()? }
+            if done is .Some(exit) {
+                exited = true
+                if exit is .Code { code: status } { code = .Some(status) }
+                if exit is .Signal { number } { signal = .Some(signal_name(number)) }
+            }
         }
         let closed = exited && !out_open && !err_open
         let now = std.sys.Clock.now()
@@ -350,7 +456,13 @@ fails { std.sys.IoError } {
         }
         if timing && deadline.expired(now) { timed_out = true }
         let start = false
-        if !killed && hard_deadline_ns != 0 && now >= hard_deadline_ns {
+        if !killed && hard_deadline_ns != 0 && now >= hard_deadline_ns + (if controls.credit_hard { deadline.slept } else { 0u64 }) {
+            if controls.pinned {
+                return Run {
+                    status: "unmeasured", reason: "cutoff", code, stdout: "", stderr: "",
+                    timed_out: true, unproven: true, stopped, slept_ns: deadline.slept, clock_lost: deadline.lost,
+                }
+            }
             killed = true
             timed_out = true
             by_cancel = false
@@ -359,7 +471,7 @@ fails { std.sys.IoError } {
             until = now + REAP_SETTLE_NS
         }
         if phase == 0 {
-            if closed && group_state(controls.probe, pgid) == "dead" {
+            if closed && (controls.pinned || group_state(controls.probe, pgid) == "dead") {
                 proven = true
                 break
             }
@@ -379,7 +491,7 @@ fails { std.sys.IoError } {
                 until = now + TERM_GRACE_NS
             }
         } else {
-            if closed && group_state(controls.probe, pgid) == "dead" {
+            if closed && (controls.pinned || group_state(controls.probe, pgid) == "dead") {
                 proven = true
                 break
             }
@@ -397,6 +509,7 @@ fails { std.sys.IoError } {
                 }
             }
         }
+        tick()
         if !out_open && !err_open { std.sys.Clock.sleep(std.time.nanos(if phase == 0 { READ_NS } else { POLL_NS })) }
     }
     let reason = if !proven {

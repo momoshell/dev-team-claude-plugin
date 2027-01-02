@@ -129,6 +129,13 @@ struct Config {
 struct State {
     env: Vec<str>
     timeout_ms: u64
+    /// A monotonic time no command of `spawned` outlives; 0 is none.
+    deadline_ns: u64 = 0
+    /// Set for `crew check`: `deadline_ns` is the request's one limit, which host sleep moves.
+    checking: bool = false
+    /// Under `checking`, the reader `run_swept` takes, and what a cut command could not be sure of.
+    sweeper: Option<str> = .None
+    left: str = ""
     stdout: str = ""
     stderr: str = ""
     captured: bool = false
@@ -335,15 +342,23 @@ fn credit(mut st: State, ran: crew.checks.Run) {
 /// One command, its output not kept. None starts after a stop signal or an unproven cleanup.
 /// `owner` is the scratch checkout it belongs to, wherever it runs.
 fn spawned(mut st: State, owner: str, dir: str, argv: Vec<str>, timeout_ms: u64, watcher: std.sys.SignalWatcher) -> crew.checks.Run
-needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     if st.unproven { return crew.lean.unrun("cleanup-unproven") }
     if heard(mut st, watcher) { return crew.lean.unrun("cancelled") }
+    if st.checking && std.sys.Clock.now() >= st.deadline_ns { return crew.lean.unrun("timeout") }
     let program = if argv.len() > 0 { argv[0].clone() } else { "" }
     let args = if argv.len() > 0 { argv.slice(1, argv.len()) } else { [] }
     let controls = crew.checks.Controls.new()
     controls.sleep_credit = true
-    let ran = crew.checks.run(crew.checks.Spec { cwd: dir.clone(), program, args, env: st.env.clone(), timeout_ms }, controls, watcher)
+    controls.credit_hard = st.checking
+    let spec = crew.checks.Spec { cwd: dir.clone(), program, args, env: st.env.clone(), timeout_ms }
+    let ran = if st.sweeper is .Some(helper) {
+        crew.checks.run_swept(spec, controls, st.deadline_ns, watcher, helper)
+    } else {
+        crew.checks.run_until(spec, controls, st.deadline_ns, watcher)
+    }
     credit(mut st, ran)
+    if st.checking { st.deadline_ns += ran.slept_ns }
     if ran.unproven {
         st.unproven = true
         st.unproven_root = owner.clone()
@@ -382,8 +397,14 @@ fn matches(mut st: State, pattern: str, file: str, watcher: std.sys.SignalWatche
 needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
 fails { Unmeasured } {
     if crew.calibration.glob(pattern, file) is .Some(hit) { return hit }
-    let ran = spawned(mut st, "", ".", ["node", "-e", GLOB_SCRIPT, "--", file.clone(), pattern.clone()].to_vec(), DEFAULT_TIMEOUT_MS, watcher)
+    // Under `crew check` the request's deadline is the only limit.
+    let limit = if st.checking { crew.checks.MAX_TIMEOUT_MS } else { DEFAULT_TIMEOUT_MS }
+    let ran = spawned(mut st, "", ".", ["node", "-e", GLOB_SCRIPT, "--", file.clone(), pattern.clone()].to_vec(), limit, watcher)
     if heard(mut st, watcher) { fail Unmeasured { reason: "cancelled" } }
+    if st.checking && (ran.timed_out || ran.reason == "timeout") {
+        st.left = crew.checks.left_behind(ran)
+        fail Unmeasured { reason: "timeout" }
+    }
     if ran.status != "green" { fail Unmeasured { reason: "runner-threw" } }
     ran.stdout == "true"
 }
@@ -1343,7 +1364,7 @@ needs { std.sys.Fs } {
 
 /// The paths of the commit's tracked links, `.None` when they cannot be listed.
 fn tracked_links(mut st: State, cwd: str, commit: str, watcher: std.sys.SignalWatcher) -> Option<Vec<str>>
-needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let timeout = st.timeout_ms
     // The listing names every file of the commit, so it stays out of the captured output.
     let ran = spawned(mut st, "", cwd, ["git", "--no-replace-objects", "ls-tree", "-r", "--full-tree", "-z", commit.clone()].to_vec(), timeout, watcher)
@@ -1464,6 +1485,125 @@ fails { Unmeasured } {
         claimed.push(claim)
     }
     claimed
+}
+
+/// How `crew check --test` runs one test of the checkout, or why it cannot.
+pub struct NamedTest {
+    pub argv: Vec<str> = []
+    /// The configured runner's report file; empty for Node's own runner.
+    pub report: str = ""
+    pub refused: str = ""
+    /// The deadline passed before a runner was chosen, and what its cut command could not be sure of.
+    pub late: bool = false
+    pub left: str = ""
+}
+
+/// The runner a proof would give `file`, told to run only `title`. `root` holds `crew/` and `blood/`; `report` is
+/// where a configured runner writes. `sweeper` is the reader `run_swept` takes.
+pub fn named_test(spec: std.json.Value, cwd: str, file: str, title: str, report: str, root: str, env: Vec<str>, mut deadline_ns: u64, watcher: std.sys.SignalWatcher, sweeper: str) -> NamedTest
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let st = State { env: env.clone(), timeout_ms: DEFAULT_TIMEOUT_MS, deadline_ns, checking: true, sweeper: .Some(sweeper.clone()), setups: [] }
+    let chosen = chosen_runner(mut st, spec, cwd, file, title, report, root, watcher)
+    deadline_ns = st.deadline_ns
+    chosen
+}
+
+fn chosen_runner(mut st: State, spec: std.json.Value, cwd: str, file: str, title: str, report: str, root: str, watcher: std.sys.SignalWatcher) -> NamedTest
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if !crew.onboard_record.literal_relative(file) || !safe_path(cwd, file, true) { return NamedTest { refused: "$file is not a regular file of this checkout" } }
+    try {
+        let found = config(spec)?
+        for k in 0..found.entries.len() {
+            if !matches(mut st, found.entries[k].pattern, file, watcher)? { continue }
+            let command = found.entries[k].run.clone()
+            // Without a title the command would run the whole file.
+            if !command.contains("{title}") { return NamedTest { refused: "the test runner for $file takes no {title}, so it cannot run one test" } }
+            // What the request fills in must not choose the program: a title or a report path would.
+            let words = crew.calibration.words(command, [], [])
+            if words.len() > 0 && (words[0].contains("{title}") || words[0].contains("{report}")) {
+                return NamedTest { refused: "the test runner for $file does not name its program; nothing was run" }
+            }
+            let row = TestRow { file: file.clone(), title: title.clone(), paths: [], base: unmeasured_side(""), build: unmeasured_side(""), proven: false, reason: "" }
+            return NamedTest { argv: entry_words(command, found, row, report), report: report.clone() }
+        }
+        if !(file.ends_with(".js") || file.ends_with(".mjs") || file.ends_with(".cjs")) { return NamedTest { refused: "no test runner takes $file" } }
+        let pattern = title.replace("\\", "\\\\")
+        for special in ["^", "$$", ".", "|", "?", "*", "+", "(", ")", "[", "]", "{", "}"] {
+            pattern = pattern.replace(special, "\\$special")
+        }
+        NamedTest { argv: ["node", "--test", "--test-name-pattern=^$pattern$$", "--test-reporter=$root/blood/check-reporter.mjs", "--test-reporter-destination=stdout",
+            "--test-reporter=spec", "--test-reporter-destination=stderr", "./$file"].to_vec() }
+    } catch {
+        Unmeasured { reason } => NamedTest { refused: "the test runner cannot be chosen: $reason", late: reason == "timeout", left: st.left.clone() },
+    }
+}
+
+/// Whether a finished run of `named_test` ran `title` and nothing else: "green", "red", or why the
+/// answer is neither.
+pub fn named_verdict(named: NamedTest, cwd: str, file: str, title: str, ran: crew.checks.Run) -> str needs { std.sys.Fs } {
+    if !named.report.is_empty() {
+        let report = read_report(named.report)
+        let .Some(cases) = report.cases else { return if report.missing { "the test runner wrote no report" } else { "the report could not be read" } }
+        let hit: Vec<str> = []
+        for c in cases {
+            if titles(c).contains(title) {
+                hit.push(c.outcome.clone())
+            } else if c.outcome != "skipped" {
+                return "the test runner ran other tests too"
+            }
+        }
+        if hit.len() != 1 { return "the title matched ${hit.len()} tests" }
+        if hit[0] == "red" { return "red" }
+        if hit[0] != "green" { return "the test is ${hit[0]}" }
+        return if ran.status == "green" { "green" } else { "red" }
+    }
+    node_verdict(cwd, file, title, ran)
+}
+
+/// `named_verdict` of the events Node's own runner reported.
+fn node_verdict(cwd: str, file: str, title: str, ran: crew.checks.Run) -> str needs { std.sys.Fs } {
+    // A file that fails outside its tests gets an event of its own, which Node names by its path.
+    if title == file { return "the title is the name Node gives the file itself" }
+    let events: Vec<std.json.Value> = []
+    for line in ran.stdout.split("\n") {
+        if crew.record_json.parse(line) is .Some(event) { events.push(event) } else if !blank(line) { return "the test runner's events could not be read" }
+    }
+    let row = TestRow { file: file.clone(), title: title.clone(), paths: [], base: unmeasured_side(""), build: unmeasured_side(""), proven: false, reason: "" }
+    let count: u64 = 0
+    let found: u64 = 0
+    let one = ""
+    for i in 0..events.len() {
+        let heard = node_hits([events[i].clone()].to_vec(), cwd, row)
+        if heard.unresolved { return "the file of a test event could not be resolved" }
+        if heard.outcomes.len() != 1 { continue }
+        count += 1
+        found = i
+        one = heard.outcomes[0].clone()
+    }
+    if count != 1 { return "the title matched $count tests" }
+    // A test or suite nested below the matched one ran as well; the file's own event is at 0.
+    let depth = crew.record_json.integer(at(events[found], "nesting")) ?? 0
+    for event in events {
+        if (crew.record_json.integer(at(event, "nesting")) ?? 0) > depth { return "the title names a suite or a test with subtests" }
+    }
+    // The reporter leaves suites out, so any other event that ran is another test, or the file's own.
+    for i in 0..events.len() {
+        let event = events[i].clone()
+        if i == found || crew.seat_value.truthy(at(event, "skip")) { continue }
+        if (crew.record_json.integer(at(event, "nesting")) ?? 0) == 0 && file_event(event, cwd, file) { continue }
+        return "the test runner ran other tests too"
+    }
+    if one == "red" { return "red" }
+    if one != "green" { return "the test is $one" }
+    if ran.status == "green" { "green" } else { "red" }
+}
+
+/// Whether `event` is the one Node reports for `file` itself. Only a failure has one, so a case
+/// that passed is never taken for it.
+fn file_event(event: std.json.Value, cwd: str, file: str) -> bool needs { std.sys.Fs } {
+    let row = TestRow { file: file.clone(), title: file.clone(), paths: [], base: unmeasured_side(""), build: unmeasured_side(""), proven: false, reason: "" }
+    let heard = node_hits([event.clone()].to_vec(), cwd, row)
+    heard.outcomes.len() == 1 && text(event, "type") == "test:fail" && !crew.seat_value.truthy(at(event, "todo")) && heard.place == (1, 1)
 }
 
 /// Node's `prepareBaseProof`: builds the old source of every entry with a `build`, or of those in

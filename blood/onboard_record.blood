@@ -16,11 +16,13 @@ pub struct Failed {
 
 const HINT: str = "run crew onboard (or /onboard to calibrate) for this checkout"
 const ENTRY_KEYS: [str; 7] = ["match", "run", "setup", "build", "list", "manifest", "newTestFile"]
-const PROJECT_KEYS: [str; 22] = [
+const PROJECT_KEYS: [str; 25] = [
     "suite", "proof", "suiteTimeoutMs", "proofTimeoutMs", "suiteLock", "builderChecks", "worktreeSetup",
     "outwardWarmup", "verificationBoundary", "baseGaps", "suiteGate", "ciTimeoutMs", "maxActiveLanes",
     "suiteSlots", "reviewPartLines", "fastChecks", "fastChecksTimeoutMs", "environmentSignatures",
-    "protectedPaths", "laneOverlapStop", "onboarded", "",
+    "protectedPaths", "laneOverlapStop", "onboarded",
+    // Blood only: the Node crew refuses these as unknown keys.
+    "checksBy", "compileCheck", "checkTimeoutMs", "",
 ]
 
 pub fn refusal(reason: str, message: str) -> Refusal {
@@ -286,8 +288,18 @@ fn valid_entry(e: std.json.Value) -> bool {
 
 pub fn valid_setting(key: str, v: std.json.Value) -> bool {
     let n = crew.record_json.integer(v) ?? 0
-    if key == "suiteTimeoutMs" || key == "proofTimeoutMs" || key == "ciTimeoutMs" || key == "fastChecksTimeoutMs" {
+    if key == "suiteTimeoutMs" || key == "proofTimeoutMs" || key == "ciTimeoutMs" || key == "fastChecksTimeoutMs" || key == "checkTimeoutMs" {
         n > 0 && n <= 2147483647
+    } else if key == "checksBy" {
+        let by = crew.record_json.text(v) ?? ""
+        by == "model" || by == "crew"
+    } else if key == "compileCheck" {
+        let line = crew.record_json.text(v) ?? ""
+        // The record names the program: `{files}` first would run a changed file. It is a word of its
+        // own wherever it stands.
+        let words = crew.calibration.words(line, [], [])
+        command(v) && !line.contains("\r") && !line.contains("\n") && words.len() > 0 && words[0] != "{files}"
+            && !words.any({ w => w != "{files}" && w.contains("{files}") })
     } else if key == "suiteLock" || key == "laneOverlapStop" {
         crew.record_json.boolean(v).is_some()
     } else if key == "builderChecks" {

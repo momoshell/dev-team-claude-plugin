@@ -397,6 +397,7 @@ fn ci_gate(run: Run) -> bool {
 /// A new base: on the `ci` gate its push checks are journalled.
 fn adopt(mut run: Run, from: str, onto: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     run.base = onto.clone()
+    run.lane.base = onto.clone()
     // The build and its proof compare with the base they now sit on.
     run.start = onto.clone()
     if !ci_gate(run) || onto == from || onto.is_empty() { return }
@@ -2807,6 +2808,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             // Node records no base checks for the rebase before the build.
             if run.sha.is_empty() {
                 run.base = onto.clone()
+                run.lane.base = onto.clone()
                 run.start = head.clone()
             } else {
                 adopt(mut run, from, onto)
@@ -3152,6 +3154,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         if !back { break }
         // The held build sits uncommitted on this commit until its base moves.
         run.start = crew.publish.head(run.checkout) ?? ""
+        run.lane.base = run.start.clone()
         let stage = run.lane.stage.clone()
         run.lane.stage = .Some("build")
         crew.lean_turn.row(mut run.lane, "stage-start", .Some("build"), [])
@@ -3601,6 +3604,7 @@ fn goes_on(fresh: Run, move held: Run) -> Run {
     let run = held
     let lane = fresh.lane.clone()
     lane.resume(run.lane)
+    lane.base = run.base.clone()
     let words = text(at(lane.spec, "resume"), "guidance")
     if !words.trim().is_empty() { lane.guidance.push(words) }
     run.lane = lane

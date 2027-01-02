@@ -26,6 +26,7 @@ crew viz                                             # serve the visualizer from
 crew where                                           # the crew home, its branch and its commit; Blood adds the built binary
 crew update [--force | --wait]                       # fast-forward the crew home to origin/main and rebuild what changed; Blood also builds and links the binary; --wait is Blood only
 crew help | --help | -h                              # list the commands; Blood only
+crew check [--test <file> <title>]                   # compile a lane's changes, run one test; Blood only, in a seat of an opted-in lane
 ```
 
 `crew inbox` (`crew/inbox.mjs`) lists a lane that is stopped, ready for the

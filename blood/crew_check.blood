@@ -1,0 +1,458 @@
+/// `crew check`: what a builder runs while it works. It compiles the lane's changes and, asked for one,
+/// runs one named test, with the commands of the project record the lane started with.
+namespace crew.crew_check
+
+const DEFAULT_LIMIT_MS: u64 = 300000
+const SAID_BYTES: u64 = 16000
+const USAGE: str = "usage: crew check [--test <file> <title>]"
+
+/// Why nothing was run.
+struct Refused { message: str }
+
+/// The limit passed before a command of the request could answer: a row is owed, as for any other.
+/// `left` is what `checks.left_behind` says of the command that was cut.
+struct Late { left: str }
+
+/// `result` is "green", "red" or "not-measured"; `keep` is whether an unchanged checkout gets it again.
+/// `cut` marks the answer of a request the limit ended, which says what was not proved.
+struct Answer { result: str, said: str, keep: bool, cut: bool = false }
+
+/// Whether the lane's saved project leaves its checks to `crew check`.
+pub fn opted_in(spec: std.json.Value) -> bool {
+    crew.lane_core.text(crew.seat_value.at(spec, "project"), "checksBy") == .Some("crew")
+}
+
+pub fn run() -> u8
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    let args: Vec<str> = []
+    let raw = std.os.args_bytes()
+    try {
+        for i in 1..raw.len() { args.push(raw[i].to_str()?) }
+    } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        },
+    }
+    if !(args.len() == 0 || (args.len() == 3 && args[0] == "--test" && !crew.readgate.trim_space(args[2]).is_empty())) {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        checked(args)?
+    } catch {
+        Refused { message } => {
+            std.sys.Stdio.eprintln("crew check: $message")
+            1
+        },
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("crew check: ${crew.onboard_record.io_text(path, kind)}")
+            1
+        },
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("crew check: another check of this lane is running, or its lock failed (error $code)")
+            1
+        },
+    }
+}
+
+fn refused(message: str) -> Refused {
+    Refused { message: message.clone() }
+}
+
+/// A command of the request, which ends at `deadline` with its process group and the descendants
+/// that left it. Host sleep it measured moves the deadline.
+fn command(cwd: str, argv: Vec<str>, env: Vec<str>, mut deadline: u64, helper: str) -> crew.checks.Run
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    if std.sys.Clock.now() >= deadline { return crew.lean.unrun("timeout") }
+    let watcher = crew.child.stop_signals()?
+    let controls = crew.checks.Controls.new()
+    controls.sleep_credit = true
+    controls.credit_hard = true
+    let spec = crew.checks.Spec { cwd: cwd.clone(), program: argv[0].clone(), args: argv.slice(1, argv.len()), env: env.clone(), timeout_ms: crew.checks.MAX_TIMEOUT_MS }
+    let out = crew.checks.run_swept(spec, controls, deadline, watcher, helper)
+    deadline += out.slept_ns
+    crew.child.end_if_stopped(move watcher, out.stopped || out.status == "cancelled")?
+    out
+}
+
+/// Whether the limit ended `ran`, or passed before it could start.
+fn over(ran: crew.checks.Run) -> bool {
+    ran.timed_out || ran.reason == "timeout"
+}
+
+fn git(cwd: str, args: Vec<str>, mut deadline: u64, helper: str) -> str
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError, Refused, Late } {
+    let argv: Vec<str> = ["git", "-c", "core.fsmonitor=false", "-C", cwd.clone()].to_vec()
+    for arg in args { argv.push(arg.clone()) }
+    let ran = command(cwd, argv, crew.checks.git_env(), mut deadline, helper)?
+    if over(ran) { fail Late { left: crew.checks.left_behind(ran) } }
+    if ran.status != "green" { fail refused("git ${args[0]} failed: ${ran.stderr.trim()}") }
+    ran.stdout.clone()
+}
+
+/// The paths that differ from where HEAD leaves `base`, tracked or new, sorted. In a conflict turn
+/// `base` is the commit being rebased onto: before the rebase this is the old base, after it that commit.
+fn changes(cwd: str, base: str, mut deadline: u64, helper: str) -> Vec<str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError, Refused, Late } {
+    let from = git(cwd, ["merge-base", "HEAD", base.clone()].to_vec(), mut deadline, helper)?.trim().clone()
+    let diff = git(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", from, "--"].to_vec(), mut deadline, helper)?
+    let new = git(cwd, ["ls-files", "--others", "--exclude-standard", "-z"].to_vec(), mut deadline, helper)?
+    let all: Vec<str> = []
+    for name in "$diff$new".split("\0") {
+        if name.is_empty() || all.contains(name) { continue }
+        if name.contains("\u{FFFD}") { fail refused("a changed path is not UTF-8") }
+        all.push(name.clone())
+    }
+    all.sort()
+    all
+}
+
+/// Whether a changed path is a file to compile: a deleted one is not, whatever directory took its
+/// place. A link, at the end or on the way, could name anything and is refused.
+fn input(cwd: str, file: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let path = cwd.clone()
+    let last: Option<std.sys.FileKind> = .None
+    for part in file.split("/") {
+        if last is .Some(parent) && !(parent is .Dir) { return false }
+        path = "$path/$part"
+        let .Some(kind) = crew.onboard_record.entry_kind(path)? else { return false }
+        if kind is .Symlink { fail refused("$file is or lies under a symbolic link; nothing was run") }
+        last = .Some(kind)
+    }
+    if last is .Some(kind) && kind is .File { return true }
+    // A nested repository is listed as its directory.
+    if last is .Some(kind) && kind is .Dir { return false }
+    fail refused("$file is not a regular file; nothing was run")
+}
+
+/// `compileCheck` as argv, its `{files}` word replaced by the changed files that are still there.
+fn compile_argv(spec: std.json.Value, template: str, cwd: str, changed: Vec<str>) -> Vec<str>
+needs { std.sys.Fs }
+fails { std.sys.IoError, Refused } {
+    let keys: Vec<str> = []
+    let values: Vec<str> = []
+    if crew.lane_core.text(spec, "projectDir") is .Some(dir) {
+        keys.push("projectDir")
+        values.push(dir.clone())
+    }
+    let argv: Vec<str> = []
+    for word in crew.calibration.words(template, keys, values) {
+        if word != "{files}" {
+            argv.push(word.clone())
+            continue
+        }
+        let before = argv.len()
+        for file in changed {
+            if !input(cwd, file)? { continue }
+            argv.push(if file.starts_with("-") { "./$file" } else { file.clone() })
+        }
+        if argv.len() == before { fail refused("only deleted files differ from the base, and compileCheck takes {files}; nothing was run") }
+    }
+    if argv.len() == 0 { fail refused("compileCheck names no command") }
+    argv
+}
+
+/// Whether a line is a compiler's or a test runner's word of a failure.
+fn diagnostic(line: str) -> bool {
+    for mark in ["error:", "Error:", "error[", " error ", "ERROR", "panicked at", "Traceback ("] {
+        if line.contains(mark) { return true }
+    }
+    // pytest gives the detail of an assertion on lines led by `E`.
+    line.starts_with("E  ") || crew.failures.names_test(line)
+}
+
+/// Whether an unindented `line` still goes on from a failure line above: indented or blank, a line
+/// of a diff, or a numbered line of a code frame.
+fn goes_on(line: str) -> bool {
+    for lead in [" ", "\t", "+", "-"] {
+        if line.starts_with(lead) { return true }
+    }
+    let gutter = line.split(" |")
+    line.is_empty() || (gutter.len() > 1 && crew.lane_core.all_digits(gutter[0].clone()))
+}
+
+/// The failure lines of `said`, each with what goes on from it, and how many other lines were left
+/// out; all of `said` where none is recognised.
+fn excerpt(said: str) -> str {
+    let lines = said.split("\n")
+    let out = ""
+    // The lines before this one are shown or left out for good.
+    let shown: u64 = 0
+    let total: u64 = 0
+    let kept: u64 = 0
+    let open = false
+    // A traceback's exception line follows its indented frames, whatever it says.
+    let traced = false
+    // The line right after a failure line or a blank one belongs to it, indented or not.
+    let next = false
+    for i in 0..lines.len() {
+        // Node's run summary.
+        if lines[i].starts_with("ℹ ") { continue }
+        if !lines[i].is_empty() { total += 1 }
+        let raised = traced && !lines[i].is_empty() && !lines[i].starts_with(" ") && !lines[i].starts_with("\t")
+        if raised { traced = false }
+        if lines[i].contains("Traceback (") { traced = true }
+        let found = raised || diagnostic(lines[i])
+        if found {
+            // Node prints the code frame of an uncaught error above it, and pytest the failing line.
+            for back in 1u64..3 {
+                if back <= i && (lines[i - back].trim().starts_with("^") || lines[i - back].starts_with(">  ")) {
+                    for j in std.num.max(shown, i - std.num.min(i, back + 2))..i {
+                        if !lines[j].is_empty() { kept += 1 }
+                        out.push("${lines[j]}\n")
+                    }
+                    break
+                }
+            }
+            open = true
+        } else if !(next || goes_on(lines[i])) {
+            open = false
+        }
+        next = found || lines[i].is_empty()
+        if open {
+            if !lines[i].is_empty() { kept += 1 }
+            out.push("${lines[i]}\n")
+            shown = i + 1
+        }
+    }
+    if out.is_empty() { return said.clone() }
+    if total > kept { out.push("(${total - kept} other lines left out)\n") }
+    out
+}
+
+/// What a command wrote of its failure, in `SAID_BYTES`: the end of its `excerpt`, led by the failure
+/// lines that would cut off.
+fn short(wrote: str) -> str {
+    let said = excerpt(wrote)
+    if said.len() <= SAID_BYTES { return said }
+    let led = ""
+    let at: u64 = 0
+    for line in said.split("\n") {
+        let cut = said.len() - at > SAID_BYTES / 2
+        at += line.len() + 1
+        if cut && diagnostic(line) && led.len() + line.len() < SAID_BYTES / 2 { led.push("$line\n") }
+    }
+    let start = said.len() - (SAID_BYTES - led.len())
+    while !said.is_char_boundary(start) { start += 1 }
+    led.push(said[start..said.len()])
+    led
+}
+
+/// The answer of a request over the limit. One that could not make sure of its cleanup is not kept.
+fn over_limit(left: str) -> Answer {
+    Answer { result: "not-measured", said: "over the limit$left", keep: left.is_empty(), cut: true }
+}
+
+/// The answer of a command that did not finish.
+fn unfinished(ran: crew.checks.Run) -> Answer {
+    if over(ran) { return over_limit(crew.checks.left_behind(ran)) }
+    let why = if ran.error.is_empty() { ran.reason.clone() } else { "${ran.reason}: ${ran.error}" }
+    Answer { result: "not-measured", said: "$why\n${short("${ran.stdout}${ran.stderr}")}", keep: false }
+}
+
+fn answer(cwd: str, compile: Vec<str>, named: Option<crew.proof.NamedTest>, args: Vec<str>, env: Vec<str>, helper: str, mut deadline: u64) -> Answer
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let built = command(cwd, compile, env, mut deadline, helper)?
+    if built.status == "red" && !over(built) { return Answer { result: "red", said: short("${built.stdout}${built.stderr}"), keep: true } }
+    if built.status != "green" { return unfinished(built) }
+    let .Some(one) = named else { return Answer { result: "green", said: "", keep: true } }
+    let ran = command(cwd, one.argv, env, mut deadline, helper)?
+    if over(ran) || (ran.status != "green" && ran.status != "red") { return unfinished(ran) }
+    let verdict = crew.proof.named_verdict(one, cwd, args[1], args[2], ran)
+    // Node's own runner writes its events to standard output and what a person reads to standard error.
+    let said = short(if one.report.is_empty() { ran.stderr.clone() } else { "${ran.stdout}${ran.stderr}" })
+    if verdict == "green" { return Answer { result: "green", said: "", keep: true } }
+    if verdict == "red" { return Answer { result: "red", said, keep: true } }
+    Answer { result: "not-measured", said: "$verdict\n$said", keep: true }
+}
+
+/// The fingerprint of the request and the checkout it is asked of; empty when it cannot be read whole.
+fn key_of(cwd: str, base: str, args: Vec<str>, compile: Vec<str>, named: Option<crew.proof.NamedTest>, limit: u64, mut deadline: u64, mut left: str, helper: str) -> str
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let .Some(state) = crew.continuation.checkout_within(cwd, limit, mut deadline, mut left, .Some(helper.clone())) else { return "" }
+    if state.unreadable.len() > 0 { return "" }
+    let parts: Vec<str> = [base.clone(), "$limit", state.head.clone()].to_vec()
+    for list in [args.clone(), compile.clone()] {
+        parts.push("${list.len()}")
+        for one in list { parts.push(one.clone()) }
+    }
+    if named is .Some(chosen) {
+        for one in chosen.argv { parts.push(one.clone()) }
+    }
+    for one in state.paths {
+        parts.push(one.path.clone())
+        parts.push(one.held.clone())
+    }
+    // The snapshot may not list the named test, as an ignored one or one in a submodule.
+    if args.len() == 3 {
+        try {
+            let chosen_file = "$cwd/${args[1]}"
+            parts.push("${std.sys.Fs.lstat(chosen_file)?.mode}")
+            parts.push(crew.readgate.sha256_hex(std.sys.Fs.read(chosen_file)?.view_of()))
+        } catch {
+            std.sys.IoError { .. } => return "",
+        }
+    }
+    std.enc.hex_32(std.crypto.sha256(std.text.join(parts, "\0")))
+}
+
+fn earlier(journal: str, key: str) -> Option<Answer> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Option<Answer> = .None
+    if key.is_empty() || crew.onboard_record.entry_kind(journal)?.is_none() { return found }
+    for line in crew.lane_core.read_lossy(journal)?.split("\n") {
+        let .Some(row) = crew.record_json.parse(line) else { continue }
+        if crew.lane_core.text(row, "key") != .Some(key.clone()) { continue }
+        found = .Some(Answer { result: crew.lane_core.text(row, "result") ?? "not-measured", said: crew.lane_core.text(row, "said") ?? "", keep: true })
+    }
+    found
+}
+
+/// A request of an opted-in lane, its settings read.
+struct Ask { spec: std.json.Value, cwd: str, task_dir: str, journal: str, template: str, base: str, args: Vec<str>, limit: u64 }
+
+/// The answer of a request, the fingerprint it is kept under and whether it is an earlier one.
+struct Told { got: Answer, key: str, reused: bool }
+
+/// The runner's report belongs to one request. What cannot be removed now, the next one removes.
+fn drop_report(dir: str) needs { std.sys.Fs } {
+    let _ = try {
+        if crew.onboard_record.entry_kind(dir)?.is_some() { std.sys.Fs.remove_tree(dir)? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn asked(ask: Ask, mut deadline: u64) -> Told
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError, Refused, Late } {
+    let cwd = ask.cwd.clone()
+    let base = ask.base.clone()
+    let args = ask.args.clone()
+    let limit = ask.limit
+    // Darwin's process-identity reader, which Linux needs none of. Without an install to find it
+    // in, a sweep reads no table there, and a run over the limit says so.
+    let helper = try { "${crew.seat_host()?.home}/crew/acp/darwin-process-identities.rb" } catch {
+        std.sys.IoError { .. } => "/dev/null",
+        crew.claude.Refused { .. } => "/dev/null",
+    }
+    if crew.lane_core.real(git(cwd, ["rev-parse", "--show-toplevel"].to_vec(), mut deadline, helper)?.trim().clone())? != cwd { fail refused("$cwd is not the root of a checkout") }
+    let _ = git(cwd, ["rev-parse", "--verify", "-q", "$base^{commit}"].to_vec(), mut deadline, helper)?
+
+    let env = crew.checks.lane_env(crew.lane_core.text(ask.spec, "id") ?? "")
+
+    let scratch = "${ask.task_dir}/crew-check-report"
+    defer drop_report(scratch)
+    let named: Option<crew.proof.NamedTest> = .None
+    if args.len() == 3 {
+        let found = try { crew.node_script()? } catch {
+            std.Malformed { .. } => fail refused("CREW_HOME is not UTF-8"),
+            _ => ?,
+        }
+        let .Some(script) = found else { fail refused(crew.missing_script()) }
+        let root = "${std.path.parent_view(std.path.parent_view(std.sys.Fs.resolve(script)?) ?? "/") ?? "/"}"
+        if crew.onboard_record.entry_kind(scratch)?.is_some() { std.sys.Fs.remove_tree(scratch)? }
+        std.sys.Fs.create_dir_mode(scratch, 0o700u32)?
+        let watcher = crew.child.stop_signals()?
+        let chosen = crew.proof.named_test(ask.spec, cwd, args[1], args[2], "$scratch/report.xml", root, env, mut deadline, watcher, helper)
+        crew.child.end_if_stopped(move watcher, false)?
+        // Node is asked about some `match` forms, and that question has the same limit.
+        if chosen.late { fail Late { left: chosen.left.clone() } }
+        if !chosen.refused.is_empty() { fail refused(chosen.refused) }
+        named = .Some(chosen)
+    }
+
+    let changed = changes(cwd, base, mut deadline, helper)?
+    if changed.len() == 0 { fail refused("no file differs from the base; nothing was run") }
+    let compile = compile_argv(ask.spec, ask.template, cwd, changed)?
+
+    let left = ""
+    let key = key_of(cwd, base, args, compile, named, limit, mut deadline, mut left, helper)
+    // Nothing more is started after a cut command whose cleanup is in doubt.
+    if !left.is_empty() { fail Late { left: left.clone() } }
+    if earlier(ask.journal, key)? is .Some(before) { return Told { got: before, key, reused: true } }
+    // A lookup that used up the limit starts nothing, and nothing is kept for what did not run.
+    if std.sys.Clock.now() >= deadline { fail Late { left: "" } }
+    let fresh = answer(cwd, compile, named, args, env, helper, mut deadline)?
+    // A command the limit ended is already not measured, and nothing is started after it.
+    if !fresh.cut {
+        // An answer about files that changed under it is not about these files.
+        if !fresh.keep || key.is_empty() || key_of(cwd, base, args, compile, named, limit, mut deadline, mut left, helper) != key { fresh.keep = false }
+        if !left.is_empty() { fail Late { left: left.clone() } }
+    }
+    Told { got: fresh, key, reused: false }
+}
+
+fn checked(args: Vec<str>) -> u8
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.os.Libc }
+fails { std.sys.IoError, std.os.Errno, Refused } {
+    let started = std.sys.Clock.now()
+    let task_dir = std.sys.Env.var("CREW_TASK_DIR") ?? ""
+    if !task_dir.starts_with("/") { fail refused("not in a lane seat: CREW_TASK_DIR names no task folder") }
+    let saved = "$task_dir/lean.json"
+    if !(crew.onboard_record.entry_kind(saved)? == .Some(.File)) { fail refused("not in a lane: $saved is not a regular file") }
+    let .Some(spec) = crew.record_json.parse(crew.lane_core.read_lossy(saved)?) else { fail refused("$saved is not JSON") }
+    if !opted_in(spec) { fail refused("this lane's project does not set checksBy to \"crew\"; run your checks as before") }
+    let cwd = crew.lane_core.real(crew.lane_core.text(spec, "cwd") ?? "")?
+    if crew.lane_core.real(crew.lane_core.text(spec, "taskDir") ?? "")? != crew.lane_core.real(task_dir)? { fail refused("$saved is another lane's") }
+    let project = crew.seat_value.at(spec, "project")
+    let template = crew.lane_core.text(project, "compileCheck") ?? ""
+    if !crew.onboard_record.valid_setting("compileCheck", .Str { value: template.clone() }) { fail refused("the project record has no compileCheck command that names its program and gives {files} as its own word; nothing was run") }
+    let limit = DEFAULT_LIMIT_MS
+    if crew.seat_value.has(project, "checkTimeoutMs") {
+        let set = crew.seat_value.at(project, "checkTimeoutMs")
+        if !crew.onboard_record.valid_setting("checkTimeoutMs", set) { fail refused("checkTimeoutMs is not a positive number of milliseconds") }
+        limit = (crew.record_json.integer(set) ?? 0).to_u64()
+    }
+    let base = std.sys.Env.var("CREW_CHECK_BASE") ?? ""
+    if !crew.lane_core.valid_oid(base) { fail refused("not in a lane seat: CREW_CHECK_BASE names no commit") }
+
+    let lock = crew.active_lanes.lock(task_dir)?
+    defer crew.active_lanes.unlock(lock)
+    let journal = "$task_dir/crew-check.jsonl"
+    if crew.onboard_record.entry_kind(journal)? is .Some(kind) && !(kind is .File) { fail refused("$journal is not a regular file") }
+
+    let ask = Ask { spec: spec.clone(), cwd: cwd.clone(), task_dir: task_dir.clone(), journal: journal.clone(), template: template.clone(), base: base.clone(), args: args.clone(), limit }
+    let deadline = started + limit * 1000000
+    let told = try { asked(ask, mut deadline)? } catch {
+        Late { left } => Told { got: over_limit(left), key: "", reused: false },
+        _ => ?,
+    }
+    let got = told.got.clone()
+    let key = told.key.clone()
+    let reused = told.reused
+    // The limit is the request's, however it was answered. An expired lookup is filed under no key,
+    // so the answer it found is found again.
+    if std.sys.Clock.now() >= deadline && !got.cut {
+        got = over_limit("")
+        key = ""
+        reused = false
+    }
+
+    let request: Vec<(str, std.json.Value)> = []
+    if args.len() == 3 {
+        request.push(("file", .Str { value: args[1].clone() }))
+        request.push(("title", .Str { value: args[2].clone() }))
+    }
+    crew.journal.append(journal, crew.record_json.object([
+        ("at", std.json.Value.from_i64(crew.start.now_ms())),
+        ("request", crew.record_json.object(request)),
+        ("result", .Str { value: got.result.clone() }),
+        ("seconds", std.json.Value.from_f64(((std.sys.Clock.now() - started) / 1000000).to_f64() / 1000.0)),
+        ("reused", .Bool { value: reused }),
+        ("key", .Str { value: if got.keep { key } else { "" } }),
+        ("said", .Str { value: got.said.clone() }),
+    ].to_vec()))?
+
+    let mark = if reused { " (reused)" } else { "" }
+    if got.result == "green" {
+        std.sys.Stdio.write_out("crew check: green$mark\n")?
+        return 0
+    }
+    let head = if got.result == "red" { "red" } else { "not measured" }
+    std.sys.Stdio.eprintln("crew check: $head$mark\n${got.said}")
+    1
+}

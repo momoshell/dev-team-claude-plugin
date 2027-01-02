@@ -559,6 +559,22 @@ needs { std.sys.ProcSys, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     outcome
 }
 
+/// `env` with `dir` searched before all else.
+fn first_on_path(env: Vec<str>, dir: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let found = false
+    for one in env {
+        if one.starts_with("PATH=") {
+            found = true
+            out.push("PATH=$dir:${one[5..one.len()]}")
+        } else {
+            out.push(one.clone())
+        }
+    }
+    if !found { out.push("PATH=$dir:/usr/bin:/bin") }
+    out
+}
+
 /// What the shared lifecycle needs of either bridge's checked request.
 struct Planned {
     role: str
@@ -638,6 +654,18 @@ fails { Failure } {
             std.sys.Fs.make_dir_all("${std.path.parent_view(plan.session_file) ?? "/"}")?
             true
         } catch { std.sys.IoError { .. } => false }
+        // An opted-in lane's seat, which alone is told a check base, gets this program as `crew`.
+        if host.env.any({ pair => pair.0 == "CREW_CHECK_BASE" }) {
+            let bin = "$runtime/bin"
+            try {
+                std.sys.Fs.create_dir(bin)?
+                std.os.symlink(crew.seat_hooks.pinned(host.crew)?, "$bin/crew")?
+            } catch {
+                std.sys.IoError { .. } => fail crew.claude.refused("", "cannot put crew on the seat's PATH"),
+                std.os.Errno { .. } => fail crew.claude.refused("", "cannot put crew on the seat's PATH"),
+            }
+            launch.env = first_on_path(launch.env, bin)
+        }
         let program = launch.program.clone()
         let seat_env = launch.env.clone()
         let tmp = std.sys.temp_dir_for(std.path.host_flavor())

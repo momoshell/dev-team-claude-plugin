@@ -219,6 +219,12 @@ fn read_line(mut found: Found, line: str) -> bool {
     false
 }
 
+/// Whether `line` names a failing test, as the tail of a red run keeps.
+pub fn names_test(line: str) -> bool {
+    let found = Found { tests: [], files: [], seen_tests: Set.new(), seen_files: Set.new() }
+    read_line(mut found, line)
+}
+
 /// The end of `out`, led by the failure lines it would cut off.
 fn tail(out: str, failures: Vec<str>) -> str {
     let longest = PREFIX_MAX

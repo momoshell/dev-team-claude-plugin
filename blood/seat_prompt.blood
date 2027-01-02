@@ -394,7 +394,10 @@ pub fn prompt(request: std.json.Value, spec: std.json.Value, def: Definition, se
         if crew.seat_value.get(gaps, "note") is .Some(note) { lines.push("Project note: ${json(note)}") }
     }
     let checks = crew.seat_value.items(val(spec, "builderChecks"))
-    if role == "builder" && checks.len() > 0 {
+    let by_crew = crew.crew_check.opted_in(spec)
+    if role == "builder" && by_crew {
+        add(mut lines, ["", "## Project checks", "To check your work while you build, run `crew check`, which compiles what you changed, or `crew check --test <file> <title>`, which also runs that one test. These two commands replace your definition's rule on running tests to check your work: run nothing else for that. `crew check` has no other form."].to_vec())
+    } else if role == "builder" && checks.len() > 0 {
         add(mut lines, ["", "## Project checks", "Before returning, run each line below in the checkout, as written. They are this project's own fast checks and an exception to the rule against running whole packages. Report each line's command and result in `notes`. The loop does not run them or read their result; ${if ci { "the PR's required CI checks stay the gate." } else { "the suite stays the gate." }}"].to_vec())
         for check in checks { lines.push("- ${show(check)}") }
     }

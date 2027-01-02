@@ -516,14 +516,14 @@ fn left_under(dir: str, prefix: str, mut out: Vec<str>) needs { std.sys.Fs } fai
     }
 }
 
-/// What Node `show` prints for `recording`, filed as a lane under `home`.
-fn node_show(home: str, recording: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+/// What the built `crew` at `bin` shows for `recording`, filed as a lane under `home`.
+fn blood_show(bin: str, home: str, recording: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
     let lane = "$home/.crew/dt-x/x"
     std.sys.Fs.make_dir_all("$lane/task/lean/builder")?
     std.sys.write_text("$lane/crew.json", "{\"members\":{\"builder\":{\"agent\":\"pi\",\"transport\":\"lean-acp\"}}}")?
     std.sys.write_text("$lane/task/lean/builder/x.builder.1.jsonl", std.sys.Fs.read_text(recording)?)?
-    let cmd = std.sys.command("node")
-    for arg in ["../bin/crew.mjs", "show", "x", "builder"] { std.sys.arg(mut cmd, "$arg") }
+    let cmd = std.sys.command(bin)
+    for arg in ["show", "x", "builder"] { std.sys.arg(mut cmd, "$arg") }
     cmd.stdout = .Capture
     let env = std.sys.Env.vars()
     let vars: Vec<str> = []
@@ -533,7 +533,7 @@ fn node_show(home: str, recording: str) -> str needs { std.sys.Fs, std.sys.Proce
     std.sys.Process.run(cmd)?.stdout
 }
 
-test "pi seat compares Node and Blood on one scripted RPC double" {
+test "pi seat does what Node was recorded to do on one scripted RPC double" {
     provide { std.sys.Host } {
         provide { std.sys.ProcSys } {
             provide { std.os.Libc } {
@@ -542,50 +542,39 @@ test "pi seat compares Node and Blood on one scripted RPC double" {
                 let base = std.sys.Fs.resolve(dir.join(".")?)?
                 let checkout = std.sys.Fs.resolve("..")?
 
-                let node_root = "$base/node"
-                std.sys.write_text("$base/node.json", pi_request(node_root, checkout)?)?
-                let cmd = std.sys.command("node")
-                std.sys.arg(mut cmd, "testdata/pi-seat-node.mjs")
-                std.sys.arg(mut cmd, "$base/node.json")
-                cmd.stdout = .Capture
-                let env = std.sys.Env.vars()
-                let node_env: Vec<str> = ["SEAT_LOG=$base/node.verdicts"]
-                for i in 0..env.len() { node_env.push("${env[i].0}=${env[i].1}") }
-                cmd.env = .Some(node_env)
-                let node_result = std.sys.Process.run(cmd)?.stdout
-
+                // Node's `runAcpSeat` for the same request, recorded.
+                let node = crew.recorded.value("pi-seat", "turn")?
                 let root = "$base/blood"
+                let env: Vec<(str, str)> = []
+                for (key, value) in std.sys.Env.vars() { if !key.starts_with("CREW_") && !key.starts_with("PI_") { env.push((key.clone(), value.clone())) } }
                 env.push(("SEAT_LOG", "$base/blood.verdicts"))
                 let req = crew.claude.request(std.json.Value.parse(pi_request(root, checkout)?)?)?
                 let bin = crew.seat_hooks.built_crew(base)?
                 let ran = try {
-                    run_acp_seat(req, crew.claude.Host { home: checkout, base: root.clone(), env, crew: bin }, { _ => false })?
+                    run_acp_seat(req, crew.claude.Host { home: checkout.clone(), base: root.clone(), env, crew: bin.clone() }, { _ => false })?
                 } catch { Failure { message } => Ran { result: message.clone(), teardown: "" } }
 
-                assert ran.result == node_result.trim()
+                assert ran.result.replace(root, "<root>").replace(checkout, "<crew>") == crew.recorded.text(node, "result")
                 assert ran.teardown == "proven"
                 let rows = settled_rows("$root/task/lean/turn.jsonl", root)?
-                let want = settled_rows("$node_root/task/lean/turn.jsonl", node_root)?
-                assert std.text.join(rows.clone(), "\n") == std.text.join(want, "\n")
-                assert std.sys.Fs.read_text("$base/blood.verdicts.launch")? == std.sys.Fs.read_text("$base/node.verdicts.launch")?
+                assert std.text.join(rows, "\n").replace(root, "<root>").replace(checkout, "<crew>") == crew.recorded.text(node, "rows")
+                assert std.sys.Fs.read_text("$base/blood.verdicts.launch")?.replace(root, "<root>").replace(checkout, "<crew>") == crew.recorded.text(node, "launch")
                 let verdicts = std.sys.Fs.read_text("$base/blood.verdicts")?
-                assert verdicts == std.sys.Fs.read_text("$base/node.verdicts")?
+                assert verdicts.replace(root, "<root>").replace(checkout, "<crew>") == crew.recorded.text(node, "verdicts")
                 let journal = settled_rows("$root/task/journal.jsonl", root)?
-                let node_journal = settled_rows("$node_root/task/journal.jsonl", node_root)?
+                let node_journal = crew.recorded.text(node, "journal").split("\n")
                 for kind in ["acp_permission", "acp_teardown"] {
                     let mine: Vec<str> = []
                     let theirs: Vec<str> = []
                     for i in 0..journal.len() { if journal[i].contains("\"$kind\"") { mine.push(journal[i].clone()) } }
-                    for i in 0..node_journal.len() { if node_journal[i].contains("\"$kind\"") { theirs.push(node_journal[i].clone()) } }
+                    for i in 0..node_journal.len() { if node_journal[i].contains("\"$kind\"") { theirs.push(node_journal[i].replace("<root>", root).replace("<crew>", checkout)) } }
                     assert mine.len() > 0
                     assert std.text.join(mine, "\n") == std.text.join(theirs, "\n")
                 }
                 let left: Vec<str> = []
-                let node_left: Vec<str> = []
                 left_under(root, "", mut left)?
-                left_under(node_root, "", mut node_left)?
-                assert std.text.join(left, "\n") == std.text.join(node_left, "\n")
-                let shown = node_show("$base/shown", "$root/task/lean/turn.jsonl")?
+                assert std.text.join(left, "\n").replace(root, "<root>") == crew.recorded.text(node, "left")
+                let shown = blood_show(bin.clone(), "$base/shown", "$root/task/lean/turn.jsonl")?
                 assert shown.contains("THINKING\nhm") && shown.contains("ASSISTANT\ngot hi") && shown.contains("TOOL ")
                 let asked: u64 = 0
                 for row in rows { if row.starts_with("{\"kind\":\"permission\"") { asked += 1 } }
@@ -743,7 +732,7 @@ fn gone(pid: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-test "a pi seat's scout returns Node's results, usage rows and compaction rows" {
+test "a pi seat's scout returns the results, usage rows and compaction rows recorded from Node" {
     provide { std.sys.Host } {
         provide { std.sys.ProcSys } {
             provide { std.os.Libc } {
@@ -752,26 +741,18 @@ test "a pi seat's scout returns Node's results, usage rows and compaction rows" 
                 let base = std.sys.Fs.resolve(dir.join(".")?)?
                 let checkout = std.sys.Fs.resolve("..")?
 
-                let node_root = "$base/node"
-                std.sys.Fs.make_dir_all("$node_root/kids")?
-                std.sys.write_text("$base/node.json", granted_request(node_root, checkout, 60)?)?
-                let cmd = std.sys.command("node")
-                std.sys.arg(mut cmd, "testdata/pi-seat-node.mjs")
-                std.sys.arg(mut cmd, "$base/node.json")
-                cmd.stdout = .Capture
-                let env = std.sys.Env.vars()
-                let node_env: Vec<str> = ["SEAT_LOG=$node_root/log", "AGENT_SCRIPT=results", "AGENT_DIR=$node_root/kids"]
-                for i in 0..env.len() { node_env.push("${env[i].0}=${env[i].1}") }
-                cmd.env = .Some(node_env)
-                let _ = std.sys.Process.run(cmd)?
-
+                // What Node's seat gave for the same request, recorded.
+                let node = crew.recorded.value("pi-scout", "scout")?
+                // The recording holds `<scout-model-id>` for the model id of the pi scout's definition.
+                let def = crew.seat_value.at(std.json.Value.parse(std.sys.Fs.read_text("$checkout/crew/pi/agents/scout.json")?)?, "model")
+                let model = crew.recorded.text(def, "id")
                 let root = "$base/blood"
                 assert scout_seat(root, checkout, "results", 60)? == "proven"
-                assert child_results("$root/log.agent")? == child_results("$node_root/log.agent")?
+                assert child_results("$root/log.agent")?.replace(root, "<root>").replace(checkout, "<crew>") == crew.recorded.text(node, "results").replace("<scout-model-id>", model)
                 for key in ["subagent_usage", "pi_compaction"] {
                     let mine = child_rows("$root/task/journal.jsonl", "$key")?
                     assert !mine.is_empty()
-                    assert mine == child_rows("$node_root/task/journal.jsonl", "$key")?
+                    assert mine.replace(root, "<root>").replace(checkout, "<crew>") == crew.recorded.text(node, "$key").replace("<scout-model-id>", model)
                 }
             }
         }

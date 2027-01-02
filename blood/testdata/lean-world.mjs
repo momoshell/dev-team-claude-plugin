@@ -3,21 +3,28 @@
 // CASE `all` runs every scenario but the finish ones. Each finish scenario runs only when CASE names
 // the Node test it re-expresses, and a CASE that runs nothing fails. With no argv, under `node --test`,
 // it builds its checkout's binary and runs the groups that prove a bug fix.
-import { publishedOpenPoints } from '../../crew/finish.mjs'
-import { projectHash } from '../../crew/onboard.mjs'
 import { execFile, spawn, spawnSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import test from 'node:test'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { proveTests } from '../../crew/proof.mjs'
+import { crewHome, recorded, SUITE_HOLDER } from './recorded-results.mjs'
 import { auditScratch, endOwned, exitOnStop, tidy } from './world-processes.mjs'
 
 const [crew, scratch, asked] = process.argv.slice(2)
-const wanted = asked === 'all' ? undefined : asked ?? ''
+// What the Node crew gave on the same scenario, recorded.
+const SAID = recorded('lean')
+const same = (key, got, message) => assert.deepEqual(JSON.parse(JSON.stringify(got)), SAID(key), message)
+// A recording names a lane's folder ROOT, every commit OID and every time TIME.
+const portable = (value, root) => JSON.parse(JSON.stringify(value).replaceAll(root, 'ROOT').replace(/\b[0-9a-f]{40}\b/g, 'OID').replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, 'TIME'))
+// `all:N/M` is the Nth of M disjoint shares of `all`'s scenes, so that a suite can run them side by side.
+const [, share = 1, shares = 1] = /^all(?::(\d)\/(\d))?$/.exec(asked) ?? []
+// A share that is not one of 1..M would run no scene.
+if (/^all:/.test(asked) && !(share >= 1 && +share <= +shares)) throw new Error(`no such share: ${asked}`)
+const wanted = /^all(:|$)/.test(asked) ? undefined : asked ?? ''
 const part = process.env.WORLD_WORKER
 const here = dirname(fileURLToPath(import.meta.url))
 const checkout = join(here, '..', '..')
@@ -296,16 +303,6 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 }).on('close', () => replay.stdin.end())
 `
 
-// A Node suite run under the lock; its result is written to argv[1].
-const NODE_SUITE = `const { runSuite } = await import(${JSON.stringify(join(checkout, 'crew/checks.mjs'))})
-const [out, command, ...args] = process.argv.slice(1)
-const fs = await import('node:fs')
-// The lock's two-second poll marks this lane as queued.
-const later = setTimeout
-globalThis.setTimeout = (run, ms, ...rest) => { if (ms === 2000) fs.writeFileSync(out + '.queued', ''); return later(run, ms, ...rest) }
-const got = await runSuite({ cwd: process.cwd(), command, args, suiteLock: true, lane: 'node' })
-fs.writeFileSync(out, JSON.stringify(got))`
-
 // The project suite; its argument says how it behaves.
 const suiteSource = (task) => `const fs = require('node:fs')
 const task = ${JSON.stringify(task)}, how = process.argv[2]
@@ -329,11 +326,12 @@ if (how.startsWith('beside')) {
 }
 // Green on the first build, still running when its time is up on the second.
 if (how === 'late' && !said.startsWith('hello 1')) setTimeout(() => {}, 30000)
-// A Node lane queues behind this turn.
+// Another lane queues behind this turn.
 if (how === 'contended') {
-  require('node:child_process').spawn(process.execPath, ['--input-type=module', '-e', ${JSON.stringify(NODE_SUITE)}, task + '/node.json', 'true'], { detached: true, stdio: 'ignore' }).unref()
+  require('node:child_process').spawn(process.execPath, ['--input-type=module', '-e', ${JSON.stringify(SUITE_HOLDER)}, task + '/node.json', 'true'], { detached: true, stdio: 'ignore' }).unref()
   const until = Date.now() + 60000
-  const poll = setInterval(() => { if (fs.existsSync(task + '/node.json.queued') || Date.now() > until) clearInterval(poll) }, 20)
+  // It holds the turn a while longer, so the other lane's wait says how long.
+  const poll = setInterval(() => { if (fs.existsSync(task + '/node.json.queued') || Date.now() > until) { clearInterval(poll); setTimeout(() => {}, 1500) } }, 20)
 }
 `
 
@@ -457,7 +455,7 @@ exec '${real}' "$@"
   writeFileSync(join(home, '.crew/settings.json'), '{"runEndCommand":"/usr/bin/true"}')
   writeFileSync(join(task, '../crew.json'), '{"members":{"planner":{"agent":"claude","transport":"lean-acp"}}}')
 
-  const env = { ...process.env, CREW_MEMORY_DIR: undefined, PATH: `${bin}:${process.env.PATH}`, HOME: home, CREW_HOME: checkout, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' }
+  const env = { ...process.env, CREW_MEMORY_DIR: undefined, PATH: `${bin}:${process.env.PATH}`, HOME: home, CREW_HOME: crewHome(join(home, 'crew-home'), checkout), GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' }
   delete env.CREW_BLOOD_LOOP
   const git = (cwd, ...args) => {
     const ran = spawnSync('git', args, { cwd, env, encoding: 'utf8' })
@@ -507,9 +505,7 @@ exec '${real}' "$@"
   }
   const readers = () => {
     for (const args of [['lanes'], ['show', 'lane'], ['steps']]) {
-      const node = read(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args])
-      assert.equal(node.status, 0, `${mode}: ${args}: ${node.stderr}`)
-      assert.deepEqual(read(crew, args), node, `${mode}: ${args}`)
+      same(`readers ${mode} ${args[0]}`, portable(read(crew, args), root), `${mode}: ${args}`)
     }
     return read(crew, ['show', 'lane']).stdout
   }
@@ -529,13 +525,8 @@ exec '${real}' "$@"
     return result
   }
 
-  const node = (changes = {}, ...how) => {
-    writeFileSync(specPath, JSON.stringify({ ...spec, ...changes }))
-    return spawnSync(process.execPath, [join(here, 'node-lane.mjs'), specPath, join(bin, 'claude-agent-acp'), ...how], { cwd: work, env, encoding: 'utf8', timeout: 90000 })
-  }
-
   const prompt = (role, n) => JSON.parse(readFileSync(join(task, `lean/${role}/lane.${role}.${n}.jsonl`), 'utf8').split('\n')[0]).text
-  return { env, bin, prompt, root, origin, lean, node, rows, git, journal, readers, task, work, stop, spec, specPath }
+  return { env, bin, prompt, root, origin, lean, rows, git, journal, readers, task, work, stop, spec, specPath }
 }
 
 // Ids, times, paths and commit ids are each run's own.
@@ -588,7 +579,7 @@ function proven(group) {
   }
 }
 
-const judged = { files: [], overrides: { planner: seat, builder: seat, reviewer: seat, 'tech-lead': { ...seat, tiers: { judge: seat } } } }
+const judged = { files: [], overrides: { lead: seat, planner: seat, builder: seat, reviewer: seat, 'tech-lead': { ...seat, tiers: { judge: seat } } } }
 const unstamped = { suite: 'true', proof: [] }
 for (const [project, reason] of whole ? [[undefined, 'not-onboarded'], [unstamped, 'not-onboarded'], [{ ...unstamped, onboarded: null }, 'onboarding-stale']] : []) {
   const before = refused.rows().length
@@ -633,18 +624,21 @@ if (!crew) {
   })
 } else if (!part) {
   const failed = []
-  await Promise.all(['1', '2', '3', '4'].map((name) => new Promise((done) => {
+  // Two workers a share, so that the shares together start no more than four times two.
+  await Promise.all((shares > 1 ? ['1', '2'] : ['1', '2', '3', '4']).map((name) => new Promise((done) => {
     execFile(process.execPath, [fileURLToPath(import.meta.url), crew, scratch, asked ?? ''], { maxBuffer: 1 << 26, env: { ...process.env, WORLD_WORKER: name } }, (error, out, err) => { if (error) failed.push(out + err); else for (const line of out.split('\n')) if (line.startsWith('not measured')) console.log(line); done() })
   })))
-  if (wanted !== undefined && !existsSync(join(scratch, 'claim-0'))) failed.push(`no scenario for case '${wanted}'`)
+  if (!readdirSync(scratch).some((name) => name.startsWith('claim-'))) failed.push(`no scenario for case '${asked}'`)
   if (failed.length) console.error(failed.join('\n'))
   process.exit(failed.length ? 1 : 0)
 }
 let lanes = 0
 const mine = (title) => {
   if (title !== wanted) return false
+  const at = lanes++
+  if (at % shares !== share - 1) return false
   try {
-    mkdirSync(join(scratch, `claim-${lanes++}`))
+    mkdirSync(join(scratch, `claim-${at}`))
     return true
   } catch (error) {
     if (error.code !== 'EEXIST') throw error
@@ -662,30 +656,30 @@ if (mine('pr-source')) {
     ['operator', { source: 'operator', closes: [], brief: '## The ask\r\n\r\nSet by the operator.\r\n\r\n  > Greet the reader,\r\n> ## fixing #3.\r\n>\r\n> not this\r\n' }, { summary: 'Drafted.' }, ['Purpose: Add a greeting', 'Operator request: Greet the reader, ## fixing issue 3.']],
     ['other', { source: 'chat\n#4', closes: [], brief: '## The ask\n\nNo quote.\n\n## Referenced issues\n\n> Not the ask.\n' }, { summary: 'Greet the reader' }, ['Purpose: Greet the reader', 'Source: chat issue 4']],
   ]) {
-    const [blood, node] = ['blood', 'node'].map((runtime) => {
+    const [blood] = ['blood'].map((runtime) => {
       const lane = world('pr', `source-${runtime}-${name}`)
       writeFileSync(join(lane.task, 'said.json'), JSON.stringify(said))
-      const ran = runtime === 'blood' ? lane.lean(changes) : lane.node(changes)
+      const ran = lane.lean(changes)
       assert.ok(lane.rows().some((row) => row.event === 'pr'), `${name} ${runtime}: ${ran.stderr}\n${ran.stdout}`)
       return openedBody(lane)
     })
-    assert.deepEqual(sourced(blood), sourced(node), name)
+    same(`pr-source ${name}`, sourced(blood), name)
     assert.deepEqual(sourced(blood), wanted, name)
     assert.equal(blood.split('\n## Verification').length, 2, blood)
   }
 
   // A repository with its own template gets the same form from both runtimes, each with its own report under it.
   const proved = FORM.rows[0], partly = { ...proved, where: 'partly', tests: [...proved.tests, { file: 'a.test.mjs', title: 'never proved' }] }
-  const [blood, node] = ['blood', 'node'].map((runtime) => {
+  const [blood] = ['blood'].map((runtime) => {
     const lane = world('proof', `templated-${runtime}`)
     writeFileSync(join(lane.task, 'form.json'), JSON.stringify({ ...FORM, rows: [proved, partly] }))
-    const ran = runtime === 'blood' ? lane.lean() : lane.node()
+    const ran = lane.lean()
     assert.ok(lane.rows().some((row) => row.event === 'pr'), `templated ${runtime}: ${ran.stderr}\n${ran.stdout}`)
     const args = readFileSync(join(lane.root, 'gh.log'), 'utf8').trim().split('\n').map((line) => JSON.parse(line)).findLast((one) => one[1] === 'create')
     const body = openedBody(lane), [form, report] = body.split('\n\n<details>\n<summary>Crew report</summary>\n\n')
     return { title: args[args.indexOf('--title') + 1], form, report: report ?? '' }
   })
-  assert.deepEqual([blood.title, blood.form], [node.title, node.form])
+  same('templated', [blood.title, blood.form])
   assert.match(blood.form, /\| test \|\n\| partly \|[^\n]*\| \*\*none\*\* \|[\s\S]*<!-- crew:pr-form lane -->$/)
   assert.deepEqual(sourced(blood.report), ['Purpose: Ok', 'Closes issue 7', 'Closes: #7'])
 
@@ -699,10 +693,10 @@ if (mine('pr-source')) {
     ['nul-why', true, '`prForm.why` is missing or invalid', { why: 'a\0b' }],
     ['surrogate-why', true, '`prForm.why` is missing or invalid', { why: 'a\ud800b' }],
   ]) {
-    const [blood, node] = ['blood', 'node'].map((runtime) => {
+    const [blood] = ['blood'].map((runtime) => {
       const lane = world('pr', `templated-${name}-${runtime}`)
       if (parts) writeFileSync(join(lane.task, 'form.json'), JSON.stringify({ ...FORM, ...parts }))
-      const ran = runtime === 'blood' ? lane.lean() : lane.node()
+      const ran = lane.lean()
       assert.ok(lane.rows().some((row) => row.event === 'pr'), `${name} ${runtime}: ${ran.stderr}\n${ran.stdout}`)
       assert.equal(/## Pull request form|"prForm":true/.test(readFileSync(join(lane.task, 'heard-builder'), 'utf8')), asked, `${name} ${runtime}`)
       assert.ok(!existsSync(join(lane.root, 'comment')), `${name} ${runtime}`)
@@ -710,7 +704,7 @@ if (mine('pr-source')) {
       if (name === 'surrogate-why') assert.deepEqual(lane.rows().flatMap((row) => row.parsed?.details?.prForm?.why ?? row.prForm?.parts?.why ?? []), [parts.why, parts.why], runtime)
       return openedBody(lane).split('\n').filter((line) => line.startsWith('Crew did not use'))
     })
-    assert.deepEqual(blood, node, name)
+    same(`templated ${name}`, blood, name)
     assert.equal(blood.length, 1, name)
     assert.ok(blood[0].includes(problem), blood[0])
   }
@@ -724,10 +718,7 @@ const OWNED_LANES = ['pr', 'moved-base', 'conflict', 'conflict-escalate', 'resol
 // - a conflict stop's `turn`: the failed rebase is `{reason, status, detail}` in Blood and carries
 //   `busy` and `paths` instead of `detail` in Node.
 function compare(mode, changes, ran, rows, lane) {
-  const oracle = world(mode, `node-${mode}`)
-  const node = oracle.node(changes)
-  const a = owned(rows, lane), b = owned(oracle.rows(), oracle)
-  assert.deepEqual(a, b, `${mode}: ${node.stderr}\n${node.stdout}`)
+  same(`rows ${mode}`, owned(rows, lane), mode)
 }
 
 // The seat turns by role. Every reviewed lane takes one outward scan, which is left out.
@@ -926,10 +917,6 @@ for (const [mode, reason, turns, changes] of LANES) {
   assert.equal(scan.counted, false, context())
   // No recheck, CI repair or later turn scans again.
   assert.equal(rows.filter((row) => row.event === 'stage-start' && row.stage === 'outward-review').length, 1, context())
-  // Node's journal reader takes the report, its checks and the published tree.
-  const points = publishedOpenPoints(rows, 'build')
-  assert.equal(points.outwardReport?.checksUnreadable, undefined, context())
-  if (mode === 'outward-items') assert.deepEqual(points.outward, [], context())
   assert.deepEqual(ended, mode === 'outward-refused' ? { status: 'unmeasured', reason: 'report-refused' } : { status: 'done', reason: null }, context())
   if (mode === 'outward-items') {
     assert.deepEqual([scan.report.docsIds, scan.report.dropped.count], [['outward-doc-1'], 1], context())
@@ -1000,7 +987,7 @@ for (const [mode, reason, turns, changes] of LANES) {
 
 const suite = (how, more = {}) => ({ suite: { command: 'node', args: ['suite.cjs', how], ...more } })
 
-// A planning return: Node's `crew finish --return` writes finish.json, and the launch hands it to this binary's loop.
+// A planning return: `crew finish --return` writes finish.json, and the launch hands it to this binary's loop.
 for (const [mode, entry, turns] of [
   ['plan-question', 'planner', 'planner builder reviewer'],
   // The lead holds the stopped question: an entry the refusals above do not reach, so the spec is edited to it.
@@ -1016,8 +1003,8 @@ for (const [mode, entry, turns] of [
   // Where `crew start` leaves the lane's spec.
   writeFileSync(join(lane.task, 'lean.json'), JSON.stringify({ ...lane.spec, ...suite('green') }))
   const args = ['finish', 'lane', '--return', notes]
-  // The lead case takes Node's verb with its launch stubbed, so nothing runs before the spec is edited.
-  nodeVerb(lane, args.slice(1), entry === 'planner')
+  // The lead case takes the verb with its launch stubbed, so nothing runs before the spec is edited.
+  finishVerb(lane, args.slice(1), entry === 'planner')
   const spec = JSON.parse(readFileSync(join(lane.task, 'finish.json'), 'utf8'))
   assert.equal(spec.finish.planning.entry, 'planner', mode)
   if (entry === 'lead') {
@@ -1028,12 +1015,12 @@ for (const [mode, entry, turns] of [
     for (const [name, change] of [['checks spent over the cap', (bad) => { bad.finish.checksSpent = 6 }], ['roster without its files', (bad) => { delete bad.roster.files }]]) {
       const bad = structuredClone(spec)
       change(bad)
-      const [blood, node] = [lane.lean, lane.node].map((run) => {
+      const [blood] = [lane.lean].map((run) => {
         const before = lane.rows().length
         run(bad)
         return lane.rows().slice(before).filter((row) => row.event === 'verdict' || row.event === 'seat-turn').map((row) => [row.event, row.status, row.reason])
       })
-      assert.deepEqual(blood, node, name)
+      same(`planning-invalid ${entry} ${name}`, blood, name)
       assert.equal(blood.length, 1, name)
     }
     lane.lean(spec)
@@ -1056,18 +1043,18 @@ for (const [mode, entry, turns] of [
 // The lead accepts a held plan, a current one and one from before plans named tests: what the build then owes is Node's.
 for (const legacy of [false, true]) {
   if (!mine('planning')) continue
-  const [blood, node] = ['blood', 'node'].map((runtime) => {
+  const [blood] = ['blood'].map((runtime) => {
     const lane = world('plan-accept', `accept-${runtime}-${legacy}`)
     assert.equal(lane.lean().status, 1)
     const stopped = lane.rows().length
     const notes = join(lane.root, 'guidance.md')
     writeFileSync(notes, 'greet the reader by name\n')
     writeFileSync(join(lane.task, 'lean.json'), JSON.stringify({ ...lane.spec, ...suite('green') }))
-    const spec = nodeVerb(lane, ['lane', '--return', notes])
+    const spec = finishVerb(lane, ['lane', '--return', notes])
     const plan = { role: 'planner', id: 'lane.planner.1', status: 'done', summary: 'ok', details: { subject: 'feat(greet): add a greeting', plan_path: join(lane.task, 'plan.md'), files_in_scope: ['a.txt'], ...(legacy ? {} : { tests: [] }) } }
     writeFileSync(plan.details.plan_path, '# Plan\n')
     spec.finish.planning = { ...spec.finish.planning, entry: 'lead', plan }
-    const ran = runtime === 'blood' ? lane.lean(spec) : lane.node(spec)
+    const ran = lane.lean(spec)
     const rows = lane.rows().slice(stopped)
     return {
       turns: turnsOf(rows),
@@ -1076,11 +1063,11 @@ for (const legacy of [false, true]) {
       context: `${ran.stderr}\n${ran.stdout}\n${JSON.stringify(rows.filter((row) => ['envelope', 'stage-end', 'verdict'].includes(row.event))).slice(-3000)}`,
     }
   })
-  const { context, ...got } = blood, { context: nodes, ...wanted } = node
-  assert.deepEqual(got, wanted, `plan-accept legacy=${legacy}:\nBLOOD ${context}\nNODE ${nodes}`)
+  const { context, ...got } = blood
+  same(`plan-accept ${legacy}`, got, `plan-accept legacy=${legacy}:\n${context}`)
 }
 
-// A held build: Node's verb writes finish.json, and this binary's loop finishes it on the base that moved.
+// A held build: the verb writes finish.json, and this binary's loop finishes it on the base that moved.
 if (mine('report')) for (const name of ['finish-build', 'templated-finish']) {
   const lane = world('finish-build', name)
   const roster = { files: [], overrides: { planner: seat, builder: { ...seat, rounds: 1 }, reviewer: { ...seat, rounds: 1 } } }
@@ -1095,7 +1082,7 @@ if (mine('report')) for (const name of ['finish-build', 'templated-finish']) {
   writeFileSync(notes, 'greet the reader by name\n')
   // The finish turns the suite red once, so it takes its one repair turn.
   writeFileSync(join(lane.task, 'lean.json'), JSON.stringify({ ...lane.spec, roster, suite: { command: 'node', args: ['suite.cjs', 'red-second'] } }))
-  nodeVerb(lane, ['lane', '--return', notes], true)
+  finishVerb(lane, ['lane', '--return', notes], true)
   const later = () => lane.rows().slice(stopped.length)
   // The launched run is detached: wait for its last row.
   for (let i = 0; i < 4500 && !later().some((row) => row.event === 'run-end-command'); i++) spawnSync('sleep', ['0.02'])
@@ -1118,8 +1105,8 @@ if (mine('report')) for (const name of ['finish-build', 'templated-finish']) {
   assert.match(report.body, /The lane stopped with reason .+\n2 reviews in this finish run; final verdict: pass\./, context)
   assert.match(lane.git(lane.work, 'log', '-1', '--format=%B'), /## Finish\n- Stop: [\s\S]*- Review 2: pass; findings: /, context)
   assert.equal(turnsOf(rows), 'builder reviewer builder reviewer', context)
-  // Node's verb reads the rows and report this run left, and publishes the ready head.
-  const accepted = spawnSync(process.execPath, [join(checkout, 'bin/crew.mjs'), 'finish', 'lane', '--accept'], { cwd: lane.work, env: lane.env, encoding: 'utf8', timeout: 60000 })
+  // The verb reads the rows and report this run left, and publishes the ready head.
+  const accepted = spawnSync(crew, ['finish', 'lane', '--accept'], { cwd: lane.work, env: lane.env, encoding: 'utf8', timeout: 60000 })
   assert.equal(accepted.status, 0, `${accepted.stderr}\n${accepted.stdout}`)
   assert.equal(lane.git(lane.origin, 'rev-parse', 'lane'), report.head, context)
   assert.equal(lane.rows().findLast((row) => row.event === 'finish-decision').choice, 'accept', context)
@@ -1133,7 +1120,7 @@ if (mine('report')) for (const name of ['finish-build', 'templated-finish']) {
   assert.deepEqual(sourced(published).filter((line) => !line.startsWith('Closes:')), sourced(report.body), published)
 }
 
-// A published lane whose base moved: Node's `crew finish --rebase` admits it and this binary's loop replaces the PR head.
+// A published lane whose base moved: `crew finish --rebase` admits it and this binary's loop replaces the PR head.
 for (const [mode, file, turns] of [
   ['republish-clean', 'b.txt', ''],
   ['republish-conflict', 'a.txt', 'builder reviewer'],
@@ -1160,7 +1147,7 @@ for (const [mode, file, turns] of [
   lane.git(join(lane.root, 'other'), 'push', '-q', 'origin', 'trunk')
   const generated = mode === 'republish-generated' ? { paths: ['a.txt'], command: 'sh', args: ['-c', 'echo hello regenerated > a.txt'] } : undefined
   writeFileSync(join(lane.task, 'lean.json'), JSON.stringify({ ...lane.spec, ...suite('green'), generated }))
-  nodeVerb(lane, ['lane', '--rebase'], true)
+  finishVerb(lane, ['lane', '--rebase'], true)
   const later = () => lane.rows().slice(published.length)
   // The launched run is detached: wait for its last row.
   for (let i = 0; i < 4500 && !later().some((row) => row.event === 'run-end-command'); i++) spawnSync('sleep', ['0.02'])
@@ -1189,7 +1176,7 @@ if (mine('resent-batch')) {
   const notes = join(lane.root, 'guidance.md')
   writeFileSync(notes, 'answer the items\n')
   writeFileSync(join(lane.task, 'lean.json'), JSON.stringify({ ...lane.spec, roster, ...suite('green') }))
-  nodeVerb(lane, ['lane', '--return', notes], true)
+  finishVerb(lane, ['lane', '--return', notes], true)
   assert.equal(JSON.parse(readFileSync(join(lane.task, 'finish.json'), 'utf8')).finish.outwardSeed.batchPending, true)
   const later = () => lane.rows().slice(stopped.length)
   // The launched run is detached: wait for its last row.
@@ -1214,51 +1201,30 @@ const ran = (lane, changes) => {
 
 const REAL_GIT = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim()
 
-// Node's `crew finish` with its launch replaced: by nothing, or by this binary's loop on the spec it wrote.
-function nodeVerb(lane, args, launch = false) {
-  const stubbed = `const { main } = await import(${JSON.stringify(join(checkout, 'crew/finish.mjs'))})
-const { spawn, spawnSync } = await import('node:child_process')
-const { openSync } = await import('node:fs')
-const blood = (file, args, { cwd, log, env }) => {
-  const out = openSync(log, 'a')
-  const child = spawn(${JSON.stringify(crew)}, ['lean', args.at(-1)], { cwd, env: { ...(env ?? process.env), CREW_BLOOD_LOOP: '1' }, detached: true, stdio: ['ignore', out, out] })
-  child.unref()
-  return child.pid
-}
-process.exitCode = await main(${JSON.stringify(args)}, { spawnDetached: ${launch ? 'blood' : "() => spawnSync('true').pid"}, holdIdleSleep: () => {} })`
+// `crew finish`, which starts either this binary's loop on the spec it wrote, or a stand-in that only leaves a mark.
+function finishVerb(lane, args, launch = false) {
   // The held build is stopped with a seat bound of one round, which is not a run field: no real spec carries it.
   const held = join(lane.task, 'lean.json')
   if (existsSync(held)) writeFileSync(held, JSON.stringify(JSON.parse(readFileSync(held, 'utf8'), (key, value) => key === 'rounds' ? undefined : value)))
-  const written = spawnSync(process.execPath, ['--input-type=module', '-e', stubbed], { cwd: lane.work, env: lane.env, encoding: 'utf8', timeout: 60000 })
-  assert.equal(written.status, 0, `${written.stderr}\n${written.stdout}`)
-  return JSON.parse(readFileSync(join(lane.task, 'finish.json'), 'utf8'))
-}
-
-// Node's `--rebase`, then Blood's over the very same task folder: both must write one finish.json.
-// Blood's verb launches Node's loop here, under a crew home whose loop only leaves a mark.
-function bothVerbs(lane) {
-  const before = join(lane.root, 'task-before'), home = join(lane.root, 'crew-home'), ran = join(lane.root, 'launched')
-  cpSync(lane.task, before, { recursive: true })
-  const node = nodeVerb(lane, ['lane', '--rebase'])
-  rmSync(lane.task, { recursive: true })
-  cpSync(before, lane.task, { recursive: true })
-  rmSync(before, { recursive: true })
+  const home = join(lane.root, 'crew-home'), ran = join(lane.root, 'launched')
   rmSync(ran, { force: true })
-  for (const dir of ['bin', 'crew']) mkdirSync(join(home, dir), { recursive: true })
-  writeFileSync(join(home, 'bin/crew.mjs'), '')
-  writeFileSync(join(home, 'crew/lean.mjs'), `import { writeFileSync } from 'node:fs'\nwriteFileSync(${JSON.stringify(ran)}, '')\n`)
-  const verb = spawnSync(crew, ['finish', 'lane', '--rebase'], { cwd: lane.work, env: { ...lane.env, CREW_HOME: home, NODE_TEST_CONTEXT: '1' }, encoding: 'utf8', timeout: 60000 })
+  if (!launch) {
+    for (const dir of ['bin', 'crew']) mkdirSync(join(home, dir), { recursive: true })
+    writeFileSync(join(home, 'bin/crew.mjs'), '')
+    writeFileSync(join(home, 'crew/lean.mjs'), `import { writeFileSync } from 'node:fs'\nwriteFileSync(${JSON.stringify(ran)}, '')\n`)
+  }
+  // Neither branch takes a real idle-sleep assertion.
+  const env = { ...lane.env, NODE_TEST_CONTEXT: '1', ...(launch ? { CREW_BLOOD_LOOP: '1' } : { CREW_HOME: home }) }
+  const verb = spawnSync(crew, ['finish', ...args], { cwd: lane.work, env, encoding: 'utf8', timeout: 60000 })
   assert.equal(verb.status, 0, `${verb.stderr}\n${verb.stdout}`)
-  for (const until = Date.now() + 30000; !existsSync(ran);) {
+  for (const until = Date.now() + 30000; !launch && !existsSync(ran);) {
     assert.ok(Date.now() < until, 'the launched stand-in left no mark')
     spawnSync('sleep', ['0.02'])
   }
-  const blood = JSON.parse(readFileSync(join(lane.task, 'finish.json'), 'utf8'))
-  assert.deepEqual(blood, node)
-  return blood
+  return JSON.parse(readFileSync(join(lane.task, 'finish.json'), 'utf8'))
 }
 
-// A build the Blood loop stopped on a must-fix, and the finish.json Node's verb wrote over it.
+// A build the Blood loop stopped on a must-fix, and the finish.json the verb wrote over it.
 const oneRound = { files: [], overrides: { planner: seat, builder: { ...seat, rounds: 1 }, reviewer: { ...seat, rounds: 1 } } }
 function heldBuild(name, { mode = 'finish-build', how = 'green', moved, judge = false, lock = false, proof = false, mech = false, tech = false, link = false, odd, content, tree = false, fast = false, budget }) {
   const lane = world(mode, name)
@@ -1278,7 +1244,7 @@ function heldBuild(name, { mode = 'finish-build', how = 'green', moved, judge = 
   const notes = join(lane.root, 'guidance.md')
   writeFileSync(notes, 'greet the reader by name\n')
   writeFileSync(join(lane.task, 'lean.json'), JSON.stringify({ ...lane.spec, ...more, ...suite(how) }))
-  const spec = nodeVerb(lane, ['lane', '--return', notes])
+  const spec = finishVerb(lane, ['lane', '--return', notes])
   // Every fetch of the finish finds the ref locked.
   // `lock` names the seat whose second turn the ref is locked from, or is `true` for every fetch.
   if (lock) gitDouble(lane, `case " $* " in *" fetch "*) ${lock === true ? '' : `[ $(wc -w < '${lane.task}/count-${lock}') -gt 1 ] || exec '${REAL_GIT}' "$@"; `}echo "error: cannot lock ref 'refs/remotes/origin/trunk'" >&2; exit 1;; esac\nexec '${REAL_GIT}' "$@"\n`)
@@ -1364,7 +1330,7 @@ const MARKED = { paths: ['a.txt'], command: 'sh', args: ['-c', "printf '\\000\\n
 // A project record as `crew onboard` saves it.
 const SAVED = { suite: 'node suite.cjs green', proof: [], suiteTimeoutMs: 600000, proofTimeoutMs: 120000 }
 
-// One Node finish.json, run by each loop over its own copy of the held lane.
+// One finish.json, run over its own copy of the held lane and compared with what Node's loop did.
 // Node runs a judge finish's two reviews side by side; this base has no helper for that, so their turns are compared as a set.
 // A mechanical lane seats no lead of its own.
 const mechLead = { files: [], overrides: { planner: seat, builder: seat, reviewer: seat, lead: { ...seat, tiers: { mechanical: seat } } } }
@@ -1474,7 +1440,7 @@ for (const [title, name, how, changes = {}, more = {}] of [
   ['saved-budgets', 'proof-timeout', { mode: 'proof-timeout', budget: 2000 }],
   ['stopped-round', 'preserved-findings', {}],
   // An onboarded finish names its saved budgets on the check rows.
-  ['saved-budgets', 'onboarded', {}, {}, { onboarded: projectHash(SAVED), projectDir: scratch, project: { ...SAVED, onboarded: { hash: projectHash(SAVED) } }, suite: { command: 'node', args: ['suite.cjs', 'green'], timeoutMs: SAVED.suiteTimeoutMs }, proofTimeoutMs: SAVED.proofTimeoutMs }],
+  ['saved-budgets', 'onboarded', {}, {}, { onboarded: SAID('saved-hash'), projectDir: scratch, project: { ...SAVED, onboarded: { hash: SAID('saved-hash') } }, suite: { command: 'node', args: ['suite.cjs', 'green'], timeoutMs: SAVED.suiteTimeoutMs }, proofTimeoutMs: SAVED.proofTimeoutMs }],
   // The reviewer is shown the tech lead's blocker alone, so closing it leaves its own point of that id.
   ['tech-findings', 'hidden-point', { judge: true }, { findings: [{ id: 'F1', role: 'tech-lead', severity: 'must-fix', summary: 'the tech lead point', location: 'a.txt:1', trigger: 'run it' }, { id: 'F1', role: 'reviewer', severity: 'should-fix', summary: 'the reviewer point', location: 'a.txt:1', trigger: 'run it' }], techLeadPassTree: undefined, techLeadPassFindings: undefined }],
   // A tech-lead pass saved on the tree the finish checks is reused with its points.
@@ -1511,7 +1477,7 @@ for (const [title, name, how, changes = {}, more = {}] of [
     console.log('not measured: held-not-utf8, this file system refuses a name that is not UTF-8')
     continue
   }
-  const [blood, node] = ['blood', 'node'].map((runtime) => {
+  const [blood] = ['blood'].map((runtime) => {
     const at = heldBuild(`finish-${runtime}-${name}`, how)
     // The held lane alone ran its check twice, before any finish.
     if (name === 'fast-timeout-spent') assert.equal(readFileSync(join(at.lane.root, 'fast-runs'), 'utf8'), 'xx', `held ${runtime}`)
@@ -1519,7 +1485,7 @@ for (const [title, name, how, changes = {}, more = {}] of [
     Object.assign(spec, more)
     // A saved plan path that leaves the task directory is not read into the report.
     if (name === 'outside-plan') writeFileSync(spec.finish.planPath = join(at.lane.root, 'outside.md'), '# Plan\n\n## Drill steps\n\nOUTSIDE THE TASK.\n')
-    const ran = runtime === 'blood' ? at.lane.lean(spec) : at.lane.node(spec)
+    const ran = at.lane.lean(spec)
     assert.ok(ran.status === 0 || ran.status === 1, `${name} ${runtime}: ${ran.stderr}`)
     // A finish reads every review by continuity, moved base or not, and never by the delta alone.
     const read = told(at, at.heard, runtime, { delta: [/^## Delta review/gm, /"deltaReview":\{/g], continuity: [/^## Review continuity|^Earlier review comparison unavailable/gm, /"reviewContinuity":\{/g] })
@@ -1556,28 +1522,29 @@ for (const [title, name, how, changes = {}, more = {}] of [
     const order = at.lane.rows().slice(at.stopped).filter((row) => row.event === 'seat-turn' || row.event === 'check' && row.check === 'fetch').map((row) => (row.event === 'check' ? 'fetch' : row.role)).join(' ').split(' reviewer')[0].split(' tech-lead')[0]
     return { ...finished(at), read, order, told: name === 'conflict-gap' ? heardIds(at.lane) : ['conflict-on-refresh', 'conflict-after-repair'].includes(name) ? heardTurns(at.lane) : null, context: `${ran.stdout}\n${JSON.stringify(at.lane.rows().slice(at.stopped).filter((row) => ['envelope', 'stage-end', 'verdict'].includes(row.event))).slice(-4000)}` }
   })
-  const { context, ...got } = blood, { context: nodes, ...wanted } = node
+  const { context, ...got } = blood
+  const wanted = SAID(`finish ${title} ${name}`)
   if (got.turns.includes('tech-lead')) {
     // Blood takes the two reviews one after the other: the reviewer, then the tech lead.
     got.turns.split(' ').forEach((role, i, all) => { if (role === 'tech-lead') assert.equal(all[i - 1], 'reviewer', `${name}: ${got.turns}`) })
     for (const found of [got, wanted]) found.turns = found.turns.split(' ').sort().join(' ')
   }
-  assert.deepEqual(got, wanted, `${name}:\nBLOOD ${context}\nNODE ${nodes}`)
+  assert.deepEqual(JSON.parse(JSON.stringify(got)), wanted, `${name}:\n${context}`)
 }
 
 // The held build's commit fails: what was staged and what was edited since are both still there.
-if (mine('ref-lock')) for (const runtime of ['blood', 'node']) {
+if (mine('ref-lock')) for (const runtime of ['blood']) {
   const { lane, spec } = heldBuild(`finish-${runtime}-staged-kept`, { moved: 'b.txt' })
   writeFileSync(join(lane.work, 'a.txt'), 'staged\n')
   lane.git(lane.work, 'add', 'a.txt')
   writeFileSync(join(lane.work, 'a.txt'), 'edited since\n')
   writeFileSync(join(lane.work, '.git/refs/heads/lane.lock'), '')
-  const ran = runtime === 'blood' ? lane.lean(spec) : lane.node(spec)
+  const ran = lane.lean(spec)
   assert.equal(JSON.parse(ran.stdout.trim().split('\n').at(-1)).reason, 'commit-failed', runtime)
   assert.deepEqual([lane.git(lane.work, 'show', ':a.txt'), readFileSync(join(lane.work, 'a.txt'), 'utf8')], ['staged', 'edited since\n'], runtime)
 }
 
-// A spec Node's verb cannot write is refused by both loops with the same verdict, before any seat.
+// A spec the verb cannot write is refused with Node's verdict, before any seat.
 const INVALID = [
   ['early-refusal', 'no finish', (spec) => { delete spec.finish }],
   ['early-refusal', 'finish null', (spec) => { spec.finish = null }],
@@ -1629,16 +1596,16 @@ for (const title of new Set(INVALID.map(([title]) => title))) {
   for (const [, name, change] of INVALID.filter((row) => row[0] === title)) {
     const spec = structuredClone(at.spec)
     change(spec)
-    const [blood, node] = [at.lane.lean, at.lane.node].map((run) => {
+    const [blood] = [at.lane.lean].map((run) => {
       const before = at.lane.rows().length
       run(spec)
       return at.lane.rows().slice(before).filter((row) => row.event === 'verdict' || row.event === 'seat-turn').map((row) => [row.event, row.status, row.reason])
     })
-    assert.deepEqual(blood, node, name)
+    same(`finish-invalid ${name}`, blood, name)
     assert.equal(blood.length, 1, name)
   }
 }
-// One Node `--rebase`, run by each loop over its own copy of the published lane.
+// One `--rebase`, run over its own copy of the published lane and compared with what Node's loop did.
 for (const [title, name, mode, file = 'b.txt', more = {}, after] of [
   ['republish', 'clean', 'republish-clean'],
   ['republish', 'conflict', 'republish-conflict', 'a.txt'],
@@ -1672,7 +1639,7 @@ exec '${shim}-republish' "$@"
 `)
     chmodSync(shim, 0o755)
   }],
-  // Each of these invalidates the publication after Node admitted it.
+  // Each of these invalidates the publication after the verb admitted it.
   ['republish', 'head-raced', 'republish-clean', 'b.txt', {}, (lane) => {
     const other = join(lane.root, 'other')
     lane.git(other, 'fetch', '-q', 'origin', 'lane')
@@ -1785,7 +1752,7 @@ exec '${shim}-late' "$@"
   }],
 ]) {
   if (!mine(title)) continue
-  const [blood, node] = ['blood', 'node'].map((runtime) => {
+  const [blood] = ['blood'].map((runtime) => {
     const lane = world(mode, `republish-${runtime}-${name}`)
     if (['rewritten-base', 'base-goes-back'].includes(name)) moveBase(lane, 'seeded.txt')
     const first = lane.lean(name === 'suite-switches-branch' ? { tier: 'judge', roster: judged } : ['conflict-explained', 'ci-repaired', 'judge', 'judge-conflict', 'commit-after-review', 'mechanical', 'twice-ci-green', 'twice-ci-repaired', 'twice-hand-ci-green', 'fast-unmeasured-repair', 'ci-closed-in-repair'].includes(name) ? more : {})
@@ -1797,8 +1764,8 @@ exec '${shim}-late' "$@"
       // Both loops read the second publication over rows the same loop wrote for the first.
       moveBase(lane, name === 'twice-adopted' ? 'a.txt' : 'c.txt')
       writeFileSync(join(lane.task, 'lean.json'), JSON.stringify({ ...lane.spec, ...suite('green'), ...more }))
-      const spec = nodeVerb(lane, ['lane', '--rebase'])
-      const again = runtime === 'blood' ? lane.lean(spec) : lane.node(spec)
+      const spec = finishVerb(lane, ['lane', '--rebase'])
+      const again = lane.lean(spec)
       assert.equal(again.status, 0, `${name}: ${again.stderr}\n${again.stdout}`)
       if (name === 'twice-adopted') assert.notEqual(lane.rows().findLast((row) => row.event === 'pr').buildId, spec.finish.republish.buildId, `${name} ${runtime}`)
     }
@@ -1810,13 +1777,14 @@ exec '${shim}-late' "$@"
     } else moveBase(lane, file)
     writeFileSync(join(lane.root, 'down'), '')
     writeFileSync(join(lane.task, 'lean.json'), JSON.stringify({ ...lane.spec, ...suite('green'), ...more }))
-    const spec = name.startsWith('twice') ? bothVerbs(lane) : nodeVerb(lane, ['lane', '--rebase'])
+    const spec = finishVerb(lane, ['lane', '--rebase'])
+    if (name.startsWith('twice')) same(`verb ${basename(lane.root)}`, portable(spec, lane.root), name)
     after?.(lane, spec)
     const stopped = lane.rows().length, was = lane.git(lane.origin, 'rev-parse', 'lane')
     const lines = (file) => existsSync(join(lane.root, file)) ? readFileSync(join(lane.root, file), 'utf8').trim().split('\n') : []
     const before = { pushes: lines('pushes').length, gh: lines('gh.log').length }
     const heard = heardSoFar(lane)
-    const ran = runtime === 'blood' ? lane.lean(spec) : lane.node(spec)
+    const ran = lane.lean(spec)
     const ranged = told({ lane }, heard, runtime, { range: [/^Review (the assigned paths in )?the lane range with/gm, /^(?!.*"reviewContinuity":\{).*"reviewBase":/gm] })
     const now = lane.git(lane.origin, 'rev-parse', 'lane')
     // The remote head before and after the run, by name.
@@ -1859,8 +1827,8 @@ exec '${shim}-late' "$@"
       context: `${ran.stderr}\n${ran.stdout}\n${JSON.stringify(rows.filter((row) => ['envelope', 'stage-end', 'verdict', 'check'].includes(row.event))).slice(-4000)}`,
     }
   })
-  const { context, ...got } = blood, { context: nodes, ...wanted } = node
-  assert.deepEqual(got, wanted, `republish-${name}:\nBLOOD ${context}\nNODE ${nodes}`)
+  const { context, ...got } = blood
+  same(`republish ${mode} ${name}`, got, `republish-${name}:\n${context}`)
   if (/^hand-ci-red/.test(name)) {
     assert.deepEqual([got.verdicts, got.ci.stops, got.ci.stages], [[['stopped', 'ci-red']], got.ci.waits, got.ci.waits], context)
     assert.ok(!got.ci.reads.includes('pr view'), got.ci.reads.join())
@@ -1887,18 +1855,18 @@ if (mine('republish')) for (const [name, mode, file, more] of [
   writeFileSync(join(lane.root, 'back.sh'), `'${REAL_GIT}' push -q -f origin origin/trunk~2:refs/heads/trunk && touch ../went\n`)
   writeFileSync(join(lane.root, 'down'), '')
   writeFileSync(join(lane.task, 'lean.json'), JSON.stringify({ ...lane.spec, ...suite('green'), ...more }))
-  const ran = lane.lean(nodeVerb(lane, ['lane', '--rebase']))
+  const ran = lane.lean(finishVerb(lane, ['lane', '--rebase']))
   assert.equal(JSON.parse(ran.stdout.trim().split('\n').at(-1)).reason, 'dirty-worktree', `${name}: ${ran.stdout}`)
   assert.equal(lane.git(lane.work, 'rev-parse', 'side'), readFileSync(join(lane.root, 'side'), 'utf8').trim(), name)
 }
 
-// A carried body seed Node's verb cannot write is refused by both loops, before any seat.
+// A carried body seed the verb cannot write is refused with Node's verdict, before any seat.
 if (mine('republish')) {
   const lane = world('republish-clean', 'republish-invalid')
   assert.equal(lane.lean().status, 0)
   moveBase(lane)
   writeFileSync(join(lane.task, 'lean.json'), JSON.stringify({ ...lane.spec, ...suite('green') }))
-  const written = nodeVerb(lane, ['lane', '--rebase'])
+  const written = finishVerb(lane, ['lane', '--rebase'])
   for (const [name, change] of [
     ['note outside the journal and returns', (seed) => { seed.notes = [{ file: 'notes.md', text: 'x' }] }],
     ['blank note', (seed) => { seed.notes = [{ file: 'task/journal.jsonl', text: ' ' }] }],
@@ -1913,12 +1881,12 @@ if (mine('republish')) {
   ]) {
     const spec = structuredClone(written)
     change((spec.finish.republish.bodySeed ??= {}))
-    const [blood, node] = [lane.lean, lane.node].map((run) => {
+    const [blood] = [lane.lean].map((run) => {
       const before = lane.rows().length
       run(spec)
       return lane.rows().slice(before).filter((row) => row.event === 'verdict' || row.event === 'seat-turn').map((row) => [row.event, row.status, row.reason])
     })
-    assert.deepEqual(blood, node, name)
+    same(`republish-invalid ${name}`, blood, name)
     assert.equal(blood.length, 1, name)
   }
 }
@@ -2014,12 +1982,12 @@ if (mine()) {
   const order = got.rows.filter((row) => row.event === 'stage-start').map((row) => row.stage).join(' ')
   assert.match(order, /fast-check checked-tree suite review second-review outward-review commit/, got.context)
 }
-// One lock with Node, in both orders.
+// One suite lock between a lane and a holder that follows its file protocol, in both orders.
 if (mine()) {
   const lane = world('lock-node-first')
-  // Node's lane holds the turn until this lane's builder has returned, and a little longer.
+  // The holder keeps the turn until this lane's builder has returned, and a little longer.
   const script = 'touch "$1/held"; i=0; while ! grep -q \'"role":"builder"\' "$1/journal.jsonl" 2>/dev/null && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; sleep 3'
-  spawn(process.execPath, ['--input-type=module', '-e', NODE_SUITE, join(lane.task, 'node.json'), 'sh', '-c', script, 'sh', lane.task], { cwd: lane.work, env: lane.env, stdio: 'ignore' })
+  spawn(process.execPath, ['--input-type=module', '-e', SUITE_HOLDER, join(lane.task, 'node.json'), 'sh', '-c', script, 'sh', lane.task], { cwd: lane.work, env: lane.env, stdio: 'ignore' })
   for (let i = 0; i < 1000 && !existsSync(join(lane.task, 'held')); i++) await new Promise((done) => setTimeout(done, 20))
   const got = ran(lane, { ...suite('green'), suiteLock: true })
   assert.equal(got.result.reason, null, got.context)
@@ -2036,6 +2004,7 @@ if (mine()) {
   await new Promise((done) => setTimeout(done, 100))
   const node = JSON.parse(readFileSync(file, 'utf8'))
   assert.equal(node.status, 'green', JSON.stringify(node))
+  assert.deepEqual([node.queued, node.released_by], [true, 'lane'], JSON.stringify(node))
   assert.ok(node.suite_lock_wait_s > 1, JSON.stringify(node))
 }
 if (mine()) {
@@ -2144,17 +2113,16 @@ for (const [mode, changes] of [
   ['proof-reuse', { ...suite('green') }],
 ]) {
   if (!mine()) continue
-  const blood = world(mode, `pair-${mode}`), oracle = world(mode, `pair-node-${mode}`)
+  const blood = world(mode, `pair-${mode}`)
   const got = ran(blood, changes)
-  const node = oracle.node(changes, 'beside')
-  const context = `${mode}: ${got.context}\n${node.stderr}\n${node.stdout}`
-  const said = JSON.parse(node.stdout.trim().split('\n').at(-1))
+  const context = `${mode}: ${got.context}`
+  const said = SAID(`beside ${mode}`)
   assert.equal(got.result.reason ?? null, said.reason ?? null, context)
   // Node journals bookkeeping stages Blood does not have, so the stages of the work itself are compared.
   const shape = (rows) => rows.filter((row) => (['stage-start', 'stage-end'].includes(row.event) && ['review', 'second-review', 'suite'].includes(row.stage)) || (row.event === 'verdict' && row.status !== 'reviewed') || (row.event === 'check' && ['suite', 'proof'].includes(row.check)))
     // What a review's `stage-end` holds is each runtime's own, so only that it ended is compared.
     .map((row) => JSON.stringify([row.event, row.stage ?? null, row.check ?? null, row.event === 'stage-end' && row.stage !== 'suite' ? null : row.status ?? row.result?.status ?? (row.outcome?.status === 'green' ? 'done' : row.outcome?.status) ?? null, row.reason ?? row.result?.reason ?? (row.event === 'stage-end' && row.stage !== 'suite' ? null : row.outcome?.reason) ?? null, row.result?.rows?.map((one) => one.oldSource ?? null) ?? null])).sort()
-  assert.deepEqual(shape(got.rows), shape(oracle.rows()), context)
+  assert.deepEqual(shape(got.rows), said.shape, context)
 }
 
 // A stop signal while two seats, or two outward checkouts, each hold a child ends both and their checkouts.
@@ -2179,7 +2147,7 @@ for (const [mode, how, names, changes] of [
 if (mine()) {
   const lane = world('beside-lock')
   const script = 'touch "$1/held"; i=0; while [ ! -e "$1/builder-4.json" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done'
-  spawn(process.execPath, ['--input-type=module', '-e', NODE_SUITE, join(lane.task, 'node.json'), 'sh', '-c', script, 'sh', lane.task], { cwd: lane.work, env: lane.env, stdio: 'ignore' })
+  spawn(process.execPath, ['--input-type=module', '-e', SUITE_HOLDER, join(lane.task, 'node.json'), 'sh', '-c', script, 'sh', lane.task], { cwd: lane.work, env: lane.env, stdio: 'ignore' })
   for (let i = 0; i < 1000 && !existsSync(join(lane.task, 'held')); i++) await new Promise((done) => setTimeout(done, 20))
   const got = ran(lane, { ...suite('green'), suiteLock: true })
   assert.equal(got.result.reason, null, got.context)
@@ -2197,7 +2165,7 @@ if (mine()) {
   assert.ok(gone(join(lane.task, 'agent.pid')), context)
   assert.equal(lane.git(lane.work, 'worktree', 'list').split('\n').length, 1, context)
   const next = join(lane.task, 'next.json')
-  spawnSync(process.execPath, ['--input-type=module', '-e', NODE_SUITE, next, 'true'], { cwd: lane.work, env: lane.env, timeout: 30000 })
+  spawnSync(process.execPath, ['--input-type=module', '-e', SUITE_HOLDER, next, 'true'], { cwd: lane.work, env: lane.env, timeout: 30000 })
   assert.equal(JSON.parse(readFileSync(next, 'utf8')).status, 'green', context)
 }
 // Another lane's branch changes a planned file.
@@ -2218,11 +2186,9 @@ if (mine()) {
   assert.equal(got.rows.find((row) => row.event === 'lane-overlap-unreadable')?.source, 'open PR list', got.context)
 }
 
-// Pause and resume, both runtimes on the same scenario. Each pause is asked through the other
-// runtime's verb.
-const NODE = [process.execPath, join(checkout, 'crew/lean.mjs')]
+// Pause and resume of a Blood lane, asked through `crew pause`; the stops and turns are compared with
+// Node's recorded ones.
 const BLOOD = [crew, 'lean']
-const NODE_PAUSE = [process.execPath, join(checkout, 'bin/crew.mjs'), 'pause', 'lane']
 const BLOOD_PAUSE = [crew, 'pause', 'lane']
 const until = async (ready, what) => {
   for (let i = 0; !ready(); i++) {
@@ -2262,7 +2228,6 @@ const rolesOf = (lane) => [...new Map(lane.rows().filter((row) => row.event === 
 const resume = (lane, guidance) => ({ resume: { continuation: join(lane.task, verdictOf(lane).observation.continuation), guidance } })
 // Resumes a pause as the operator does, in the runtime that paused, and waits for the run it starts.
 async function returned(lane, runtime, guidance) {
-  if (runtime === 'node') return launch(lane, NODE, resume(lane, guidance)).ended
   const words = join(lane.root, 'words.txt')
   writeFileSync(words, guidance)
   const said = verb(lane, [crew, 'finish', 'lane', '--return', words])
@@ -2328,7 +2293,7 @@ exec '${real}' "$@"
   assert.equal(first.status, 0, `${first.stderr}\n${first.stdout}`)
   moveBase(published, 'package-lock.json', 'one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\ntheirs\n')
   writeFileSync(join(published.task, 'lean.json'), JSON.stringify({ ...published.spec, ...suite('green'), fastChecks }))
-  const locked = rechecked(published, nodeVerb(published, ['lane', '--rebase']))
+  const locked = rechecked(published, finishVerb(published, ['lane', '--rebase']))
   assert.deepEqual(locked.said, [['measured', 'scoped', 'lockfile-only', ['package-lock.json']]], locked.context)
   assert.equal(locked.turns, 'reviewer', locked.context)
   assert.equal(published.git(published.origin, 'rev-parse', 'lane'), locked.row.rebased, locked.context)
@@ -2452,7 +2417,7 @@ const closedAtCapture = (lane) => assert.doesNotMatch(readFileSync(join(lane.tas
 // A pause asked for while the suite runs beside the review takes effect after both.
 if (mine()) {
   const lane = world('rounds', 'pause-suite')
-  const ran = await pausedRun(lane, BLOOD, 'reviewer', NODE_PAUSE)
+  const ran = await pausedRun(lane, BLOOD, 'reviewer', BLOOD_PAUSE)
   assert.equal(verdictOf(lane)?.reason, 'paused', `${ran.out}\n${JSON.stringify(lane.rows().slice(-6))}`)
   assert.equal(lane.rows().filter((row) => row.check === 'suite').length, 1, ran.out)
 }
@@ -2460,7 +2425,7 @@ if (mine()) {
 // A pause asked for while two reviews run takes effect once both have ended, and the resumed lane ends.
 if (mine()) {
   const lane = world('judge', 'pause-pair')
-  const ran = await pausedRun(lane, BLOOD, 'reviewer', NODE_PAUSE, { tier: 'judge', roster: judged })
+  const ran = await pausedRun(lane, BLOOD, 'reviewer', BLOOD_PAUSE, { tier: 'judge', roster: judged })
   const stop = verdictOf(lane)
   assert.equal(stop?.reason, 'paused', `${ran.out}\n${JSON.stringify(lane.rows().slice(-6))}`)
   const before = lane.rows()
@@ -2472,7 +2437,7 @@ if (mine()) {
 // A paused finish resumes on the spec its record keeps, spends no round on it and ends ready.
 // A finish builder that owes the batch's answers asks; the lead's accept is refused and it is sent back.
 if (mine('lead-accept')) {
-  const [blood, node] = ['blood', 'node'].map((runtime) => {
+  const [blood] = ['blood'].map((runtime) => {
     const lane = world('outward-owing', `finish-${runtime}-owing`)
     const roster = { files: [], overrides: { planner: seat, builder: { ...seat, rounds: 1 }, reviewer: { ...seat, rounds: 1 } } }
     assert.equal(lane.lean({ roster }).status, 1)
@@ -2480,16 +2445,16 @@ if (mine('lead-accept')) {
     const notes = join(lane.root, 'guidance.md')
     writeFileSync(notes, 'answer the items\n')
     writeFileSync(join(lane.task, 'lean.json'), JSON.stringify({ ...lane.spec, roster, ...suite('green') }))
-    const spec = nodeVerb(lane, ['lane', '--return', notes])
+    const spec = finishVerb(lane, ['lane', '--return', notes])
     spec.roster = { files: [], overrides: { planner: seat, builder: seat, reviewer: seat } }
-    const ran = runtime === 'blood' ? lane.lean(spec) : lane.node(spec)
+    const ran = lane.lean(spec)
     const context = `${ran.stdout}\n${JSON.stringify(lane.rows().slice(stopped).filter((row) => ['envelope', 'stage-end', 'verdict'].includes(row.event))).slice(-4000)}`
     // The refused accept is named to the lead when it is asked again.
     if (runtime === 'blood') assert.equal(readdirSync(join(lane.task, 'lean/lead')).filter((file) => file.endsWith('.jsonl') && readFileSync(join(lane.task, 'lean/lead', file), 'utf8').includes('accept-owes-answers')).length, 1, context)
     return { ...finished({ lane, stopped }), context }
   })
-  const { context, ...got } = blood, { context: nodes, ...wanted } = node
-  assert.deepEqual(got, wanted, `lead-accept:\nBLOOD ${context}\nNODE ${nodes}`)
+  const { context, ...got } = blood
+  same('lead-accept', got, `lead-accept:\n${context}`)
 }
 
 if (mine('pause')) {
@@ -2503,7 +2468,7 @@ if (mine('pause')) {
     const notes = join(lane.root, 'guidance.md')
     writeFileSync(notes, 'answer the items\n')
     writeFileSync(join(lane.task, 'lean.json'), JSON.stringify({ ...lane.spec, roster, ...suite('green') }))
-    let spec = nodeVerb(lane, ['lane', '--return', notes])
+    let spec = finishVerb(lane, ['lane', '--return', notes])
     for (const held of ['reviewer', 'builder']) {
       const paused = await pausedRun(lane, BLOOD, held, BLOOD_PAUSE, spec)
       assert.equal(verdictOf(lane).reason, 'paused', `${held}: ${paused.out}`)
@@ -2527,7 +2492,7 @@ if (mine('pause')) {
   const notes = join(lane.root, 'guidance.md')
   writeFileSync(notes, 'greet the reader by name\n')
   writeFileSync(join(lane.task, 'lean.json'), JSON.stringify({ ...lane.spec, roster, ...suite('green') }))
-  const spec = nodeVerb(lane, ['lane', '--return', notes])
+  const spec = finishVerb(lane, ['lane', '--return', notes])
   const paused = await pausedRun(lane, BLOOD, 'builder', BLOOD_PAUSE, spec)
   assert.equal(verdictOf(lane).reason, 'paused', paused.out)
   const again = resume(lane, 'go on')
@@ -2552,7 +2517,7 @@ if (mine('pause')) {
 
 if (mine()) {
   const seen = {}
-  for (const [runtime, program, ask] of [['blood', BLOOD, NODE_PAUSE], ['node', NODE, BLOOD_PAUSE]]) {
+  for (const [runtime, program, ask] of [['blood', BLOOD, BLOOD_PAUSE]]) {
     const lane = world('rework', `cont-${runtime}`, 'dt-lane')
     const stops = [], next = []
     const note = (ran) => {
@@ -2565,13 +2530,8 @@ if (mine()) {
       next.push(row.observation.nextStage)
     }
     note(await pausedRun(lane, program, 'builder', ask))
-    // A changed checkout stays paused and starts no seat; Node's finish refuses Blood's record.
+    // A changed checkout stays paused and starts no seat.
     if (runtime === 'blood') {
-      const notes = join(lane.root, 'notes.txt')
-      writeFileSync(notes, 'go on\n')
-      const returned = verb(lane, [process.execPath, join(checkout, 'bin/crew.mjs'), 'finish', 'lane', '--return', notes])
-      assert.notEqual(returned.status, 0)
-      assert.match(returned.stderr + returned.stdout, /cannot read lane lane's pause record/)
       const first = resume(lane, 'first words'), built = readFileSync(join(lane.work, 'a.txt'), 'utf8')
       writeFileSync(join(lane.work, 'a.txt'), 'edited\n')
       const before = lane.rows().length
@@ -2606,16 +2566,16 @@ if (mine()) {
     assert.equal(lane.rows().filter((row) => row.event === 'stage-start' && row.stage === 'outward-review').length, 1, runtime)
   }
   // The same pauses after the same turns, so no turn is repeated. Blood has no `build-paths` stage.
-  assert.deepEqual(seen.blood.stops, seen.node.stops)
-  assert.deepEqual([seen.blood.next, seen.node.next], [['fetch', 'build'], ['build-paths', 'build']])
-  assert.equal(seen.node.turns, seen.blood.turns)
+  const { stops, turns } = SAID('cont-pause')
+  assert.deepEqual([seen.blood.stops, seen.blood.turns], [stops, turns])
+  assert.deepEqual(seen.blood.next, ['fetch', 'build'])
 }
 
 // Paused before the outward scan and again with its answers owed, while the base moves: the scan and the
 // builder hear the guidance, the items are sent once and the saved test is measured on the build's base.
 if (mine()) {
   const outwardSeen = {}
-  for (const [runtime, program, ask] of [['blood', BLOOD, NODE_PAUSE], ['node', NODE, BLOOD_PAUSE]]) {
+  for (const [runtime, program, ask] of [['blood', BLOOD, BLOOD_PAUSE]]) {
     const lane = world('outward-items', `cont-outward-${runtime}`, 'dt-lane')
     // Each commit made without a branch, to see what the saved test's trees sit on.
     gitDouble(lane, `case " $* " in *" commit-tree "*) echo "$*" >> '${lane.root}/commits';; esac\nexec '${REAL_GIT}' "$@"\n`)
@@ -2633,7 +2593,7 @@ if (mine()) {
     const ran = await launch(lane, program, resume(lane, 'second words')).ended
     assert.equal(ran.status, 0, `${runtime}: ${ran.out}`)
     // Node names its own step for the changed paths, as above.
-    assert.deepEqual(next, ['outward-review', runtime === 'blood' ? 'build' : 'paths'])
+    assert.deepEqual(next, ['outward-review', 'build'])
     for (const words of [/first words/, /second words/, /"id":"outward-item-1"/]) assert.match(lane.prompt('builder', 5), words, runtime)
     lane.git(lane.origin, 'merge-base', '--is-ancestor', 'trunk', 'lane')
     const parents = readFileSync(join(lane.root, 'commits'), 'utf8').trim().split('\n').filter((line) => / -m (crew )?outward/.test(line)).map((line) => / -p (\S+)/.exec(line)[1])
@@ -2642,7 +2602,7 @@ if (mine()) {
     const measured = ends('outward-rerun').at(-1).outcome, { repro } = measured.checks.find((check) => check.repro)
     outwardSeen[runtime] = { stops, turns: rolesOf(lane), scans: ends('outward-review').length, fixes: ends('build').filter((row) => row.outcome.openFindingsFix).length, reruns: ends('outward-rerun').length, id: measured.outwardId, repro: [repro.initial.state, repro.rerun.state] }
   }
-  assert.deepEqual(outwardSeen.blood, outwardSeen.node)
+  same('cont-outward', outwardSeen.blood)
   assert.deepEqual([outwardSeen.blood.scans, outwardSeen.blood.fixes, outwardSeen.blood.reruns, outwardSeen.blood.id, outwardSeen.blood.repro], [1, 1, 1, 'lane.reviewer.4', ['red', 'green']])
 }
 
@@ -2729,7 +2689,7 @@ if (mine()) {
   assert.equal(ran.status, 0, ran.out)
   assert.equal(verdictOf(lane), undefined)
   assert.deepEqual(invocations(lane), [])
-  for (const ask of [BLOOD_PAUSE, NODE_PAUSE]) assert.match(verb(lane, ask).stderr, /already has a recorded PR/)
+  for (const ask of [BLOOD_PAUSE]) assert.match(verb(lane, ask).stderr, /already has a recorded PR/)
 }
 
 // A checkout that cannot be read cannot be paused.
@@ -2758,7 +2718,7 @@ if (mine()) {
 }
 
 // A killed run is recorded `run-died` by the readers, as on Node, and leaves nothing to resume.
-if (mine()) {
+if (mine(wanted === undefined ? wanted : 'cont-killed')) {
   const lane = world('cont', 'cont-killed', 'dt-lane')
   // `assertion` fails the scene with its seat running; `leak` leaves one process only the working directory
   // gives away and one only the command does, for the last check to find.
@@ -2838,12 +2798,12 @@ for (const [name, mode, tier, open, comment] of [
   ['ci-left', 'ci-repair', 'build', { title: 'Form title', body: '<!-- crew:pr-form lane -->' }, "<!-- crew:lane-report lane -->\nThe form's report"],
 ]) {
   if (!mine()) continue
-  const [blood, node] = ['blood', 'node'].map((runtime) => {
+  const [blood] = ['blood'].map((runtime) => {
     const lane = world(mode, `${name}-${runtime}`)
     if (open) writeFileSync(join(lane.root, 'pr.json'), JSON.stringify([{ number: 1, url: 'https://github.com/o/r/pull/1', state: 'OPEN', headRefName: 'lane', baseRefName: 'trunk', isCrossRepository: false, ...open }]))
     if (comment) writeFileSync(join(lane.root, 'comment'), comment)
     const changes = { tier, suiteGate: 'ci', ciTimeoutMs: 30000 }
-    const ran = runtime === 'blood' ? lane.lean(changes) : lane.node(changes)
+    const ran = lane.lean(changes)
     const rows = lane.rows(), context = `${name} ${runtime}: ${ran.stderr}\n${ran.stdout}\n${JSON.stringify(rows.filter((row) => ['check', 'verdict'].includes(row.event)))}`
     assert.equal(rows.findLast((row) => row.event === 'verdict').status, 'done', context)
     const recorded = rows.find((row) => row.event === 'pr')
@@ -2858,7 +2818,7 @@ for (const [name, mode, tier, open, comment] of [
       recorded: [Boolean(recorded.prForm), recorded.owned ?? null, recorded.formShown ?? null, recorded.legacyTitle ?? null],
     }
   })
-  assert.deepEqual(blood, node, name)
+  same(`ci ${name}`, blood, name)
   // What Node's own scenarios of these three expect: the publication's write, then the repair's.
   if (name === 'templated-ci-dropped') assert.deepEqual([blood.writes.at(-1).slice(1), blood.comments > 0], [['feat(greet): greet by hand', true, false, true], true], name)
   if (name === 'templated-ci-hand') assert.deepEqual([blood.writes.map(([verb, title, stamped]) => [verb, title, stamped]), blood.comments, blood.recorded], [[['edit', null, false], ['edit', null, false]], 0, [false, null, null, null]], name)
@@ -2925,7 +2885,7 @@ if (mine()) {
   assert.equal(lane.git(lane.work, 'worktree', 'list').split('\n').length, 1, got.context)
 }
 
-// The proof step. Where an attempt ran, Node's `proveTests` over the same worktree reads the same rows;
+// The proof step. Where an attempt ran, its rows are those Node's `proveTests` recorded for the same worktree;
 // the `check` rows carry the status and reason Node's loop journals over them.
 const outcome = (got) => ({ status: got.status, reason: got.reason ?? null, rows: got.rows.map((row) => [row.file, row.title, row.base.state, row.base.reason ?? null, row.build.state, row.build.reason ?? null, row.proven, row.reason ?? null]) })
 const entry = (more) => ({ project: { proof: [{ match: '*.test.mjs', run: 'node check.cjs {report}', ...more }] } })
@@ -2970,13 +2930,13 @@ for (const [mode, reason, turns, checks, changes] of [
     assert.deepEqual(rows.at(-2).observation, checked[1].result, context())
     assert.match(shown, /Test: .*greets/, context())
   } else if (checks.length) {
-    const node = await proveTests({ cwd: lane.work, base: lane.git(lane.work, 'rev-parse', 'trunk'), tests: [{ file: 'a.test.mjs', title: 'greets' }], lane: 'lane', ...changes, ...changes?.project })
+    const node = SAID(`proof ${mode}`)
     // Node proves the last build's names.
     const last = mode === 'proof-renamed' ? checked.at(-1) : checked[0]
-    assert.deepEqual(outcome(last.result).rows, outcome(node).rows, context())
-    assert.equal(checked[0].result.setupReason, node.setupReason, context())
-    // Which rows never ran the old source. Node writes `oldSource` only with a cache (`proof.mjs:983`).
-    assert.deepEqual(last.result.rows.map((row) => row.oldSource === 'not-run'), node.rows.map((row) => row.base.reason === 'not-run'), context())
+    assert.deepEqual(JSON.parse(JSON.stringify(outcome(last.result).rows)), node.rows, context())
+    assert.equal(checked[0].result.setupReason ?? null, node.setupReason ?? null, context())
+    // Which rows never ran the old source.
+    assert.deepEqual(last.result.rows.map((row) => row.oldSource === 'not-run'), node.notRun, context())
   }
   const said = { proof: 'red on the old source', 'proof-reuse': 'red on the old source (result reused from an earlier proof in this run)', 'proof-replan': 'red on the old source', 'proof-moved-base': 'red on the old source', 'proof-late-base': 'red on the old source', 'proof-renamed': 'red on the old source', 'proof-absent': 'test file absent on the old source (base-test-absent)' }[mode]
   if (said) {
@@ -3087,7 +3047,7 @@ if (mine()) {
 if (mine()) {
   const lane = world('proof-absent', 'pause-prepared')
   const changes = entry({ newTestFile: true, build: 'true' })
-  const ran = await pausedRun(lane, BLOOD, 'builder', NODE_PAUSE, changes)
+  const ran = await pausedRun(lane, BLOOD, 'builder', BLOOD_PAUSE, changes)
   assert.equal(verdictOf(lane)?.reason, 'paused', `${ran.out}\n${JSON.stringify(lane.rows().slice(-6))}`)
   assert.equal(lane.git(lane.work, 'worktree', 'list').split('\n').length, 1, ran.out)
   const resumed = await launch(lane, BLOOD, { ...changes, ...resume(lane, 'go on') }).ended
@@ -3166,7 +3126,7 @@ if (mine()) {
 if (mine()) {
   const lane = isolated('beside-queued')
   const script = 'touch "$1/held"; i=0; while [ ! -e "$1/release" ] && [ $i -lt 900 ]; do sleep 0.1; i=$((i+1)); done'
-  const holder = spawn(process.execPath, ['--input-type=module', '-e', NODE_SUITE, join(lane.task, 'node.json'), 'sh', '-c', script, 'sh', lane.task], { cwd: lane.work, env: { ...lane.env, HOME: lane.root }, stdio: 'ignore' })
+  const holder = spawn(process.execPath, ['--input-type=module', '-e', SUITE_HOLDER, join(lane.task, 'node.json'), 'sh', '-c', script, 'sh', lane.task], { cwd: lane.work, env: { ...lane.env, HOME: lane.root }, stdio: 'ignore' })
   const released = new Promise((done) => holder.on('exit', done))
   await until(() => existsSync(join(lane.task, 'held')), 'the lock was never held')
   const context = await cleanStop(lane, (task) => existsSync(join(task, 'journal.jsonl')) && passed(task), { ...suite('beside-hang'), suiteLock: true })
@@ -3334,7 +3294,7 @@ if (causes()) {
   const notes = join(lane.root, 'guidance.md')
   writeFileSync(notes, 'greet the reader by name\n')
   writeFileSync(join(lane.task, 'lean.json'), JSON.stringify({ ...lane.spec, roster, ...suite('green') }))
-  const spec = nodeVerb(lane, ['lane', '--return', notes])
+  const spec = finishVerb(lane, ['lane', '--return', notes])
   mkdirSync(join(lane.task, 'finish-report.json'))
   const got = ran(lane, spec)
   assert.match(verdictOf(lane).observation.detail, /\/finish-report\.json: Is a directory$/, got.context)
@@ -3349,7 +3309,7 @@ if (causes()) {
   const notes = join(lane.root, 'guidance.md')
   writeFileSync(notes, 'greet the reader by name\n')
   writeFileSync(join(lane.task, 'lean.json'), JSON.stringify({ ...lane.spec, ...suite('green') }))
-  const spec = nodeVerb(lane, ['lane', '--return', notes])
+  const spec = finishVerb(lane, ['lane', '--return', notes])
   writeFileSync(join(lane.task, 'lean/planner/lane.planner.2.jsonl'), '')
   const got = ran(lane, spec)
   assert.ok(got.rows.slice(stopped).some((row) => row.event === 'stage-start' && row.stage === 'plan'), got.context)

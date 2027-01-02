@@ -180,9 +180,9 @@ test "seat prompts and returns match Node byte for byte" {
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
         let node = std.sys.command("node")
-        std.sys.arg(mut node, "testdata/seat-oracle.mjs")
+        std.sys.arg(mut node, "testdata/seat-inputs.mjs")
         std.sys.arg(mut node, std.test.TempDir.path(dir).clone())
-        let path = "${std.test.TempDir.path(dir)}/oracle.json"
+        let path = "${std.test.TempDir.path(dir)}/inputs.json"
         let ran = std.sys.Process.run_status(node)?
         if ran.stderr != "" { std.sys.Stdio.eprintln(ran.stderr) }
         assert ran.status is .Code

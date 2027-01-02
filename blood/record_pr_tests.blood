@@ -48,20 +48,6 @@ fails { std.Malformed } {
     (code, std.sys.Stdio.CaptureControl.stdout_text()?, std.sys.Stdio.CaptureControl.stderr_text()?)
 }
 
-fn node_command(home: str, args: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
-    let cmd = std.sys.command("node")
-    for arg in args {
-        std.sys.arg(mut cmd, arg.clone())
-    }
-    let env: Vec<str> = ["HOME=$home"].to_vec()
-    for (key, value) in std.sys.Env.vars() {
-        // `CREW_HOME` would run the Node verbs of another checkout.
-        if key != "CREW_HOME" && key != "HOME" { env.push("$key=$value") }
-    }
-    cmd.env = .Some(env)
-    cmd
-}
-
 fn leading_digits(s: str) -> u64 {
     let at: u64 = 0
     while at < s.len() && std.text.is_ascii_digit(s.byte(at)) {
@@ -223,17 +209,16 @@ test "crew record-pr matches Node output and journal bytes" {
             let name = cases[i].name.clone()
             let url = cases[i].url.clone()
             let task = arrange(home, cases[i])?
-            let node = std.sys.Process.run_status(node_command(home, ["../bin/crew.mjs", "record-pr", name.clone(), "--pr", url.clone()].to_vec()))?
-            let want = left(task)?
+            let node = crew.recorded.cli("record-pr/case ${name}", home)?
+            let want = crew.recorded.value("cli", "record-pr/left ${name}")?
             let _ = arrange(home, cases[i])?
             let got = blood(name, url)?
-            assert node.status is .Code
-            if node.status is .Code { code: status } { assert got.0 == status }
+            assert got.0.to_i64() == node.code
             assert got.1 == node.stdout
             assert got.2 == node.stderr
             let after = left(task)?
-            assert after.0 == want.0
-            assert after.1 == want.1
+            assert after.0.replace(home, "<home>") == crew.recorded.text(want, "journal")
+            assert after.1 == crew.recorded.text(want, "files")
         }
         // Refusals that need a changed layout: each leaves the outside file as it was.
         std.sys.write_text("$home/outside.jsonl", stopped_text())?
@@ -245,21 +230,16 @@ test "crew record-pr matches Node output and journal bytes" {
             std.sys.arg(mut shell, "$home")
             std.sys.arg(mut shell, "$task")
             let _ = std.sys.Process.run_status(shell)?
-            let node = std.sys.Process.run_status(node_command(home, ["../bin/crew.mjs", "record-pr", lane.clone(), "--pr", URL1].to_vec()))?
+            let node = crew.recorded.cli("record-pr/refusal ${lane}", home)?
             let got = blood(lane.clone(), URL1)?
             assert got.0 == 1
             assert got.2 == node.stderr
         }
         for args in [["Bad_Lane", "--pr", URL1].to_vec(), ["missing", "--pr", URL1].to_vec(), ["a"].to_vec(), ["a", "--pr"].to_vec(), ["a", "--pr", URL1, "x"].to_vec(), ["a", "--bogus", URL1].to_vec(), ["-x", "--pr", URL1].to_vec()] {
-            let argv: Vec<str> = ["../bin/crew.mjs", "record-pr"].to_vec()
-            for arg in args {
-                argv.push(arg.clone())
-            }
-            let node = std.sys.Process.run_status(node_command(home, argv))?
+            let node = crew.recorded.cli("record-pr/args ${args.len()} ${std.text.join(args, " ")}", home)?
             std.sys.Stdio.CaptureControl.clear_stderr()
             let code = run(args.clone())
-            assert node.status is .Code
-            if node.status is .Code { code: status } { assert code == status }
+            assert code.to_i64() == node.code
             assert std.sys.Stdio.CaptureControl.stderr_text()? == node.stderr
         }
     }
@@ -569,8 +549,8 @@ test "a stop claimed by a returning finish is refused after a rebase conflict" {
 
 /// `WriteIo` over the real file system that fails or interferes as the files in `dir` say:
 /// `fail-append` names the append that fails, `change` is added to the journal on the second read,
-/// `node-during-append` names a lane Node tries while Blood holds its claim, and `passwd` is the
-/// password database's home.
+/// `claim-at` names a claim file whose text an append keeps in `claim-then`, and `passwd` is the password
+/// database's home.
 layer WriteIo.Scripted(move dir: str): crew.run_died.WriteIo needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     fn now_ms() -> i64 {
         1798556400000
@@ -586,7 +566,9 @@ layer WriteIo.Scripted(move dir: str): crew.run_died.WriteIo needs { std.sys.Fs,
 
     fn append(path: str, text: str, create: bool) -> Option<str> {
         if crew.record_pr.told("$dir/fail-append") == .Some(crew.record_pr.counted("$dir/appends")) { return .Some("EIO") }
-        crew.record_pr.node_tries(dir)
+        if crew.record_pr.told("$dir/claim-at") is .Some(claim) {
+            let _ = try std.sys.write_text("$dir/claim-then", crew.record_pr.told(claim) ?? "")
+        }
         try {
             std.sys.write_text(path, "${crew.lane_core.read_lossy(path)?}$text")?
             .None
@@ -614,16 +596,6 @@ fn counted(path: str) -> str needs { std.sys.Fs } {
     let n = "${number(told(path) ?? "0") + 1}"
     let _ = try std.sys.write_text(path, n)
     n
-}
-
-fn node_tries(dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    let .Some(lane) = crew.record_pr.told("$dir/node-during-append") else { return }
-    let _ = try node_says(dir, lane)
-}
-
-fn node_says(dir: str, lane: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    let out = std.sys.Process.run_status(node_command(dir, ["../bin/crew.mjs", "record-pr", lane.clone(), "--pr", URL1].to_vec()))?
-    std.sys.write_text("$dir/node-said", out.stderr)?
 }
 
 test "a change or a failure under the claim keeps only the death row, and a retry does not repeat it" {
@@ -658,25 +630,23 @@ test "a change or a failure under the claim keeps only the death row, and a retr
     }
 }
 
-test "Node and Blood respect each other's claim" {
+test "Blood respects a live claim in Node's words, and takes it once its holder is gone" {
     let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let home = std.test.TempDir.path(dir).clone()
     let env = provide { std.sys.SystemEnv } { std.sys.EnvMap.set(std.sys.Env.snapshot(), "HOME", home)? }
     provide { std.sys.ProcSys, std.sys.Signals.Test, std.os.Libc, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live, WriteIo.Scripted(home.clone()) } {
-        // Node tries while Blood holds the claim at its append.
+        // Blood's own claim is on disk during its append and names this live process, so another writer is refused.
         let held = put(home, "blood-holds", stopped_text())?
-        std.sys.write_text("$home/node-during-append", "blood-holds")?
+        std.sys.write_text("$home/claim-at", "$held/finish-1.claim")?
         assert blood("blood-holds", URL1)?.0 == 0
-        std.sys.Fs.remove("$home/node-during-append")?
-        assert text_of("$home/node-said")?.contains("not stopped")
-        assert text_of("$held/journal.jsonl")?.split("\"event\":\"pr\"").len() == 2
-        assert crew.lane_core.sorted_names(held)?.len() == 2
-
-        // Blood tries while a live Node process holds the claim, and again once it is gone.
+        assert text_of("$home/claim-then")?.starts_with("${std.sys.Process.pid()} ")
+        std.sys.Fs.remove("$home/claim-at")?
         let task = put(home, "node-holds", stopped_text())?
-        let script = "import { claimStopFile } from '../crew/run-died.mjs'; import * as fs from 'node:fs'; import { probeAlive } from '../crew/run-pid.mjs'; claimStopFile({ ...fs, alive: probeAlive }, process.argv[1], 1, () => new Error('held'), (e) => e); console.log('claimed'); setInterval(() => {}, 1000)"
-        let cmd = node_command(home, ["--input-type=module", "-e", script, task.clone()].to_vec())
+        // A claim as Node writes one, `<pid> <ms> linux=<boot>:<start ticks>`, naming this live child.
+        let script = r#"t=; [ -r /proc/$$/stat ] && t=" linux=$(cat /proc/sys/kernel/random/boot_id):$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)"; printf '%s %s%s\n' $$ "$(date +%s)000" "$t" > "$0/finish-1.claim"; echo claimed; exec sleep 60"#
+        let cmd = std.sys.command("sh")
+        for arg in ["-c", script, task.clone()] { std.sys.arg(mut cmd, arg) }
         let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
         defer std.sys.IoChild.abort(move child)
         let line = std.bytes.Bytes.new()

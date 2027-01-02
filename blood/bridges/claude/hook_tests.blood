@@ -265,31 +265,31 @@ layer std.sys.Stdio.Unwritable: std.sys.Stdio needs { std.sys.Stdio } {
 }
 
 /// What `crew hook session-start` wrote for `input`, having exited 0 with an empty stderr, and the
-/// same bytes `hooks/crew-gates.mjs session-start` writes for it in the same environment.
+/// bytes recorded from `hooks/crew-gates.mjs session-start` for the same turn.
 fn session(root: str, input: str) -> str
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc }
 fails { std.sys.IoError, std.Malformed } {
-    std.sys.write_text("$root/stdin", input)?
-    let node = std.sys.command("sh")
-    for arg in ["-c", "exec node ../hooks/crew-gates.mjs session-start < \"$0\"", "$root/stdin"] { std.sys.arg(mut node, arg) }
-    node.env = .Some(vars())
-    let expected = std.sys.Process.run_status(node)?
-    assert expected.status == .Code { code: 0 }
-    assert expected.stderr == ""
+    let turns = "$root/turns"
+    let taken = "${std.sys.Fs.read_text(turns)?}\n"
+    std.sys.write_text(turns, taken)?
+    let parts = taken.split("\n")
+    let key = "${parts[0]} ${parts.len() - 1}"
+    let expected = crew.recorded.text(crew.recorded.value("session-start", key)?, "stdout").replace("<root>", root)
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.CaptureControl.feed_text(input)
         assert run("session-start") == 0
         assert std.sys.Stdio.CaptureControl.stderr_text()? == ""
         let said = std.sys.Stdio.CaptureControl.stdout_text()?
-        assert said == expected.stdout
+        assert said == expected
         said
     }
 }
 
-test "SessionStart matches Node and never blocks" {
+test "SessionStart writes what the Node hook was recorded to write, and never blocks" {
     let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let root = std.test.TempDir.path(dir).clone()
+    provide { std.sys.SystemFs } { std.sys.write_text("$root/turns", "session start")? }
     let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "/usr/bin:/bin" }
     // Only these two, so no `CREW_ROLE` of the running seat reaches the hook.
     let pairs: Vec<(str, str)> = [("HOME", "$root/home"), ("PATH", path)]

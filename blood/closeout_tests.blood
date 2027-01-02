@@ -1,7 +1,7 @@
 namespace crew.closeout
 
-/// Runs one case of `testdata/closeout-world.mjs`, numbered as in `crew/closeout.test.mjs`: Node and
-/// Blood on equal synthetic lanes.
+/// Runs one case of `testdata/closeout-world.mjs`, numbered as in `crew/closeout.test.mjs`: Blood on
+/// synthetic lanes, compared with Node's recorded answers.
 fn same(number: str) needs { std.sys.Host } fails { std.sys.IoError } {
     let dir = std.test.TempDir.new()?
     defer std.test.TempDir.close(move dir) ?? ()

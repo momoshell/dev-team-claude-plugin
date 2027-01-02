@@ -1,6 +1,7 @@
-// Runs Node's and Blood's `crew start` on the same briefs in equal scratch checkouts with a local
-// remote, a stand-in `gh` and a stand-in launched program, and compares exit code, output and every
-// file written. Only times, PIDs and the world's folder name are normalised.
+// Runs Blood's `crew start` on briefs in scratch checkouts with a local remote, a stand-in `gh` and a
+// stand-in launched program, and compares exit code, output and every file written with what Node's
+// `crew start` did on the same input (recorded/start.json). Only times, PIDs and the world's folder
+// name are normalised.
 //
 //   node testdata/start-world.mjs <built crew> <empty scratch folder>
 import assert from 'node:assert/strict'
@@ -8,14 +9,14 @@ import { spawn, spawnSync } from 'node:child_process'
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { admitLane } from '../../crew/active-lanes.mjs'
-import { projectHash } from '../../crew/onboard.mjs'
+import { recorded } from './recorded-results.mjs'
 import { auditScratch, exitOnStop, signalOwned, tidy } from './world-processes.mjs'
 
 const binary = resolve(process.argv[2])
 const scratch = realpathSync(process.argv[3])
 const repo = fileURLToPath(new URL('../../', import.meta.url))
 const pids = []
+const want = recorded('start')
 process.on('exit', () => auditScratch(scratch))
 exitOnStop()
 
@@ -39,7 +40,11 @@ const ISSUES = {
 
 function world(root, { project = {}, issues = ISSUES, record = true } = {}) {
   const w = { root, home: join(root, 'home'), checkout: join(root, 'checkout'), crewHome: join(root, 'crewhome') }
-  for (const part of ['crew', 'bin']) cpSync(join(repo, part), join(w.crewHome, part), { recursive: true })
+  // The data a start reads; none of the Node crew's code. The seat definitions are the fixed copies the
+  // recording was made with.
+  cpSync(join(repo, 'crew'), join(w.crewHome, 'crew'), { recursive: true, filter: (from) => !/\.(mjs|ts)$/.test(from) && from !== join(repo, 'crew/agents') })
+  cpSync(join(repo, 'blood/testdata/agents'), join(w.crewHome, 'crew/agents'), { recursive: true })
+  put(join(w.crewHome, 'bin/crew.mjs'), '') // start only requires the launcher to be there
   put(join(w.crewHome, 'crew/lean.mjs'), `import { readFileSync, writeFileSync } from 'node:fs'
 const spec = JSON.parse(readFileSync(process.argv[2], 'utf8'))
 writeFileSync(spec.taskDir + '/launched.json', JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd() }))
@@ -80,13 +85,14 @@ else { console.error('no such issue'); process.exit(1) }
   mkdirSync(join(w.home, '.crew'), { recursive: true })
   if (record) {
     const value = { suite: 'npm test', proof: [], ...project }
-    put(join(w.home, '.crew/projects/github.com/o/r/project.json'), JSON.stringify({ ...value, onboarded: { hash: projectHash(value) } }))
+    put(join(w.home, '.crew/projects/github.com/o/r/project.json'), JSON.stringify({ ...value, onboarded: { hash: want(`project ${JSON.stringify(value)}`) } }))
   }
   return w
 }
 
 const normalise = (w, text) => text
   .replaceAll(w.root, 'W')
+  .replaceAll(process.execPath, 'NODEBIN')
   .replace(/\b1[6-9]\d{11}\b/g, 'TIME')
   .replace(/pid=\d+/g, 'pid=PID')
   .replace(/"pid":\d+/g, '"pid":PID')
@@ -110,9 +116,7 @@ function written(w) {
   return out
 }
 
-const command = (w, runtime, args) => runtime === 'node'
-  ? [process.execPath, [join(w.crewHome, 'bin/crew.mjs'), 'start', ...args]]
-  : [binary, ['start', ...args]]
+const command = (args) => [binary, ['start', ...args]]
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
 
@@ -125,8 +129,8 @@ async function launched(w, stdout) {
   for (let i = 0; i < 400 && !readFileSync(log, 'utf8').includes('fake loop'); i++) await sleep(25)
 }
 
-async function start(w, runtime, args) {
-  const child = spawn(...command(w, runtime, args), { cwd: w.checkout, env: w.env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000 })
+async function start(w, args) {
+  const child = spawn(...command(args), { cwd: w.checkout, env: w.env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000 })
   const out = { stdout: '', stderr: '' }
   for (const name of ['stdout', 'stderr']) child[name].setEncoding('utf8').on('data', (chunk) => { out[name] += chunk })
   const status = await new Promise((done, fail) => child.on('error', fail).on('close', done))
@@ -139,20 +143,19 @@ const cases = []
 const same = (...args) => cases.push(args)
 
 async function compare(at, name, options, steps, prepare = () => {}) {
-  const [node, blood] = ['node', 'blood'].map((runtime) => {
-    const w = world(join(scratch, `${at}`, runtime[0]), options)
-    put(join(w.root, 'b1.md'), options.brief ?? BRIEF)
-    put(join(w.root, 'b2.md'), options.brief ?? BRIEF)
-    prepare(w)
-    return w
-  })
-  for (const [args, status, pattern] of steps) {
-    const run = (w, runtime) => start(w, runtime, args.map((a) => a.replace('W/', `${w.root}/`)))
-    const [want, got] = await Promise.all([run(node, 'node'), run(blood, 'blood')])
-    assert.equal(want.status, status, `${name}: node: ${want.stderr}`)
-    assert.match(want.stdout + want.stderr, pattern, name)
-    assert.deepEqual(got, want, name)
-    assert.deepEqual(written(blood), written(node), `${name}: files`)
+  const w = world(join(scratch, `${at}`, 'b'), options)
+  put(join(w.root, 'b1.md'), options.brief ?? BRIEF)
+  put(join(w.root, 'b2.md'), options.brief ?? BRIEF)
+  prepare(w)
+  const node = want(name)
+  assert.equal(node.length, steps.length, `${name}: recorded steps`)
+  for (const [i, [args, status, pattern]] of steps.entries()) {
+    const got = await start(w, args.map((a) => a.replace('W/', `${w.root}/`)))
+    const { files, ...answer } = node[i]
+    assert.equal(got.status, status, `${name}: ${got.stderr}`)
+    assert.match(got.stdout + got.stderr, pattern, name)
+    assert.deepEqual(got, answer, name)
+    assert.deepEqual(written(w), files, `${name}: files`)
   }
 }
 
@@ -225,47 +228,53 @@ try {
   const failed = drained.flatMap((one) => one.status === 'rejected' ? [one.reason] : [])
   if (failed.length) throw new AggregateError(failed, 'start comparisons failed')
 
-  // A lane Node started holds the only slot against Blood, and the other way round.
-  for (const [first, second] of [['node', 'blood'], ['blood', 'node']]) {
-    const w = world(join(scratch, `mixed-${first}`), { project: { maxActiveLanes: 1 } })
-    for (const lane of ['b1', 'b2']) put(join(w.root, `${lane}.md`), BRIEF)
-    assert.equal((await start(w, first, [join(w.root, 'b1.md')])).status, 0)
-    assert.match((await start(w, second, [join(w.root, 'b2.md')])).stderr, /max-active-lanes/, `${first} then ${second}`)
-  }
+  // A started lane holds the only slot against the next start.
+  const held = world(join(scratch, 'held'), { project: { maxActiveLanes: 1 } })
+  for (const lane of ['b1', 'b2']) put(join(held.root, `${lane}.md`), BRIEF)
+  assert.equal((await start(held, [join(held.root, 'b1.md')])).status, 0)
+  assert.match((await start(held, [join(held.root, 'b2.md')])).stderr, /max-active-lanes/)
 
   // Two starts at the same moment and one slot: the count and the reservation are one step.
-  for (const [i, pair] of [['blood', 'blood'], ['node', 'blood'], ['blood', 'blood']].entries()) {
+  for (let i = 0; i < 3; i++) {
     const w = world(join(scratch, `race-${i}`), { project: { maxActiveLanes: 1 } })
     for (const lane of ['b1', 'b2']) put(join(w.root, `${lane}.md`), BRIEF)
-    const both = await Promise.all(pair.map((runtime, n) => start(w, runtime, [join(w.root, `b${n + 1}.md`)])))
-    assert.deepEqual(both.map((r) => r.status).sort(), [0, 1], `race ${pair}: ${both.map((r) => r.stderr)}`)
-    assert.match(both.find((r) => r.status === 1).stderr, /max-active-lanes/, `race ${pair}`)
+    const both = await Promise.all([1, 2].map((n) => start(w, [join(w.root, `b${n}.md`)])))
+    assert.deepEqual(both.map((r) => r.status).sort(), [0, 1], `race ${i}: ${both.map((r) => r.stderr)}`)
+    assert.match(both.find((r) => r.status === 1).stderr, /max-active-lanes/, `race ${i}`)
   }
 
-  // The admission lock is Node's own: while it is held here, Blood waits and reserves nothing.
+  // While one start is held inside the admission lock, a second waits and reserves nothing.
   const w = world(join(scratch, 'lock'), { project: { maxActiveLanes: 1 } })
-  put(join(w.root, 'b1.md'), BRIEF)
-  const release = await admitLane({ crewRoot: join(w.home, '.crew'), commonDir: join(w.checkout, '.git'), limit: 1 }, {}, (_, message) => new Error(message))
-  const child = spawn(...command(w, 'blood', [join(w.root, 'b1.md')]), { cwd: w.checkout, env: w.env })
-  let stdout = '', stderr = ''
-  child.stdout.on('data', (chunk) => { stdout += chunk })
-  child.stderr.on('data', (chunk) => { stderr += chunk })
-  const closed = new Promise((done) => child.on('close', done))
+  for (const lane of ['b1', 'b2']) put(join(w.root, `${lane}.md`), BRIEF)
+  const inside = join(w.root, 'inside'), release = join(w.root, 'release')
+  put(join(w.root, 'stubs/git'), `#!/bin/sh
+case "$*" in
+  *"remote get-url origin"*) echo https://github.com/o/r.git ;;
+  *symbolic-ref*) if [ -n "$HOLD" ]; then : > "${inside}"; while [ ! -e "${release}" ]; do sleep 0.05; done; fi; exec /usr/bin/git "$@" ;;
+  *) exec /usr/bin/git "$@" ;;
+esac
+`)
+  const first = start({ ...w, env: { ...w.env, HOLD: '1' } }, [join(w.root, 'b1.md')])
+  let second
   try {
+    for (let i = 0; i < 400 && !existsSync(inside); i++) await sleep(25)
+    assert.ok(existsSync(inside), 'the first start never took the lock')
+    let done = false
+    second = start(w, [join(w.root, 'b2.md')]).finally(() => { done = true })
     await sleep(1500)
-    assert.equal(child.exitCode, null, stderr)
-    assert.equal(existsSync(join(w.home, '.crew/dt-b1')), false, 'reserved without the lock')
+    assert.equal(done, false, 'the second start did not wait')
+    assert.equal(existsSync(join(w.home, '.crew/dt-b2')), false, 'reserved without the lock')
   } finally {
-    release()
+    put(release, '')
   }
-  assert.equal(await closed, 0, stderr)
-  await launched(w, stdout)
+  assert.equal((await first).status, 0)
+  assert.match((await second).stderr, /max-active-lanes/)
 
   // With the flag the lane launched is this executable's own `lean`, not Node's loop.
   const flagged = world(join(scratch, 'flagged'))
   flagged.env = { ...flagged.env, CREW_BLOOD_LOOP: '1' }
   put(join(flagged.root, 'b1.md'), BRIEF)
-  const started = spawnSync(...command(flagged, 'blood', [join(flagged.root, 'b1.md')]), { cwd: flagged.checkout, env: flagged.env, encoding: 'utf8', timeout: 60_000 })
+  const started = spawnSync(...command([join(flagged.root, 'b1.md')]), { cwd: flagged.checkout, env: flagged.env, encoding: 'utf8', timeout: 60_000 })
   assert.equal(started.status, 0, started.stderr)
   const lane = /crew start: lane=(\S+) /.exec(started.stdout)[1]
   pids.push(Number(readFileSync(join(flagged.home, '.crew', `dt-${lane}`, lane, 'task', 'run.pid'), 'utf8').split(' ')[0]))

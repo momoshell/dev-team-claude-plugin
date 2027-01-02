@@ -1,30 +1,19 @@
-// The Node side of seat_prompt_tests.blood: generates the requests and returns, runs Node's own
-// functions on them and prints both as one JSON object. Argument: a scratch directory.
+// The inputs of seat_prompt_tests.blood, each with the answer Node gave to it, recorded by position in
+// recorded/seat-prompt.json. Prints both as one JSON object. Argument: a scratch directory.
+import assert from 'node:assert/strict'
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
-import * as protocols from '../../crew/protocols.mjs'
-import { openMemory, renderSection } from '../../crew/memory.mjs'
-import { loadGuidelines } from '../../skills/review-procedure/scripts/load-guidelines.mjs'
 
+const recorded = JSON.parse(readFileSync(new URL('./recorded/seat-prompt.json', import.meta.url), 'utf8'))
+// The scratch folder's name when the answers were recorded. Answers and memory budgets depend on it.
+const RECORDED = '/tmp/w'
 const scratch = process.argv[2]
 const put = (path, text) => { mkdirSync(join(path, '..'), { recursive: true }); writeFileSync(path, text) }
-
-// repairPromptFor is private and the wait text is inline in runLean: both run from lean.mjs's own source.
-const leanUrl = new URL('../../crew/lean.mjs', import.meta.url)
-const lean = readFileSync(leanUrl, 'utf8')
-const copy = join(scratch, 'lean-copy.mjs')
-writeFileSync(copy, `${lean.replace(/from '(\.[^']*)'/g, (_, path) => `from '${new URL(path, leanUrl).href}'`)}\nexport { repairPromptFor }\n`)
-const { promptFor, repairPromptFor } = await import(pathToFileURL(copy).href)
-const from = lean.indexOf('    let prompt = request.rerun && previous')
-const to = lean.indexOf('    if (request.rerun) prompts.delete(baseStem)')
-if (from < 0 || to < from) throw new Error('runLean changed: the prompt lines were not found')
-const attempt = new Function('request', 'spec', 'previous', 'definition', 'DEFAULT_WAIT_S', 'repairPromptFor', 'promptFor', 'source', 'charters', 'sectionText', `${lean.slice(from, to)}return prompt`)
 
 const repo = join(scratch, 'repo')
 put(join(repo, 'package.json'), '{}')
 put(join(repo, 'crew/guidelines/review-do-not-flag.md'), 'repo list: é 漢 🎉\n\n  \u00a0\n')
-const guidelines = loadGuidelines(repo).text
+const { guidelines } = recorded
 
 const prompts = []
 const BRIEF = '# Task\n\nbody\n## Referenced issues\r\nissue text\n### nested\nmore\n## Context\n- `a`\n'
@@ -34,11 +23,10 @@ const basic = (role, extra = {}) => ({ role, id: `lane.${role}.1`, returnPath: '
 const specOf = (extra = {}) => ({ taskDir: '/t', cwd: repo, tier: 'build', shape: 'standard', ...extra })
 function row(request, spec = specOf(), { section = '', agent = 'pi', wait_s, previous, charters = [], source = '/defs/agents/x.md' } = {}) {
   const definition = { agent, body: 'You are $x.\n', ...(wait_s === undefined ? {} : { wait_s }) }
-  const node = attempt(request, spec, previous, definition, 2400, repairPromptFor, (input) => promptFor({ ...input, body: definition.body }), source, charters, section)
-  prompts.push({ request, spec, source, charters, body: definition.body, section, guidelines, agent, wait_s: wait_s ?? null, prior: previous ?? null, node })
+  prompts.push({ request, spec, source, charters, body: definition.body, section, guidelines, agent, wait_s: wait_s ?? null, prior: previous ?? null })
 }
 
-const roles = protocols.AGENT_ROLES
+const roles = ["lead","planner","builder","reviewer","tech-lead"]
 const continuity = (scope, previousBase = 'B0') => ({ scope, reason: 'no-record', previous: { base: previousBase, tree: 'T0' }, current: { base: 'B1', tree: 'T1' }, baseCommits: ['c1', 'c2'], paths: [{ path: 'a.mjs', hunks: [[1, 2, 3, 4]] }, { path: 'z.mjs', hunks: [] }] })
 for (const role of roles) {
   for (const tier of ['mechanical', 'build', 'judge']) {
@@ -86,8 +74,7 @@ const VALUES = [null, true, 0, -1, 1.5, 72, '', ' ', '\u00a0\u3000', 'x', LONG, 
 const VALUES_RAW = ['1e400', '-1e400', '-0', '1E3', '9007199254740993', '"\\ud800"', '"\\ufdd0fdd0"', '"a\\u0000b"', '"fix: a\\u2028b"', `"fix: ${'🎉'.repeat(33)}x"`, `"fix: ${'🎉'.repeat(34)}"`, '{"10":1,"2":2,"b":3,"2":4,"__proto__":5}', `${'['.repeat(200)}${']'.repeat(200)}`]
 const MARK = '"@@raw@@"'
 function judge(role, raw, options = {}) {
-  const node = JSON.stringify(protocols.validateEnvelope(role, JSON.parse(raw), options))
-  envelopes.push({ role, raw, archived: options.archived ?? false, prior: options.prior ?? [], outwardReview: options.outwardReview ?? false, outwardIds: options.outwardIds ?? null, node })
+  envelopes.push({ role, raw, archived: options.archived ?? false, prior: options.prior ?? [], outwardReview: options.outwardReview ?? false, outwardIds: options.outwardIds ?? null })
 }
 // Every place in a value, as a path.
 function* places(value, path = []) {
@@ -167,7 +154,7 @@ const checks = [
 ]
 const whole = { items: [item, { ...item, kind: 'docs' }], reason: null, docsIds: ['outward-doc-1'], checks: [checks[0]] }
 const seeds = [whole, { items: null, reason: 'turn-failed', docsIds: [] }, { items: [item], reason: null, docsIds: [], dropped: { count: 1, reasons: ['kind is not supported'] } }, { items: [item], reason: null, docsIds: [], checksUnreadable: true }, ...checks.map((check) => ({ items: [item], reason: null, docsIds: [], checks: [check] })), { items: [item, item], reason: null, docsIds: [], checks: [checks[0], checks[0]] }, { items: Array(6).fill(item), reason: null, docsIds: [], checks: Array.from({ length: 6 }, (_, i) => ({ ...checks[0], turnId: `l.reviewer.${i + 1}` })) }, { items: [item, item], reason: null, docsIds: [], checks: [checks[7], checks[3]] }, { items: [item, { ...item, kind: 'docs' }, { ...item, kind: 'docs' }], reason: null, docsIds: ['outward-doc-1', 'outward-doc-1'] }]
-const report = (raw) => reports.push({ raw, node: protocols.validOutwardReport(JSON.parse(raw)) })
+const report = (raw) => reports.push({ raw })
 for (const seed of seeds) {
   report(JSON.stringify(seed))
   for (const path of places(seed)) {
@@ -186,19 +173,17 @@ report(checked({ verdict: 'unverified', reason: 'setup-failed', detail: `@@${'x'
 for (const seed of [DETAILS.reviewer.quality[0], { id: 'Q', class: 'shape', location: 'l', summary: 's', better: 'b' }]) {
   for (const key of [...Object.keys(seed), 'existing', 'extra']) for (const value of [undefined, null, 1, '', ' ', 'shape', 'reuse', 'x', 'a:1', 'a:0']) {
     const raw = JSON.stringify({ ...seed, [key]: value })
-    qualities.push({ raw, node: protocols.validQualityItem(JSON.parse(raw)) })
+    qualities.push({ raw })
   }
 }
 
 const sections = []
 const bodies = ['', '## A\nx\n## B\ny', '# A\n## A\nfirst\n## A\nsecond\n', '```\n## A\n```\n## A\r\nb\r\n~~~~\n## B\n~~~\n~~~~\n## B\nlast', '   ## A  \n### deeper\n\n', '    ## A\n#A\n## A']
-for (const body of bodies) for (const heading of ['## A', '## B', '# A', '## C']) sections.push({ body, heading, node: protocols.markdownSection(body, heading) })
+for (const body of bodies) for (const heading of ['## A', '## B', '# A', '## C']) sections.push({ body, heading })
 
-const merged = new Map()
 const merges = []
 for (const [role, items] of [['reviewer', [{ class: 'reuse', location: 'a:1', id: '1' }, { class: 'shape', location: 'a:1', id: '2' }]], ['tech-lead', [{ class: 'reuse', location: 'a:1', id: '3' }]]]) {
-  protocols.mergeQuality(merged, role, items)
-  merges.push({ role, items, node: JSON.stringify([...merged.values()]) })
+  merges.push({ role, items })
 }
 
 // Memory: the same files on disk for Node, as observations for Blood.
@@ -214,10 +199,7 @@ function memory(files, budgets, outside = []) {
   mkdirSync(dir, { recursive: true })
   for (const [name, text] of Object.entries(files)) if (text === null) mkdirSync(join(dir, name), { recursive: true }); else put(join(dir, name), text)
   const world = [dir, ...[...Object.keys(files), ...outside].map((name) => join(dir, name))].map(observe).filter(Boolean)
-  for (const budgetBytes of budgets) {
-    const extract = openMemory({ dir, budgetBytes }).context({})
-    memories.push({ dir, world, budget: budgetBytes === Infinity ? null : budgetBytes, node: JSON.stringify(extract), section: renderSection(extract) })
-  }
+  for (const budgetBytes of budgets) memories.push({ dir, world, budget: budgetBytes === Infinity ? null : budgetBytes })
 }
 memory({}, [8000])
 memory({ 'MEMORY.md': 'just prose, no markdown links\n' }, [8000, 3, 0])
@@ -236,10 +218,16 @@ lists.forEach((files, i) => {
     const list = join(root, 'bundled.md')
     if (bundled) put(list, 'bundled\n')
     const world = [...files, 'bundled.md'].map((name) => observe(join(root, name))).filter(Boolean)
-    const got = loadGuidelines(cwd, { bundled: list })
-    loads.push({ cwd, bundled: list, world, text: got.text, source: got.source })
+    loads.push({ cwd, bundled: list, world })
   }
 })
 
-writeFileSync(join(scratch, 'oracle.json'), JSON.stringify({ prompts, envelopes, malformed, reports, qualities, sections, merges, memories, loads }))
-
+const sets = { prompts, envelopes, malformed, reports, qualities, sections, merges, memories, loads }
+for (const [name, rows] of Object.entries(sets)) {
+  assert.equal(recorded[name].length, rows.length, `recorded ${name}: one answer for each input`)
+  if (name !== 'memories' && name !== 'loads') rows.forEach((row, i) => { row.node = recorded[name][i] })
+}
+// An observed size counts the bytes of the text as recorded, which may name the scratch folder.
+const out = JSON.parse(JSON.stringify(sets).replaceAll(scratch, RECORDED), (_, value) => typeof value?.text === 'string' && 'size' in value ? { ...value, size: Buffer.byteLength(value.text) } : value)
+for (const name of ['memories', 'loads']) out[name].forEach((row, i) => Object.assign(row, recorded[name][i]))
+writeFileSync(join(scratch, 'inputs.json'), JSON.stringify(out))

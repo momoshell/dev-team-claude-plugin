@@ -23,26 +23,26 @@ fn world(group: str) needs { std.sys.Host } fails { std.sys.IoError } {
 }
 
 @timeout(ms: 180000)
-test "crew finish report matches Node" {
+test "crew finish report matches Node's recorded answers" {
     provide { std.sys.Host } { world("report")? }
 }
 
 @timeout(ms: 180000)
-test "crew finish --abandon matches Node" {
+test "crew finish --abandon matches Node's recorded answers" {
     provide { std.sys.Host } { world("abandon")? }
 }
 
 @timeout(ms: 180000)
-test "crew finish --accept matches Node" {
+test "crew finish --accept matches Node's recorded answers" {
     provide { std.sys.Host } { world("accept")? }
 }
 
 @timeout(ms: 180000)
-test "crew finish --return matches Node" {
+test "crew finish --return matches Node's recorded answers" {
     provide { std.sys.Host } { world("return")? }
 }
 
 @timeout(ms: 180000)
-test "crew finish --rebase matches Node" {
+test "crew finish --rebase matches Node's recorded answers" {
     provide { std.sys.Host } { world("rebase")? }
 }

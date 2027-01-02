@@ -67,30 +67,19 @@ fn verdict(reason: str, observation: str) -> str {
     "{\"event\":\"verdict\",\"status\":\"stopped\",\"reason\":\"$reason\",\"observation\":$observation}"
 }
 
-/// Runs the Node verb and the Blood verb on the same home and compares exit code, stdout and stderr.
+/// Runs the Blood verb and compares exit code, stdout and stderr with the Node verb's recorded on the same home.
 /// A refusal that carries a JSON parser's message is compared up to that message.
 fn same(label: str, args: Vec<str>)
-needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo, crew.wait.PollSleep, std.test.Asserts }
+needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo, crew.wait.PollSleep, std.test.Asserts }
 fails { std.sys.IoError, std.Malformed } {
-    let node = std.sys.command("node")
-    std.sys.arg(mut node, "../bin/crew.mjs")
-    std.sys.arg(mut node, "show")
-    for arg in args { std.sys.arg(mut node, arg) }
-    let env: Vec<str> = []
-    for (key, value) in std.sys.Env.vars() {
-        if key != "CREW_HOME" { env.push("$key=$value") }
-    }
-    node.env = .Some(env)
-    let expected = std.sys.Process.run_status(node)?
+    let want = crew.recorded.cli("show/$label: ${args.len()} ${std.text.join(args, " ")}", std.sys.Env.var("HOME") ?? "")?
     std.sys.Stdio.CaptureControl.clear_stdout()
     std.sys.Stdio.CaptureControl.clear_stderr()
     let code = crew.native("show", args)
     let name = "$label: ${std.text.join(args, " ")}"
-    let want: i64 = -1
-    if expected.status is .Code { code: got } { want = got.to_i64() }
-    std.test.assert_eq("$name (status)", code.to_i64(), want)
-    std.test.assert_eq("$name (stdout)", std.sys.Stdio.CaptureControl.stdout_text()?, expected.stdout.clone())
-    std.test.assert_eq("$name (stderr)", without_parser(std.sys.Stdio.CaptureControl.stderr_text()?), without_parser(expected.stderr.clone()))
+    std.test.assert_eq("$name (status)", code.to_i64(), want.code)
+    std.test.assert_eq("$name (stdout)", std.sys.Stdio.CaptureControl.stdout_text()?, want.stdout.clone())
+    std.test.assert_eq("$name (stderr)", without_parser(std.sys.Stdio.CaptureControl.stderr_text()?), without_parser(want.stderr.clone()))
 }
 
 fn without_parser(line: str) -> str {
@@ -107,7 +96,7 @@ fn none_of() -> Vec<str> {
 
 /// The listing, then each role's text and recorded bytes.
 fn views(label: str, lane: str, roles: Vec<str>)
-needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo, crew.wait.PollSleep, std.test.Asserts }
+needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo, crew.wait.PollSleep, std.test.Asserts }
 fails { std.sys.IoError, std.Malformed } {
     same(label, [lane.clone()].to_vec())?
     for role in roles {
@@ -282,7 +271,7 @@ test "crew show matches Node on the same synthetic lanes" {
         same("refusal and streams", ["plain", "planner"].to_vec())?
         same("refusal and streams", ["absent"].to_vec())?
         file("${live(home, "plain")}/task/lean/planner/plain.planner.1.jsonl", "{\"a\":1}\n")?
-        views("refusal and streams", "plain", ["planner"].to_vec())?
+        views("refusal and streams, recorded", "plain", ["planner"].to_vec())?
 
         stopped(home, "quiet", [OPEN].to_vec())?
         file("$home/.crew/dt-kept/kept.archive-1/crew.json", "{\"members\":$SEATS}")?

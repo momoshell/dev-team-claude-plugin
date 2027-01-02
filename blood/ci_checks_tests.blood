@@ -8,8 +8,6 @@ struct World {
     dir: str
     /// The suggested step `CI / lint / Run lint`, whose recorded command holds a masked secret.
     id: str
-    /// The path of the Node launcher.
-    node: str
 }
 
 /// What one run of the verb answered.
@@ -69,10 +67,9 @@ fn setup_script(w: World, more: str) needs { std.sys.Fs } fails { std.sys.IoErro
 fn world(root: str) -> World needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let w = World {
         root: root.clone(), repo: "$root/repo", dir: "$root/.crew/projects/github.com/o/r", id: step("lint"),
-        node: std.sys.Fs.resolve("../bin/crew.mjs")?,
     }
     for folder in [w.repo.clone(), w.dir.clone(), "$root/tmp"] { std.sys.Fs.make_dir_all(folder)? }
-    let _ = sh(w.repo, "git init -q && printf 'committed\\n' > README && git add . && git -c user.name=t -c user.email=t@e commit -qm base && git remote add origin https://github.com/O/R.git && printf 'dirty\\n' > README")?
+    let _ = sh(w.repo, "git init -q && printf 'committed\\n' > README && git add . && GIT_AUTHOR_DATE='2026-01-01T00:00:00Z' GIT_COMMITTER_DATE='2026-01-01T00:00:00Z' git -c user.name=t -c user.email=t@e commit -qm base && git remote add origin https://github.com/O/R.git && printf 'dirty\\n' > README")?
     setup_script(w, "")?
     std.sys.write_text("${w.dir}/project.json", record("ci", 3000, ",\"fastChecks\":[\"node --version\"]"))?
     std.sys.write_text("${w.dir}/ci-learning.json", learning(masked_rows(), ""))?
@@ -93,16 +90,25 @@ fn vars() -> Vec<str> needs { std.sys.Env } {
     env
 }
 
-fn node(w: World, args: Vec<str>, input: str) -> Out needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    std.sys.write_text("${w.root}/stdin", input)?
-    let cmd = std.sys.command("sh")
-    for arg in ["-c", "exec node \"$@\" < \"$0\"", "${w.root}/stdin", w.node.clone(), "ci-checks"] { std.sys.arg(mut cmd, arg) }
-    for arg in args { std.sys.arg(mut cmd, arg) }
-    cmd.env = .Some(vars())
-    let out = std.sys.Process.run_status(cmd)?
-    let code: u8 = 255
-    if out.status is .Code { code: got } { code = got }
-    Out { code, stdout: out.stdout.clone(), stderr: out.stderr.clone() }
+/// The key of this world's next Node run: the name its test gave it and the turn.
+fn next_key(w: World) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let turns = "${w.root}/turns"
+    let taken = "${std.sys.Fs.read_text(turns)?}\n"
+    std.sys.write_text(turns, taken)?
+    let parts = taken.split("\n")
+    "${parts[0]} ${parts.len() - 1}"
+}
+
+/// What Node answered this world's next run, recorded in ci-checks.json. The record files Node
+/// changed are written as it left them.
+fn node(w: World, args: Vec<str>, input: str) -> Out needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let v = crew.recorded.value("ci-checks", next_key(w)?)?
+    for (file, key) in [("ci-learning.json", "learning"), ("project.json", "project")] {
+        let text = crew.recorded.text(v, key).replace("<root>", w.root)
+        if text != "" { std.sys.write_text("${w.dir}/$file", text)? }
+    }
+    let code = (crew.record_json.integer(crew.seat_value.at(v, "code")) ?? 255).to_u64().to_u8()
+    Out { code, stdout: crew.recorded.text(v, "stdout").replace("<root>", w.root), stderr: crew.recorded.text(v, "stderr").replace("<root>", w.root) }
 }
 
 fn blood(args: Vec<str>, input: str, budgets: Budgets) -> Out
@@ -165,8 +171,8 @@ fn agree(w: World, node: Out, got: Out) {
     assert comparable(w, got.stderr) == comparable(w, node.stderr)
 }
 
-/// Runs the Node verb and then the Blood verb on the same files, which neither is expected to
-/// change, and asserts the same exit code, stdout and stderr.
+/// Runs the Blood verb on files it is not expected to change, and asserts the exit code, stdout and
+/// stderr recorded from the Node verb on the same files.
 fn same(w: World, args: Vec<str>, input: str) -> Out
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Random, crew.run_pid.ProbeIo, crew.run_died.WriteIo, crew.onboard_record.Publish }
 fails { std.sys.IoError, std.Malformed } {
@@ -219,7 +225,7 @@ fn green(w: World) -> str {
     "test -f setup-marker\ntest \"$(cat README)\" = committed\n: > ${word("${w.root}/ran")}"
 }
 
-test "ci-checks list matches Node on the same checkout" {
+test "ci-checks list matches the recorded Node verb on the same checkout" {
     let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let root = std.test.TempDir.path(dir).clone()
@@ -227,6 +233,7 @@ test "ci-checks list matches Node on the same checkout" {
     provide { std.sys.Host, std.os.Libc, crew.onboard_record.Publish.Live, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
         provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.Env.Fixed(move env) } {
             let w = world(root)?
+            std.sys.write_text("$root/turns", "list")?
             let list = ["list", "--checkout", w.repo.clone()].to_vec()
             let file = "${w.dir}/ci-learning.json"
             std.sys.Fs.remove(file)?
@@ -292,7 +299,7 @@ test "ci-checks list matches Node on the same checkout" {
     }
 }
 
-test "ci-checks dismiss matches Node on the same checkout" {
+test "ci-checks dismiss matches the recorded Node verb on the same checkout" {
     let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let root = std.test.TempDir.path(dir).clone()
@@ -300,6 +307,7 @@ test "ci-checks dismiss matches Node on the same checkout" {
     provide { std.sys.Host, std.os.Libc, crew.onboard_record.Publish.Live, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
         provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.Env.Fixed(move env) } {
             let w = world(root)?
+            std.sys.write_text("$root/turns", "dismiss")?
             let file = "${w.dir}/ci-learning.json"
             let args = ["dismiss", w.id.clone(), "--checkout", w.repo.clone()].to_vec()
             let before = "{\"version\":1,\"extra\":{\"b\":1,\"a\":[1.5,\"é\\u2028\"]},\"observations\":[${std.text.join(masked_rows(), ",")}],\"dismissed\":{\"other\":3}}\n"
@@ -351,7 +359,7 @@ test "ci-checks dismiss matches Node on the same checkout" {
     }
 }
 
-test "ci-checks accept matches Node on the same checkout" {
+test "ci-checks accept matches the recorded Node verb on the same checkout" {
     let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let root = std.test.TempDir.path(dir).clone()
@@ -359,20 +367,34 @@ test "ci-checks accept matches Node on the same checkout" {
     provide { std.sys.Host, std.os.Libc, crew.onboard_record.Publish.Live, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
         provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.Env.Fixed(move env) } {
             let w = world(root)?
+            std.sys.write_text("$root/turns", "accept")?
             let repo = w.repo.clone()
             let id = w.id.clone()
             let none: Vec<str> = []
+            // The checkout of the working directory is the one that runs the test, and its origin differs from clone to
+            // clone. Where that origin is read, a global one stands before it: Git takes the first. Git reads none
+            // for a clone without its own, which answers as the absent checkout of run 13 does.
+            let bare = sh(".", "git remote get-url origin >/dev/null 2>&1 || echo bare")? != ""
+            let unread = crew.recorded.text(crew.recorded.value("ci-checks", "accept 13")?, "stderr")
+            std.sys.write_text("$root/elsewhere", "[remote \"origin\"]\n\turl = https://github.com/o/none.git\n")?
             for args in [
                 none.clone(), ["accept"].to_vec(), ["bogus"].to_vec(), ["list", "x"].to_vec(), ["list", "--command", "true"].to_vec(),
                 ["accept", id.clone(), "--yes"].to_vec(), ["accept", id.clone(), "--command"].to_vec(), ["accept", id.clone(), "--checkout"].to_vec(),
                 ["accept", id.clone(), "--command", "a", "--command", "b"].to_vec(), ["list", "--checkout", repo.clone(), "--checkout", repo.clone()].to_vec(),
-                // The working directory is this repository, which has no record under this HOME.
+                // The working directory's checkout has no record under this HOME.
                 ["list"].to_vec(), ["list", "--checkout", ""].to_vec(), ["list", "--checkout", "$root/absent"].to_vec(),
                 ["accept", "no\u{1b}such", "--checkout", repo.clone()].to_vec(),
                 accept(w, none.clone()), command(w, ""), command(w, " \t\n"), command(w, "a ***"), command(w, "true \u{1b}[2J"),
                 command(w, "a\rb"), command(w, "a\u{200b}b"), command(w, "--checkout"),
             ] {
-                assert same(w, args, "y\n")?.code != 0
+                let here = args == ["list"].to_vec() || args == ["list", "--checkout", ""].to_vec()
+                provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("GIT_CONFIG_GLOBAL", if here { "$root/elsewhere" } else { "/dev/null" })?) } {
+                    let expected = node(w, args, "y\n")?
+                    if here && bare { expected = Out { code: expected.code, stdout: "", stderr: unread.clone() } }
+                    let got = blood(args, "y\n", Budgets.new())?
+                    agree(w, expected, got)
+                    assert got.code != 0
+                }
             }
             let shown = "printf 'é'\n\tdone 'q' \\"
             for input in ["n\n", "", "no\ny\n", "maybe\r\n"] {
@@ -435,6 +457,7 @@ test "ci-checks runs nothing without a yes" {
     provide { std.sys.Host, std.os.Libc, crew.onboard_record.Publish.Live, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
         provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.Env.Fixed(move env) } {
             let w = world(root)?
+            std.sys.write_text("$root/turns", "runs nothing without a yes")?
             let file = "${w.dir}/ci-learning.json"
             let rows = masked_rows()
             rows.push(seen("a", "docs", "null", ",\"commandReason\":\"log-unread\""))
@@ -493,6 +516,7 @@ test "ci-checks leaves the record and folder unchanged after a failed or changed
     provide { std.sys.Host, std.os.Libc, crew.onboard_record.Publish.Live, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
         provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.Env.Fixed(move env) } {
             let w = world(root)?
+            std.sys.write_text("$root/turns", "leaves the record and folder unchanged after a failed or changed check")?
             let target = "${w.dir}/project.json"
             let file = "${w.dir}/ci-learning.json"
             let recorded = read(file)?
@@ -691,7 +715,8 @@ test "ci-checks leaves the record and folder unchanged after a failed or changed
             assert names(w)? == folder
             std.sys.write_text(target, before)?
 
-            let dismissing = blood(command(w, "node ${word(w.node)} ci-checks dismiss ${w.id} --checkout ${word(w.repo)}"), "y\n", ordinary)?
+            let built = crew.seat_hooks.built_crew(root)?
+            let dismissing = blood(command(w, "${word(built)} ci-checks dismiss ${w.id} --checkout ${word(w.repo)}"), "y\n", ordinary)?
             assert dismissing.stderr.contains("${w.id} was decided while the check ran")
             assert read(target)? == before
             assert read(file)?.contains("\"dismissed\":{\"${w.id}\":")

@@ -91,17 +91,6 @@ pub fn peers(log: str, names: str, mut into: std.bytes.Bytes) -> std.sys.IoChild
     child
 }
 
-fn node(env: Vec<str>, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command("node")
-    std.sys.arg(mut cmd, "../bin/crew.mjs")
-    std.sys.arg(mut cmd, "inbox")
-    for arg in args {
-        std.sys.arg(mut cmd, arg)
-    }
-    cmd.env = .Some(env.clone())
-    std.sys.Process.run_status(cmd)?
-}
-
 fn setup(env: Vec<str>) -> crew.inbox.Setup {
     let home = ""
     for pair in env {
@@ -111,37 +100,50 @@ fn setup(env: Vec<str>) -> crew.inbox.Setup {
 }
 
 /// Asserts that the Blood verb, run with `with`, does what Node did.
-fn matches(expected: std.sys.Output, with: crew.inbox.Setup, args: Vec<str>)
+fn matches(expected: crew.recorded.Node, with: crew.inbox.Setup, args: Vec<str>)
 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo }
 fails { std.Malformed } {
     std.sys.Stdio.CaptureControl.clear_stdout()
     std.sys.Stdio.CaptureControl.clear_stderr()
     let code = crew.inbox.run_with(with, args)
-    assert expected.status is .Code
-    if expected.status is .Code { code: want } { assert code == want }
-    assert std.sys.Stdio.CaptureControl.stdout_text()? == expected.stdout
+    assert code.to_i64() == expected.code
+    let said = std.sys.Stdio.CaptureControl.stdout_text()?
+    // The peers listen on ports of their own in each run.
+    for (name, port) in ports(with.env) { said = said.replace(":$port", ":<$name>") }
+    assert said.replace(with.home, "<home>") == expected.stdout.replace(with.home, "<home>")
     assert std.sys.Stdio.CaptureControl.stderr_text()? == expected.stderr
 }
 
-/// Runs the Node verb and the Blood verb with the same settings and asserts the same outcome.
-pub fn same(env: Vec<str>, args: Vec<str>)
-needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo }
-fails { std.sys.IoError, std.Malformed } {
-    matches(node(env, args)?, setup(env), args)?
+/// The peers' ports, from the setting that names them.
+fn ports(env: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for pair in env {
+        if !pair.starts_with("DEVTEAM_VIZ_REMOTES=") { continue }
+        let setting = pair[20..pair.len()].clone()
+        for remote in std.text.split(setting, ",") {
+            let halves = std.text.split(remote, "=")
+            let address = std.text.split(remote, ":")
+            if halves.len() == 2 { out.push((halves[0].clone(), address[address.len() - 1].clone())) }
+        }
+    }
+    out
 }
 
-/// `--json` with a 100 ms `claude` deadline in both runtimes, which Node takes only as a dependency of `main`.
+/// Runs the Blood verb and asserts what Node's verb did with the same settings, recorded under `key`.
+pub fn same(key: str, env: Vec<str>, args: Vec<str>)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo }
+fails { std.sys.IoError, std.Malformed } {
+    let with = setup(env)
+    matches(crew.recorded.answer("inbox", key, with.home)?, with, args)?
+}
+
+/// `--json` with a 100 ms `claude` deadline, which Node takes only as a dependency of `main`.
 fn same_deadline(env: Vec<str>)
 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo }
 fails { std.sys.IoError, std.Malformed } {
-    let cmd = std.sys.command("node")
-    std.sys.arg(mut cmd, "--input-type=module")
-    std.sys.arg(mut cmd, "-e")
-    std.sys.arg(mut cmd, "import { createClaudeReader, main } from '../crew/inbox.mjs'; process.exitCode = await main(['--json'], { readSessions: createClaudeReader({ timeoutMs: 100 }) })")
-    cmd.env = .Some(env.clone())
     let with = setup(env)
     with.claude_timeout_ms = 100
-    matches(std.sys.Process.run_status(cmd)?, with, ["--json"].to_vec())?
+    matches(crew.recorded.answer("inbox", "deadline", with.home)?, with, ["--json"].to_vec())?
 }
 
 /// Whether the last Blood run printed `text`.
@@ -149,7 +151,7 @@ fn printed(text: str) -> bool needs { std.sys.Stdio.CaptureControl } fails { std
     std.sys.Stdio.CaptureControl.stdout_text()?.contains(text)
 }
 
-test "crew inbox matches Node on synthetic sources" {
+test "crew inbox matches the recorded Node answers on synthetic sources" {
     let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
     let home = std.test.TempDir.path(dir).clone()
@@ -157,37 +159,36 @@ test "crew inbox matches Node on synthetic sources" {
         let alone = pairs(home, "")
         world(home)?
         let none: Vec<str> = []
-        same(alone, none)?
-        same(alone, ["--all"].to_vec())?
+        same("plain", alone, none)?
+        same("all", alone, ["--all"].to_vec())?
         assert printed("journal has 1 unreadable rows")?
         assert printed("no command recorded (log-not-read)")?
-        same(alone, ["--all", "--json"].to_vec())?
-        same(alone, ["--bogus"].to_vec())?
-        same(alone, ["snooze", ".local:lane:asks", "0m"].to_vec())?
-        same(alone, ["snooze", ".local:lane:runs", "1h"].to_vec())?
-        same(alone, ["snooze", "hall:lane:far", "1h"].to_vec())?
-        same(alone, ["unsnooze", ".local:lane:asks"].to_vec())?
-        same(pairs(home, "x=http://example.com"), ["--json"].to_vec())?
+        same("all json", alone, ["--all", "--json"].to_vec())?
+        same("bogus", alone, ["--bogus"].to_vec())?
+        same("snooze no time", alone, ["snooze", ".local:lane:asks", "0m"].to_vec())?
+        same("snooze a running lane", alone, ["snooze", ".local:lane:runs", "1h"].to_vec())?
+        same("snooze an unknown machine", alone, ["snooze", "hall:lane:far", "1h"].to_vec())?
+        same("unsnooze none", alone, ["unsnooze", ".local:lane:asks"].to_vec())?
+        same("remote not on loopback", pairs(home, "x=http://example.com"), ["--json"].to_vec())?
         let line = std.bytes.Bytes.new()
         let server = peers("$home/requests", "hall,gone", mut line)?
         defer std.sys.IoChild.abort(move server)
         let env = pairs(home, std.sys.decode_utf8_lossy(line.view_of().to_vec()).trim().clone())
-        same(env, ["--all"].to_vec())?
-        same(env, ["--all", "--json"].to_vec())?
-        // Each runtime reads the entries the other wrote, so the IDs and signatures agree.
-        for id in [".local:lane:asks", ".local:session:a%20b%2Fc", "hall:lane:far"] {
-            assert node(env, ["snooze", id.clone(), "1h"].to_vec())?.status is .Code { code: 0 }
-        }
-        same(env, ["--all"].to_vec())?
-        same(env, ["--all", "--json"].to_vec())?
+        same("peers all", env, ["--all"].to_vec())?
+        same("peers all json", env, ["--all", "--json"].to_vec())?
+        // Blood reads the entries Node wrote for three items, so the IDs and signatures agree.
+        let node_wrote = crew.recorded.value("inbox", "Node snoozes")?
+        std.sys.write_text("$home/.crew/inbox-snoozes.json", crew.recorded.text(node_wrote, "file"))?
+        same("snoozed all", env, ["--all"].to_vec())?
+        same("snoozed all json", env, ["--all", "--json"].to_vec())?
         assert crew.inbox.run_with(setup(env), ["unsnooze", ".local:lane:asks"].to_vec()) == 0
         assert crew.inbox.run_with(setup(env), ["snooze", ".local:lane:asks", "1d"].to_vec()) == 0
-        same(env, ["--json"].to_vec())?
+        same("snoozed again", env, ["--json"].to_vec())?
         std.sys.write_text("$home/.crew/inbox-snoozes.json", r#"{"version":1,"snoozes":{".local:lane:asks":{"signature":"x","until":1}}}"#)?
-        same(env, ["--all", "--json"].to_vec())?
+        same("stale snooze", env, ["--all", "--json"].to_vec())?
         std.sys.write_text("$home/.crew/inbox-snoozes.json", r#"{"version":2}"#)?
-        same(env, ["--all"].to_vec())?
-        same(env, ["unsnooze", ".local:lane:asks"].to_vec())?
+        same("snooze file of another version", env, ["--all"].to_vec())?
+        same("unsnooze in that file", env, ["unsnooze", ".local:lane:asks"].to_vec())?
         std.sys.Fs.remove("$home/.crew/inbox-snoozes.json")?
         // A CI record that cannot be read, and a session that may be the seat of a lane with an unread worktree.
         let bad = "$home/.crew/projects/github.com/o/t"
@@ -195,29 +196,29 @@ test "crew inbox matches Node on synthetic sources" {
         std.sys.write_text("$bad/project.json", r#"{"suiteGate":"ci"}"#)?
         std.sys.write_text("$bad/ci-learning.json", r#"{"version":2}"#)?
         std.sys.write_text("$home/sessions.json", r#"[{"kind":"interactive","status":"busy","cwd":"/work/dt-new"}]"#)?
-        same(env, ["--all"].to_vec())?
+        same("unread record all", env, ["--all"].to_vec())?
         assert printed("Unread: .local CI learning o/t: ")?
         assert printed("may be crew seats")?
-        same(env, ["--json"].to_vec())?
+        same("unread record json", env, ["--json"].to_vec())?
         // A home with nothing in it, first with every source read and then without the sessions.
         let empty = "$home/empty"
         std.sys.Fs.make_dir_all("$empty/bin")?
         let quiet = pairs(empty, "")
-        for (stub, line) in [("echo '[]'", "Nothing needs you."), ("exit 3", "No item found that needs you in what could be read")] {
+        for (key, stub, line) in [("empty home", "echo '[]'", "Nothing needs you."), ("empty home, no sessions", "exit 3", "No item found that needs you in what could be read")] {
             std.sys.write_text("$empty/bin/claude", "#!/bin/sh\n$stub\n")?
             let mode = std.sys.command("chmod")
             std.sys.arg(mut mode, "755")
             std.sys.arg(mut mode, "$empty/bin/claude")
             let _ = std.sys.Process.run_status(mode)?
-            same(quiet, ["--all"].to_vec())?
+            same(key, quiet, ["--all"].to_vec())?
             assert printed(line)?
         }
         std.sys.write_text("$home/bin/claude", "#!/bin/sh\nexec sleep 0.5\n")?
         same_deadline(env)?
         assert printed("did not answer within 0.1 seconds")?
-        for stub in ["exit 3", "echo nonsense", "head -c 1100000 /dev/zero"] {
+        for (key, stub) in [("claude fails", "exit 3"), ("claude prints no JSON", "echo nonsense"), ("claude floods", "head -c 1100000 /dev/zero")] {
             std.sys.write_text("$home/bin/claude", "#!/bin/sh\n$stub\n")?
-            same(env, ["--json"].to_vec())?
+            same(key, env, ["--json"].to_vec())?
         }
     }
 }
@@ -232,10 +233,10 @@ test "crew inbox reads the configured peers without redirects" {
         let server = peers("$home/requests", "hall,mute,moved,old,other,chunked,big,cut,junk,sick", mut line)?
         defer std.sys.IoChild.abort(move server)
         let env = pairs(home, std.sys.decode_utf8_lossy(line.view_of().to_vec()).trim().clone())
-        same(env, ["--all", "--json"].to_vec())?
+        same("every peer", env, ["--all", "--json"].to_vec())?
         let log = std.sys.Fs.read_text("$home/requests")?
-        // One request from each runtime for each peer, and none to where `moved` points.
-        assert log.lines().len() == 20
+        // One request for each peer, and none to where `moved` points.
+        assert log.lines().len() == 10
         assert !log.contains("trap")
     }
 }

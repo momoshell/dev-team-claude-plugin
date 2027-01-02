@@ -1,4 +1,5 @@
-// `crew where` and `crew update` of a built crew against bin/crew.mjs, then what only Blood does:
+// `crew where` and `crew update` of a built crew against what bin/crew.mjs answered, recorded in
+// `recorded/update.json`, then what only Blood does:
 // the toolchain refusal, the build, its record and the link. Every run has a throwaway home, a
 // throwaway HOME and a local bare repository as `origin`.
 //
@@ -10,11 +11,11 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync, chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { recorded } from './recorded-results.mjs'
 
 const [binary, at, mode] = process.argv.slice(2).map((arg) => arg.startsWith('--') ? arg : resolve(arg))
 assert.ok(binary && at, 'usage: update-world.mjs <crew> <scratch> [--real]')
-const checkout = join(dirname(fileURLToPath(import.meta.url)), '../..')
+const answer = recorded('update')
 const scratch = realpathSync(mkdtempSync(join(at, 'update-world-')))
 
 const gitEnv = { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' }
@@ -82,27 +83,23 @@ cp "$CREW_UNDER_TEST" "$4"`)
 }
 
 function run(program, args, w, env = {}) {
-  const [file, argv] = program === 'node' ? [process.execPath, [join(checkout, 'bin/crew.mjs'), ...args]] : [program, args]
-  const out = spawnSync(file, argv, { cwd: w.root, env: { ...w.env, ...env }, encoding: 'utf8' })
+  const out = spawnSync(program, args, { cwd: w.root, env: { ...w.env, ...env }, encoding: 'utf8' })
   const plain = (text) => text.replaceAll(w.root, 'ROOT').replace(/\b[0-9a-f]{7,40}\b/g, 'SHA')
   return { status: out.status, stdout: plain(out.stdout), stderr: plain(out.stderr) }
 }
 
-/// The same arrangement run by Node and by Blood answers the same. `tail` is what only Blood adds.
-function same(name, args, status, arrange = () => {}, tail = '') {
-  const [node, blood] = ['node', binary].map((program, i) => {
-    const w = world(`${name}-${i}`)
-    arrange(w)
-    return run(program, args, w)
-  })
-  assert.equal(node.status, status, `${name}: ${node.stderr}`)
-  // Only Blood has `update --wait`, and its usage line says so.
-  const stderr = node.stderr.replace('usage: crew update [--force]', 'usage: crew update [--force | --wait]')
-  assert.deepEqual(blood, { ...node, stdout: node.stdout + tail, stderr }, name)
+/// Blood gives the recorded answer to an arrangement.
+function same(name, args, status, arrange = () => {}) {
+  const w = world(`${name}-0`)
+  arrange(w)
+  const blood = run(binary, args, w)
+  const want = answer(name)
+  assert.equal(want.status, status, `${name}: ${want.stderr}`)
+  assert.deepEqual(blood, want, name)
 }
 
 function compare() {
-  same('where', ['where'], 0, () => {}, 'binary  not built\n')
+  same('where', ['where'], 0)
   same('off-stable', ['update'], 1, (w) => git(w.home, 'checkout', '-q', 'main'))
   same('local', ['update'], 1, (w) => put(w.home, { README: 'edited\n' }))
   same('forward', ['update'], 0, (w) => w.push({ README: 'two\n' }))
@@ -115,6 +112,8 @@ function compare() {
     script(join(w.root, 'bin/npm'), 'echo bad >&2; exit 3')
   })
   same('diverged', ['update'], 1, (w) => {
+    // Git's advice is worded differently from version to version; only its `fatal:` line is recorded.
+    git(w.home, 'config', 'advice.diverging', 'false')
     git(w.home, 'commit', '-q', '--allow-empty', '-m', 'mine')
     w.push({ README: 'two\n' })
   })
@@ -130,12 +129,12 @@ function compare() {
   same('relative-git', ['where'], 0, (w) => {
     w.env.PATH = `tools:${w.env.PATH}`
     script(join(w.root, 'tools/git'), 'echo caller-git')
-  }, 'binary  not built\n')
+  })
   // With no PATH at all, neither searches the folder it was started in.
   same('no-path', ['where'], 0, (w) => {
     delete w.env.PATH
     script(join(w.root, 'git'), 'echo caller-git')
-  }, 'binary  not built\n')
+  })
   same('where-extra', ['where', 'extra'], 2)
   same('bogus', ['update', '--bogus'], 2)
   same('twice', ['update', '--force', '--force'], 2)

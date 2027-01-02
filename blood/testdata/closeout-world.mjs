@@ -1,5 +1,5 @@
-// Runs Node's and Blood's `crew closeout` on equal synthetic lanes and compares stdout, stderr, exit code, files,
-// refs and journal rows:
+// Runs Blood's `crew closeout` on synthetic lanes and compares stdout, stderr, exit code, files, refs and journal
+// rows with the recording of Node's on the same lanes, recorded/closeout.json:
 //   node closeout-world.mjs <crew binary, or - to build one> <empty folder> [case]
 // Without a case it runs all of them, several at a time, each in a folder of its own.
 // A case is numbered by its place in crew/closeout.test.mjs; the cases after 51 have no test there.
@@ -11,6 +11,7 @@ import { availableParallelism, tmpdir } from 'node:os'
 import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { recorded } from './recorded-results.mjs'
 import { auditScratch, exitOnStop, signalOwned, tidy } from './world-processes.mjs'
 
 let [binary, scratchArg, only] = process.argv.slice(2)
@@ -29,7 +30,7 @@ if (binary === '-') {
 mkdirSync(scratchArg, { recursive: true })
 const scratch = realpathSync(scratchArg)
 process.on('exit', () => auditScratch(scratch))
-const crew = resolve(dirname(fileURLToPath(import.meta.url)), '../../bin/crew.mjs')
+const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 const home = join(scratch, 'home'), lane = 'one'
 const checkout = join(home, 'checkout'), tree = join(home, `dt-${lane}`)
 const laneDir = join(home, '.crew', `dt-${lane}`), task = join(laneDir, lane, 'task')
@@ -37,7 +38,7 @@ const archive = join(home, '.crew-journal-archive')
 const url = 'https://github.com/o/r/pull/7'
 const env = {
   HOME: home, PATH: `${join(home, 'bin')}:${process.env.PATH}`, LANG: 'C', LC_ALL: 'C', TZ: 'UTC',
-  GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', CREW_NO_NODE: '1', CREW_HOME: resolve(dirname(crew), '..'), READY: join(scratch, 'ready'),
+  GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', CREW_NO_NODE: '1', CREW_HOME: repo, READY: join(scratch, 'ready'),
   GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com',
   GIT_AUTHOR_DATE: '2026-12-29T00:00:00Z', GIT_COMMITTER_DATE: '2026-12-29T00:00:00Z',
 }
@@ -86,7 +87,7 @@ function files(dir, at = '') {
   return readdirSync(join(dir, at), { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)).flatMap((entry) => {
     const path = join(at, entry.name)
     if (entry.isDirectory()) return [`${path}/`, ...files(dir, path)]
-    return [entry.isFile() ? `${path}: ${readFileSync(join(dir, path), 'utf8')}` : `${path} (special)`]
+    return [entry.name === 'ignored-node' ? `${path} (program)` : entry.isFile() ? `${path}: ${readFileSync(join(dir, path), 'utf8')}` : `${path} (special)`]
   })
 }
 
@@ -144,34 +145,30 @@ function stalled(name, setup, args, when, expect, kinds = ['', '1']) {
   }
 }
 
-// Node has no order check. After a success on a published journal with no commit row, Blood says only this more.
-const UNCHECKED = 'order: not checked: the journal has a pull request and no commit row\n'
-const uncommitted = () => {
-  let journal = ''
-  try { journal = readFileSync(join(task, 'journal.jsonl'), 'utf8') } catch {}
-  return journal.includes('"event":"pr"') && !journal.includes('"event":"commit"')
+// What differs from run to run: the scratch folder, this process, the ended one and this one's start.
+const stable = (value) => JSON.parse(JSON.stringify(value).replaceAll(scratch, 'W')
+  .replace(new RegExp(`\\b(${process.pid}|${deadPid}|${selfStarted})\\b`, 'g'), (found) => ({ [process.pid]: 'SELF', [deadPid]: 'DEAD', [selfStarted]: 'STARTED' })[found]))
+const answer = recorded('closeout')
+// A recording is named by its case and comparison, with a count where a case repeats a name, so a comparison that
+// only some hosts run does not move the others.
+const named = new Map()
+const key = (name) => {
+  const of = `${only}.${stable(name)}`, n = (named.get(of) ?? 0) + 1
+  named.set(of, n)
+  return n === 1 ? of : `${of} (${n})`
 }
 
 // `setup` returns, when it starts processes, a function that reports what became of them.
 function compare(name, setup = () => {}, args = [lane], expect = null, wrap = null) {
-  const seen = [[process.execPath, [crew, 'closeout']], [binary, ['closeout']]].map(([program, first]) => {
-    build()
-    const after = setup()
-    const unchecked = program === binary && uncommitted()
-    const options = { cwd: scratch, env, encoding: 'utf8', timeout: 30000 }
-    const result = wrap ? spawnSync('sh', ['-c', wrap, 'sh', program, ...first, ...args], options) : spawnSync(program, [...first, ...args], options)
-    // Node adds the stack of its write error.
-    if (wrap === UNREAD) result.stderr = ''
-    else if (unchecked && result.status === 0) {
-      assert.ok(result.stdout.endsWith(UNCHECKED), `${name}: ${result.stdout}`)
-      result.stdout = result.stdout.slice(0, -UNCHECKED.length)
-    }
-    const processes = typeof after === 'function' ? after() : undefined
-    return { ...observe(result), processes }
-  })
-  assert.deepEqual(seen[1], seen[0], name)
-  if (expect) assert.match(`${seen[0].code} ${seen[0].stdout}${seen[0].stderr}`, expect, name)
-  return seen[0]
+  build()
+  const after = setup()
+  const options = { cwd: scratch, env, encoding: 'utf8', timeout: 30000 }
+  const result = wrap ? spawnSync('sh', ['-c', wrap, 'sh', binary, 'closeout', ...args], options) : spawnSync(binary, ['closeout', ...args], options)
+  const processes = typeof after === 'function' ? after() : undefined
+  const seen = stable({ ...observe(result), processes })
+  assert.deepEqual({ name: stable(name), ...seen }, answer(key(name)), name)
+  if (expect) assert.match(`${seen.code} ${seen.stdout}${seen.stderr}`, expect, name)
+  return seen
 }
 
 const discard = [lane, '--discard']
@@ -291,17 +288,15 @@ const cases = {
       ['not checked', () => {}, () => {}, /checkpoint ref not checked/],
       ['lookup failed', saved, brokenGit(`*"rev-parse --verify --quiet ${ref}"*`, 1), /could not check checkpoint ref/],
     ]) {
-      const [node, blood] = [[process.execPath, [crew, 'closeout']], [binary, ['closeout']]].map(([program, first]) => {
-        build(); setup(); lockedLate()
-        const one = spawnSync(program, [...first, lane], { cwd: scratch, env, encoding: 'utf8' })
-        chmodSync(join(home, '.crew'), 0o755)
-        between()
-        const two = spawnSync(program, [...first, lane], { cwd: scratch, env, encoding: 'utf8' })
-        return [one.status, one.stderr, two.status, two.stdout, two.stderr, quiet(checkout, 'for-each-ref', '--format=%(refname)'), files(archive), files(join(home, '.crew'))]
-      })
-      assert.deepEqual(blood, node, outcome)
-      assert.match(node[1], /could not move/, outcome)
-      assert.match(node[3] + node[4], expect, outcome)
+      build(); setup(); lockedLate()
+      const one = spawnSync(binary, ['closeout', lane], { cwd: scratch, env, encoding: 'utf8' })
+      chmodSync(join(home, '.crew'), 0o755)
+      between()
+      const two = spawnSync(binary, ['closeout', lane], { cwd: scratch, env, encoding: 'utf8' })
+      const blood = [one.status, one.stderr, two.status, two.stdout, two.stderr, quiet(checkout, 'for-each-ref', '--format=%(refname)'), files(archive), files(join(home, '.crew'))]
+      assert.deepEqual(stable(blood), answer(key(outcome)), outcome)
+      assert.match(blood[1], /could not move/, outcome)
+      assert.match(blood[3] + blood[4], expect, outcome)
     }
     compare('absent, open', () => { git(checkout, 'worktree', 'remove', tree); gh({ state: 'OPEN' }) }, [lane], /is not merged/)
   },
@@ -352,7 +347,9 @@ const cases = {
   18() {
     for (const content of [`${process.pid}\n`, 'invalid']) compare(`run.pid ${content}`, () => note('run.pid', content), [lane], /is not stopped/)
     // Linux cannot tell whether this process is the recorded one; macOS proves by its start time that it is not.
-    compare('unprovable run', () => note('run.pid', `${process.pid} 5\n`), [lane], process.platform === 'linux' ? /is not stopped/ : /^0 closed out/)
+    // The answers that differ there, and those of the comparisons only macOS runs, are from Node with
+    // `process.platform` set to `darwin` on Linux.
+    compare(`unprovable run${process.platform === 'linux' ? '' : ', off Linux'}`, () => note('run.pid', `${process.pid} 5\n`), [lane], process.platform === 'linux' ? /is not stopped/ : /^0 closed out/)
     // Only a regular file names a process: a link could lead to another lane's, and a FIFO would block.
     const recorded = join(home, 'recorded')
     const linked = (name) => () => { write(recorded, `${deadPid}\n`); symlinkSync(recorded, join(task, name)) }

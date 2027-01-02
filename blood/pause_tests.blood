@@ -31,24 +31,11 @@ fn state(home: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
     sh(home, "ls -lAR . && cat .crew*/dt-alpha/alpha*/task/journal.jsonl 2>/dev/null")?
 }
 
-/// Runs the Node command `verb` on the lanes under `$HOME` and returns its exit code and streams.
-fn node(verb: str, args: Vec<str>) -> (u8, str, str)
-needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    let cmd = std.sys.command("node")
-    std.sys.arg(mut cmd, "../bin/crew.mjs")
-    std.sys.arg(mut cmd, verb)
-    for arg in args {
-        std.sys.arg(mut cmd, arg)
-    }
-    let env: Vec<str> = []
-    for (key, value) in std.sys.Env.vars() {
-        // `CREW_HOME` would run the Node verbs of another checkout.
-        if key != "CREW_HOME" { env.push("$key=$value") }
-    }
-    cmd.env = .Some(env)
-    let out = std.sys.Process.run_status(cmd)?
-    let code: u8 = if out.status is .Code { code } { code } else { 255 }
-    (code, out.stdout.clone(), out.stderr.clone())
+/// The recorded exit code and streams of the Node command on the lanes under `$HOME`.
+fn node(key: str) -> (u8, str, str)
+needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let want = crew.recorded.cli(key, std.sys.Env.var("HOME") ?? "")?
+    (want.code.to_u64().to_u8(), want.stdout.clone(), want.stderr.clone())
 }
 
 /// The exit code and streams of what Blood printed since the last call.
@@ -97,7 +84,7 @@ test "crew pause matches Node and leaves one invocation request" {
         ] {
             scene(home, change)?
             let before = state(home)?
-            let expected = node("pause", args.clone())?
+            let expected = node("pause/$change: ${args.len()} ${std.text.join(args.clone(), " ")}")?
             assert expected.2.contains(want)
             assert took(run(args))? == expected
             assert state(home)? == before
@@ -108,37 +95,38 @@ test "crew pause matches Node and leaves one invocation request" {
         let file = "$home/.crew/dt-alpha/alpha/$INVOCATION/request"
         let journal = "$home/.crew/dt-alpha/alpha/task/journal.jsonl"
         scene(home, change)?
-        let expected = node("pause", alpha)?
+        let expected = node("pause/request")?
         assert expected.0 == 0
-        let theirs = std.sys.Fs.read_text(file)?
-        let their_mode = std.sys.Fs.stat(file)?.mode
+        // Node wrote one ISO time and a newline.
         scene(home, change)?
         let rows = std.sys.Fs.read_text(journal)?
         let from = std.sys.Clock.wall().ns / 1000000
         assert took(run(alpha))? == expected
         let to = std.sys.Clock.wall().ns / 1000000
         let ours = std.sys.Fs.read_text(file)?
-        assert ours.len() == theirs.len() && ours.ends_with("Z\n")
+        assert ours.len() == 25 && ours.ends_with("Z\n")
         let .Some(at) = crew.lane_core.iso_ms(ours.trim().clone()) else { assert false }
         assert at >= from && at <= to
-        assert std.sys.Fs.stat(file)?.mode == their_mode
+        // Node gave the request the mode of any new file.
+        let _ = sh(home, "touch new")?
+        assert std.sys.Fs.stat(file)?.mode == std.sys.Fs.stat("$home/new")?.mode
         assert std.sys.Fs.read_text(journal)? == rows
 
-        let listing = node("lanes", none)?
+        let listing = node("pause/listing")?
         assert listing.1.contains("(pause requested)")
         assert took(crew.lanes.run(none))? == listing
 
         // A repeated request changes nothing.
         std.sys.write_text(file, "first\n")?
         let before = state(home)?
-        assert node("pause", alpha)? == expected
+        assert node("pause/repeated")? == expected
         assert took(run(alpha))? == expected
         assert state(home)? == before
         assert std.sys.Fs.read_text(file)? == "first\n"
 
         // The folder can go, or stop being one, between discovery and the write.
         scene(home, "rm -r task/pause-*")?
-        let gone = node("pause", alpha)?
+        let gone = node("pause/folder gone")?
         let folder = "$home/.crew/dt-alpha/alpha/$INVOCATION"
         let before_gone = state(home)?
         assert took(request("alpha", folder))? == gone

@@ -25,13 +25,12 @@ Run them in this folder.
 | `blood test -k TEXT` | Only the tests whose name contains TEXT. Exit 2 means none matched |
 | `blood check` and `blood lint` | Once, before returning the work. Both must be clean, apart from the `unwired_export` that rule 7 below accepts |
 | `blood build` | Builds the `crew` binary |
-| `blood build crew.main -o /tmp/crew-blood && node testdata/dispatch-check.mjs /tmp/crew-blood` | The dispatch gate, run by hand on a built binary. It expects the verbs in its `PORTED` list to run natively and every other verb's malformed command line to be refused as not ported under `CREW_NO_NODE=1`, so porting a verb adds it to that list. It also expects `help`, `--help` and `-h` to print the verb list and exit 0, a bare `crew` to print it on standard error and exit 2, and any other unknown verb to get Node's refusal plus a hint to run `crew help`; Node has no help. `onboard` runs natively, `--boards` and `--board <draft.json>` too; only a roster with a muse seat goes to Node whole, with a line on standard error, and `CREW_NO_NODE=1` refuses that one case. It also runs the two board setup commands, the card moves, `record-pr` and `show` beside Node on one scripted `gh`, and times their limits through `crew.board_gate.main`, which it builds; the hang cases take about two minutes. `start` is native up to the launch and starts the Node loop even under `CREW_NO_NODE=1`, unless `CREW_BLOOD_LOOP=1` is set or the project sets `checksBy` to `"crew"`. `lean` is checked for its usage and flag refusal. It also runs one claude `seat-turn` against `testdata/seat-replay.mjs` and one pi `seat-turn` against `testdata/pi-double.mjs`. It runs `ci-checks list` and `accept` on a synthetic project and compares them with Node, including the question on an open standard input and a relative `TMPDIR` |
-| `node --test testdata/dispatch-check.mjs` | The checks that need no built binary: each builds `crew.main`; one compares a `crew onboard --board` install and refusal with Node, one has Node's `show` read the board row `crew record-pr` wrote, one checks that `crew seat-turn` names the path and cause of a file error, and one has Node and Blood refuse `crew finish --abandon` alike on a decided ready row that a new stage overtook |
-| `node --test testdata/lean-world.mjs` | Builds `crew.main` and compares with Node the Purpose and source lines of a lane's PR and the pull request form, and the stop of a hand-finished lane with red CI. It also checks that `crew show` of a stopped lane does not read a `lean.json` or `finish.json` that resolves outside the lane, that a moved-base recheck reads each list of paths once, and that a lane stopped by a file error records the path and the cause |
-| `blood build crew.hook_compare.main -o /tmp/hook-compare && /tmp/hook-compare /tmp/crew-blood` | The hook gate, run by hand against the same built binary. It runs the Node tests that reach the shell check and compares the Node hooks with `crew hook` |
-| `DEVTEAM_CREW_BIN=/tmp/crew-blood node testdata/visualizer-compare.mjs <base checkout>` | The visualizer comparison, run by hand on a built binary. It runs the server of the base checkout and of this one on the same synthetic crew root and compares every API route, except for times |
+| `blood build crew.main -o /tmp/crew-blood && node testdata/dispatch-check.mjs /tmp/crew-blood` | The dispatch gate, run by hand on a built binary. It expects the verbs in its `PORTED` list to run natively and every other verb's malformed command line to be refused as not ported under `CREW_NO_NODE=1`, so porting a verb adds it to that list. It also expects `help`, `--help` and `-h` to print the verb list and exit 0, a bare `crew` to print it on standard error and exit 2, and any other unknown verb to get Node's refusal plus a hint to run `crew help`; Node has no help. `onboard` runs natively, `--boards` and `--board <draft.json>` too; only a roster with a muse seat goes to Node whole, with a line on standard error, and `CREW_NO_NODE=1` refuses that one case. It also runs the two board setup commands, the card moves, `record-pr` and `show` on one scripted `gh`, compares them with Node's recorded answers, and times their limits through `crew.board_gate.main`, which it builds; the hang cases take about two minutes. `start` is native up to the launch and starts the Node loop even under `CREW_NO_NODE=1`, unless `CREW_BLOOD_LOOP=1` is set or the project sets `checksBy` to `"crew"`. `lean` is checked for its usage and flag refusal. It also runs one claude `seat-turn` against `testdata/seat-replay.mjs` and one pi `seat-turn` against `testdata/pi-double.mjs`. It runs `ci-checks list` and `accept` on a synthetic project and compares them with Node's recorded answers, including the question on an open standard input and a relative `TMPDIR` |
+| `node --test testdata/dispatch-check.mjs` | The checks that need no built binary: each builds `crew.main`; one compares a `crew onboard --board` install and refusal with Node's recorded answers, one has `show` read the board row `crew record-pr` wrote, one checks that `crew seat-turn` names the path and cause of a file error, and one checks that `crew finish --abandon` is refused on a decided ready row that a new stage overtook |
+| `node --test testdata/lean-world.mjs` | Builds `crew.main` and compares with Node's recorded answers the Purpose and source lines of a lane's PR and the pull request form, and the stop of a hand-finished lane with red CI. It also checks that `crew show` of a stopped lane does not read a `lean.json` or `finish.json` that resolves outside the lane, that a moved-base recheck reads each list of paths once, and that a lane stopped by a file error records the path and the cause |
+| `blood build crew.hook_compare.main -o /tmp/hook-compare && /tmp/hook-compare /tmp/crew-blood` | The hook gate, run by hand against the same built binary. It compares `crew hook` with the Node hooks' recorded answers |
 
-`npm test` at the repository root runs `blood check` and every Blood test through `test/blood.test.mjs`. Before the tests start, `testdata/visualizer-setup.mjs` builds this checkout's `crew` binary for the visualizer tests and ignores a `DEVTEAM_CREW_BIN` from the shell. `npm test` fails when that build fails, when a Blood test fails, is refused or is missing, and when `blood` is not installed. It does not run the dispatch gate, the hook gate or the visualizer comparison. CI runs the two gates and the first install below in steps of their own.
+`npm test` at the repository root runs `blood check` and every Blood test through `test/blood.test.mjs`. Before the tests start, `testdata/visualizer-setup.mjs` builds this checkout's `crew` binary for the visualizer tests and ignores a `DEVTEAM_CREW_BIN` from the shell. `npm test` fails when that build fails, when a Blood test fails, is refused or is missing, and when `blood` is not installed. It does not run the dispatch gate or the hook gate. CI runs the two gates and the first install below in steps of their own.
 
 `blood test` caches verdicts. A cached pass is not a fresh run. Set `BLOOD_NO_VERDICT_CACHE=1` to run everything.
 
@@ -88,29 +87,55 @@ Test doubles, comparisons with Node and gates. A world is a set of synthetic lan
 
 | File in `testdata/` | Stands in for or checks | Used by |
 |---|---|---|
-| `closeout-world.mjs` | Runs Node's and Blood's `crew closeout` on equal synthetic lanes and compares them | `closeout_tests.blood` |
+| `agents/` | Fixed seat definitions, so that a model or effort change under `crew/agents` leaves the `crew start` and `crew onboard` recordings as they are | `start-world.mjs`, `onboard_tests.blood` |
+| `closeout-world.mjs` | Runs Blood's `crew closeout` on synthetic lanes and compares it with Node's recorded answers | `closeout_tests.blood` |
 | `dispatch-check.mjs` | The dispatch gate | By hand and CI, on a built binary. `node --test` runs the four checks that need none |
-| `finish-world.mjs` | Runs Node's and Blood's `crew finish` on equal synthetic lanes and compares them. Also compares `crew show` on the stopped lanes of its report group, and checks the Blood pause cases, which have no Node side | `finish_tests.blood`; `dispatch-check.mjs` runs its `undecided` group |
+| `finish-world.mjs` | Runs Blood's `crew finish`, and `crew show` on the stopped lanes of its report group, on synthetic lanes and compares them with Node's recorded answers. Also checks the Blood pause cases, which have no Node side | `finish_tests.blood`; `dispatch-check.mjs` runs its `undecided` group |
 | `forwarder-check.mjs` | Loads the pi forwarder with a stand-in UI | `pi_tests.blood` |
 | `hook-compare.mjs` | The hook gate | `hook_compare.blood` starts it; by hand and CI |
-| `hook-record.mjs` | The recorder of the hook gate | `hook-compare.mjs` |
 | `inbox-fixture.mjs` | Serves the loopback peers for the inbox tests | `inbox_tests.blood` |
-| `lean-world.mjs` | The world of one Blood lane: a bare origin, a `gh` double and an ACP agent that does each seat's work. Also runs Node's loop on the same scenarios, through `node-lane.mjs`, and compares the rows and stops of the base-move, recheck and publish steps. With no arguments, under `node --test`, it builds the checkout's binary, runs the groups for the PR's Purpose and source lines and the pull request form, and for a hand-finished lane with red CI, and for the path lists a moved-base recheck reads, and for lanes stopped by a file error, and checks that `crew show` refuses report files that resolve outside the lane | `lean_tests.blood`; `test/blood.test.mjs` runs its `cont-killed` scene; by hand |
+| `lean-world.mjs` | The world of one Blood lane: a bare origin, a `gh` double and an ACP agent that does each seat's work. Compares the rows and stops of the base-move, recheck and publish steps with what Node's loop gave on the same scenarios, in `recorded/lean.json`. With no arguments, under `node --test`, it builds the checkout's binary, runs the groups for the PR's Purpose and source lines and the pull request form, and for a hand-finished lane with red CI, and for the path lists a moved-base recheck reads, and for lanes stopped by a file error, and checks that `crew show` refuses report files that resolve outside the lane | `lean_tests.blood`; `test/blood.test.mjs` runs its `cont-killed` scene; by hand |
 | `leftovers-world.mjs` | Writes the synthetic checkout, lane archive and `gh` stub that the test compares on | `leftovers_tests.blood` |
-| `node-lane.mjs` | Node's loop over one world of `lean-world.mjs`, as the oracle for the Blood lane | `lean-world.mjs` |
 | `pause-base-record.json` | A saved Blood pause record. The test checks that it still reads back whole | `lean_tests.blood` |
 | `pause.test.mjs` | Builds `crew.main` and checks `crew pause` on lanes it may not read | `npm test` |
 | `crew-check.test.mjs` | Builds `crew.main` and runs `crew check` as a lane's seat would | `npm test` |
-| `pi-double.mjs` | Stands in for pi in RPC mode. For a whole seat it loads the forwarder, or Node's `acp-server.ts`, so `pi-seat-node.mjs` can compare the two runtimes. `AGENT_SCRIPT` picks an `agent` tool scenario for a granted seat. In `--mode json` the same double is the scout child | `pi_tests.blood`, `seat_tests.blood`, `onboard_tests.blood`, `dispatch-check.mjs` |
-| `pi-seat-node.mjs` | Runs Node's side of a pi seat turn, to compare with Blood's | `seat_tests.blood` |
-| `publish-form-oracle.mjs` | The GitHub double and the Node writer, to compare the writes of the pull request form and its report | `publish_tests.blood` |
-| `seat-oracle.mjs` | The Node side of the seat prompt comparison. It runs lines cut from `runLean` in `crew/lean.mjs` between two literal anchor lines, so a change to those lines means updating its anchors | `seat_prompt_tests.blood` |
+| `pi-double.mjs` | Stands in for pi in RPC mode. For a whole seat it loads the forwarder. `AGENT_SCRIPT` picks an `agent` tool scenario for a granted seat. In `--mode json` the same double is the scout child | `pi_tests.blood`, `seat_tests.blood`, `onboard_tests.blood`, `dispatch-check.mjs` |
+| `publish-form-oracle.mjs` | The GitHub double, and the replay of the recorded Node writer's calls, to compare the writes of the pull request form and its report | `publish_tests.blood` |
+| `recorded/`, `recorded-results.mjs` | Node's recorded answers, one file per comparison, and the reader of them. See below | the world scripts and the `*_tests.blood` files that compare with Node |
+| `seat-inputs.mjs` | Writes the inputs of the seat prompt comparison, whose Node answers are in `recorded/seat-prompt.json` | `seat_prompt_tests.blood` |
 | `seat-replay.mjs` | An ACP agent that replays the fixture named by `SEAT_FIXTURE` for a whole seat turn | `seat_tests.blood`, `onboard_tests.blood`, `dispatch-check.mjs`, `lean-world.mjs` |
-| `start-world.mjs` | Runs Node's and Blood's `crew start` on equal scratch checkouts and compares them | `start_tests.blood` |
-| `update-world.mjs` | Compares `where` and `update` with `bin/crew.mjs` and checks the build and the link. With `--real` it runs the first install above on a scratch home with the real toolchain | `update_tests.blood`; CI runs `--real` |
-| `visualizer-compare.mjs` | The visualizer comparison | By hand, on a built binary |
+| `start-world.mjs` | Runs Blood's `crew start` on scratch checkouts and compares it with Node's recorded answers | `start_tests.blood` |
+| `update-world.mjs` | Compares `where` and `update` with the recorded answers of `bin/crew.mjs` and checks the build and the link. With `--real` it runs the first install above on a scratch home with the real toolchain | `update_tests.blood`; CI runs `--real` |
 | `visualizer-setup.mjs` | The `npm test` setup that builds the binary | `npm test` |
 | `world-processes.mjs` | The last check of the four comparisons that start seats: a process whose command or working directory is still in the comparison's scratch folder is ended and fails the run | `closeout-world.mjs`, `finish-world.mjs`, `lean-world.mjs`, `start-world.mjs` |
+
+### Recorded answers
+
+A file in `testdata/recorded/` holds what the Node crew answered to the inputs of a test, so the test
+needs no Node crew. The inputs are synthetic. Scratch folders, home folders, PIDs, times and the models
+of the live scout definitions are replaced with fixed words, and each test compares Blood's answer after
+the same replacements. A case with no recording fails.
+
+`recorded/manifest.json` counts the cases of each file and lists the differences and the Node-side cases
+that went. The answers were captured from the Node crew of commit `1fe0da3a`, while each comparison still ran both
+runtimes and passed. Nothing regenerates them. A change that alters Blood's answer edits the recording in
+the same change, and its pull request names the difference.
+
+To check an entry against the Node crew it came from:
+
+1. Make a checkout of that commit: `git worktree add /tmp/base 1fe0da3a`. Its tests and world scripts
+   still run both runtimes.
+2. There, find the comparison that now reads the entry's file. Make it print Node's side, after the
+   replacements it already makes, and run that test or world script.
+3. Compare what it prints with the entry. The words in place of scratch folders and PIDs are the ones this
+   tree's reader of the file puts in. The manifest says for each listed difference whose answer the entry holds.
+   `dispatch.json` compares file modes and was recorded under `umask 002`, so run that commit's
+   `dispatch-check.mjs` under the same mask.
+
+The `closeout.json` entries for macOS (`18.unprovable run, off Linux`, `18.run started late` and the two
+`18.claim becomes` ones) came from that commit's `bin/crew.mjs` run on Linux with `process.platform` set to
+`darwin`, through a module named by `NODE_OPTIONS=--import=`. The `working directories not checked` line that
+Linux adds there is left out. No run on a Mac has checked them.
 
 ## `crew serve`
 

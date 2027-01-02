@@ -666,7 +666,7 @@ test "a pull request one runtime opened keeps one report comment with the text o
             let second = if first == "node" { "blood" } else { "node" }
             for runtime in [first.clone(), second.clone()] {
                 if runtime == "node" {
-                    let _ = sh(root, "$oracle node 'node report' 'node title' 'node form'")?
+                    let _ = sh(root, "$oracle replay 'shared $first first'")?
                 } else {
                     let form = crew.record_json.parse("{\"lane\":\"lane\",\"title\":\"blood title\",\"text\":\"blood form\"}") ?? .Null
                     assert publish(hosted, head(hosted) ?? "", "feat: x", "blood report", form) is .Open
@@ -682,26 +682,20 @@ test "the form and report writes of a publication are Node's, call for call" {
     provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
         let script_path = "${sh(".", "pwd")?}/testdata/publish-form-oracle.mjs"
         for scenario in ["folded", "split", "multibyte", "oversize", "split reused", "split, comment lost", "split, comment id unreadable", "two comments", "split, last edit fails", "split, last edit dropped", "opened by hand", "template gone", "no parts", "no parts, new", "body unreadable", "body unreadable, no form", "create fails, ours listed", "create fails, another listed"] {
-            let outcomes: Vec<str> = []
-            for runtime in ["node", "blood"] {
-                let dir = std.test.TempDir.new()?
-                defer std.test.TempDir.close(move dir) ?? ()
-                let root = std.test.TempDir.path(dir).clone()
-                let at = checkout(root)?
-                let oracle = "node '$script_path' '$root'"
-                script("$root/gh", "exec $oracle \"$$@\"")?
-                let _ = sh(root, "$oracle seed '$scenario'")?
-                let ended = if runtime == "node" { sh(root, "$oracle node")? } else {
-                    let hosted = Checkout { cwd: at.cwd.clone(), task_dir: at.task_dir.clone(), branch: "lane", base: "trunk", gh: "$root/gh" }
-                    let form = crew.record_json.parse(std.sys.Fs.read_text("$root/form.json")?) ?? .Null
-                    match publish(hosted, head(hosted) ?? "", "feat: x", std.sys.Fs.read_text("$root/report.txt")?, form) {
-                        .Open { owned, shown, comment, .. } => "open $owned $shown $comment",
-                        _ => "unopened",
-                    }
-                }
-                outcomes.push("$scenario: ${ended.trim()} ${sh(root, "$oracle show calls")?}")
+            let dir = std.test.TempDir.new()?
+            defer std.test.TempDir.close(move dir) ?? ()
+            let root = std.test.TempDir.path(dir).clone()
+            let at = checkout(root)?
+            let oracle = "node '$script_path' '$root'"
+            script("$root/gh", "exec $oracle \"$$@\"")?
+            let _ = sh(root, "$oracle seed '$scenario'")?
+            let hosted = Checkout { cwd: at.cwd.clone(), task_dir: at.task_dir.clone(), branch: "lane", base: "trunk", gh: "$root/gh" }
+            let form = crew.record_json.parse(std.sys.Fs.read_text("$root/form.json")?) ?? .Null
+            let ended = match publish(hosted, head(hosted) ?? "", "feat: x", std.sys.Fs.read_text("$root/report.txt")?, form) {
+                .Open { owned, shown, comment, .. } => "open $owned $shown $comment",
+                _ => "unopened",
             }
-            assert outcomes[1] == outcomes[0]
+            assert "$scenario: ${ended.trim()} ${sh(root, "$oracle show calls")?}" == sh(root, "$oracle recorded '$scenario'")?
         }
     } }
 }

@@ -1,0 +1,22 @@
+{
+"session start 1": {"stdout":"{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"crew: this checkout is not onboarded (not-onboarded: <root>/home/.crew/projects/github.com/o/r/project.json: ENOENT; run crew onboard (or /onboard to calibrate)).\"}}\n"},
+"session start 2": {"stdout":"{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"crew: this checkout is not onboarded (not-onboarded: <root>/home/.crew/projects/github.com/o/r/project.json: ENOENT; run crew onboard (or /onboard to calibrate)).\"}}\n"},
+"session start 3": {"stdout":""},
+"session start 4": {"stdout":""},
+"session start 5": {"stdout":""},
+"session start 6": {"stdout":""},
+"session start 7": {"stdout":""},
+"session start 8": {"stdout":""},
+"session start 9": {"stdout":""},
+"session start 10": {"stdout":""},
+"session start 11": {"stdout":""},
+"session start 12": {"stdout":""},
+"session start 13": {"stdout":""},
+"session start 14": {"stdout":"{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"crew: this checkout is onboarded but stale (onboarding-stale: run crew onboard (or /onboard to calibrate) for this checkout).\"}}\n"},
+"session start 15": {"stdout":""},
+"session start 16": {"stdout":"{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"crew: this checkout is onboarded but stale (onboarding-stale: <root>/home/.crew/projects/github.com/o/r/project.json must be a regular file with no symbolic links).\"}}\n"},
+"session start 17": {"stdout":"{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"crew: this checkout is onboarded but stale (onboarding-stale: <root>/home/.crew/projects must be a real directory under the crew root with no symbolic links).\"}}\n"},
+"session start 18": {"stdout":"{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"crew: this checkout is onboarded but stale (onboarding-stale: ENAMETOOLONG: name too long, lstat '<root>/home/.crew/projects/github.com/o/rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr').\"}}\n"},
+"session start 19": {"stdout":"{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"crew: this checkout is not onboarded (not-onboarded: origin is not a supported GitHub repository URL; set a GitHub origin and run crew onboard).\"}}\n"},
+"session start 20": {"stdout":"{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"crew: this checkout is not onboarded (not-onboarded: project record directory contains whitespace: <root>/ho me/.crew/projects/github.com/o/r).\"}}\n"}
+}

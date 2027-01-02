@@ -1,6 +1,6 @@
 namespace crew.lean
 
-// One run of `testdata/lean-world.mjs`: `all`, or the finish scenarios of one Node test title.
+// One run of `testdata/lean-world.mjs`: a share of `all`, or the finish scenarios of one Node test title.
 fn world_run(key: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let dir = std.test.TempDir.new()?
     defer std.test.TempDir.close(move dir) ?? ()
@@ -19,7 +19,17 @@ fn world_run(key: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys
 
 @timeout(ms: 480000)
 test "thin Blood lane opens one local PR and refuses unsupported runs" {
-    provide { std.sys.Host } { world_run("all")? }
+    provide { std.sys.Host } { world_run("all:1/3")? }
+}
+
+@timeout(ms: 480000)
+test "thin Blood lane opens one local PR and refuses unsupported runs, second share" {
+    provide { std.sys.Host } { world_run("all:2/3")? }
+}
+
+@timeout(ms: 480000)
+test "thin Blood lane opens one local PR and refuses unsupported runs, third share" {
+    provide { std.sys.Host } { world_run("all:3/3")? }
 }
 
 @timeout(ms: 480000)
@@ -110,6 +120,10 @@ test "a committed finish-ready return after conflict resolution proves against t
 @timeout(ms: 480000)
 test "a published rebase replaces only the journal-leased PR head" {
     provide { std.sys.Host } { world_run("republish")? }
+}
+
+@timeout(ms: 480000)
+test "a hand-finished published rebase replaces only the journal-leased PR head" {
     provide { std.sys.Host } { world_run("hand-ci")? }
 }
 

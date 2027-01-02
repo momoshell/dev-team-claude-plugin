@@ -6,6 +6,8 @@ const DEFAULT_LIMIT_MS: u64 = 300000
 const SAID_BYTES: u64 = 16000
 /// The least a cut failure line keeps at the head of an answer.
 const LED_BYTES: u64 = 80
+/// Room for the count of the failure lines that do not fit even when cut.
+const COUNT_BYTES: u64 = 64
 const USAGE: str = "usage: crew check [--test <file> <title>]"
 
 /// Why nothing was run.
@@ -263,11 +265,13 @@ fn short(wrote: str) -> str {
     let said = found.text.clone()
     if said.len() <= SAID_BYTES { return said }
     let lost: Vec<str> = []
+    let starts: Vec<u64> = []
     for (at, line) in found.failures {
-        if said.len() - at > SAID_BYTES / 2 { lost.push(line.clone()) }
+        if said.len() - at <= SAID_BYTES / 2 { continue }
+        lost.push(line.clone())
+        starts.push(at)
     }
-    // Room for the count of the lines that do not fit even when cut.
-    let room = SAID_BYTES / 2 - 64
+    let room = SAID_BYTES / 2 - COUNT_BYTES
     let most = LED_BYTES
     let past = room + 1
     while past - most > 1 {
@@ -282,9 +286,15 @@ fn short(wrote: str) -> str {
         led.push("$cut\n")
         held += 1
     }
-    if held < lost.len() { led.push("(${lost.len() - held} more failure lines left out)\n") }
     let start = said.len() - (SAID_BYTES - led.len())
+    if held < lost.len() { start += COUNT_BYTES }
     while !said.is_char_boundary(start) { start += 1 }
+    // The end may begin early enough to show some of those that did not fit.
+    let gone: u64 = 0
+    for i in held..starts.len() {
+        if starts[i] < start { gone += 1 }
+    }
+    if gone > 0 { led.push("($gone more failure lines left out)\n") }
     led.push(said[start..said.len()])
     led
 }

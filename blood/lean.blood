@@ -224,7 +224,7 @@ struct Run {
     refreshed: bool = false
     /// The prediction for the pending review has moved the build already.
     predicted: bool = false
-    /// The lane commit before the publication rebase.
+    /// The lane commit before the publication rebase, or the head a mechanical lane's recheck found checked.
     committed: str = ""
     rechecks: u64 = 0
     /// The next review batch follows a publication recheck.
@@ -1767,29 +1767,39 @@ fails { std.sys.IoError } {
         if uncommit(mut run) is .Some(event) { return event }
         return checked_again(mut run, .Null)
     }
+    // A mechanical lane reads the paths only to keep its suite: not where it ran none, or resolved a conflict.
+    let mechanical = run.lane.tier == "mechanical"
+    let unread = mechanical && (run.resolved || ci_gate(run) || !crew.seat_value.has(run.lane.spec, "suite"))
+    if mechanical && !unread {
+        // It compares from the head its last green suite checked, which every saved run names:
+        // `suite_passed` clears `pre_rebase`, and the next rebase to move the head saves the one it left.
+        run.committed = if run.pre_rebase.is_empty() { run.sha.clone() } else { run.pre_rebase.clone() }
+        // Nothing moved since that suite, so it and the proof before it stand.
+        if run.sha == run.committed { return .Passed }
+    }
     let old_base = crew.recheck.parent(run.checkout, run.committed)
-    // A mechanical lane's route looks at no path, so it reads none.
-    let read: Option<crew.recheck.Comparison> = if run.lane.tier == "mechanical" { .None } else { crew.recheck.compare(run.checkout, ends_of(run, old_base)) }
+    let read: Option<crew.recheck.Comparison> = if unread { .None } else { crew.recheck.compare(run.checkout, ends_of(run, old_base)) }
     let found = crew.recheck.scope(read)
     let shared: Option<(Vec<str>, Vec<str>)> = if crew.seat_value.items(at(run.lane.spec, "fastChecks")).len() > 0 { crew.recheck.shared_locks(read) } else { .None }
     let route = crew.recheck.route(crew.recheck.Facts {
-        mechanical: run.lane.tier == "mechanical", ci: ci_gate(run), scope: found, head_changed: true,
+        mechanical, ci: ci_gate(run), scope: found, head_changed: true,
         rechecks: run.rechecks, resolved: run.resolved, lock_only: shared.is_some(),
     })
     run.recheck_lines = []
-    if !route.row {
+    // With no review to fall back on, the proof comes first and an unproved test stops the lane.
+    if !route.row || mechanical {
         match reprove(mut run)? {
             .Passed => {},
             .Rework => { return failed(.ProofUnproven) },
             other => { return other },
         }
         if route.suite && crew.seat_value.has(run.lane.spec, "suite") { return recheck_suite(mut run)? }
-        return .Passed
+        if !route.row { return .Passed }
     }
     let fields = scope_fields(run)
     let measured_scope = !(found is .Unmeasured)
     let disjoint = route.review is .Skipped
-    if disjoint {
+    if disjoint && !mechanical {
         match reprove(mut run)? {
             .Passed => {},
             // As Node, a test that is no longer proved takes the full recheck, which asks the builder.
@@ -1806,11 +1816,12 @@ fails { std.sys.IoError } {
         row.push(("oldBase", string(old_base)))
         row.push(("reason", string("clean-disjoint")))
         crew.lean_turn.row(mut run.lane, "recheck-scope", .None, row)
-        let what = if ci_gate(run) || !crew.seat_value.has(run.lane.spec, "suite") { "Reviews" } else { "The suite and reviews" }
+        let what = if mechanical { "The suite" } else if ci_gate(run) || !crew.seat_value.has(run.lane.spec, "suite") { "Reviews" } else { "The suite and reviews" }
+        let subject = if mechanical { "It was" } else { "They were" }
         // The base moved: an earlier pass stands, but it narrows no later prompt.
         run.reviews.tech.base = ""
         if ci_gate(run) { run.reviews.reviewed = "" }
-        run.recheck_lines.push("- $what checked pre-rebase commit ${run.committed} on old base $old_base. They were not repeated on rebased commit ${run.sha} on new base ${run.base} because the rebase was clean and shared no path.")
+        run.recheck_lines.push("- $what checked pre-rebase commit ${run.committed} on old base $old_base. $subject not repeated on rebased commit ${run.sha} on new base ${run.base} because the rebase was clean and shared no path.")
         return .Passed
     }
     let wrote = false
@@ -2220,7 +2231,7 @@ fn suite_unmeasured(mut run: Run, ran: crew.suite.Ran, after: crew.suite.Rerun, 
     }
 }
 
-/// A mechanical lane has no review: the suite runs again on the rebased commit.
+/// The suite again, on the rebased commit: a mechanical lane's recheck of a shared scope, or a hand one.
 fn recheck_suite(mut run: Run) -> crew.r#loop.Event
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
 fails { std.sys.IoError } {

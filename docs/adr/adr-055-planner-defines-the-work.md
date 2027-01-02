@@ -588,6 +588,9 @@ head. The `recheck-scope` row and PR Verification name the checked commit,
 both bases and the rebased commit; the suite and reviews did not check the
 rebased head.
 
+Amended 2027-01-02 (#3112): under the Blood loop a mechanical lane repeats only
+proof after a clean disjoint rebase, not the suite. The Node loop is unchanged.
+
 A base change can break a lane through another file, for example by changing a
 function the lane calls. Proof may miss that break. Of the finished disjoint
 rechecks measured on 2026-11-21, none of 15 in the-power found anything; the

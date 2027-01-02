@@ -368,10 +368,14 @@ pub struct Route {
     pub bound: bool = false
 }
 
-/// `crew/loop.mjs`'s choice after the publication rebase.
+/// `crew/loop.mjs`'s choice after the publication rebase; unlike it, a mechanical lane keeps its
+/// suite over a clean disjoint one.
 pub fn route(facts: Facts) -> Route {
     if !facts.head_changed { return Route {} }
-    if facts.mechanical { return Route { prove: true, suite: !facts.ci } }
+    if facts.mechanical {
+        let carried = facts.scope is .Disjoint && !facts.resolved && !facts.ci
+        return Route { prove: true, suite: !facts.ci && !carried, row: carried }
+    }
     if facts.scope is .Disjoint && !facts.resolved { return Route { prove: true, row: true } }
     let spent = facts.rechecks >= MAX_RECHECKS
     if facts.scope is .Shared && facts.lock_only && !facts.resolved && !spent {

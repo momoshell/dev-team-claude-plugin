@@ -740,7 +740,7 @@ enum Done {
 /// Runs `job` while the old source of the entries in `only`, or of every entry, is built. A turn that
 /// stops the lane, or a check that does not pass, cancels the build.
 fn prepare_beside(mut run: Run, stage: str, only: Option<Vec<u64>>, job: Job) -> Done
-needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
 fails { std.sys.IoError } {
     let checking = job is .Checks
     let input = proof_input(run)
@@ -826,7 +826,7 @@ fails { std.sys.IoError } {
 
 /// A builder turn, with the old source built meanwhile where no result for that base can be reused.
 fn builder_turn(mut run: Run, stage: str, request: std.json.Value, files: Option<Vec<str>>) -> crew.lean_turn.Turned
-needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
     // One prepared on another base, or for named tests only, is of no use to this turn.
     if run.prepared.len() > 0 && (run.prepared[0].base != run.start || run.prepared[0].filtered) {
@@ -851,7 +851,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
 /// The fast checks. After a base move with named tests the old source of the tests with no reusable
 /// result is built on the new base meanwhile.
 fn fast_step(mut run: Run) -> crew.r#loop.Event
-needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
 fails { std.sys.IoError } {
     let moved = run.preparing.len() > 0
     run.preparing = []
@@ -1616,7 +1616,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
 
 /// The paths a review reads: the build's changes, or on a lock-only recheck the rebased commit's.
 fn touched(run: Run, tree: str) -> Option<Vec<str>>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     if !run.lock_only || republishing(run.lane.spec) {
         return if kept(run) { crew.publish.changed(run.checkout, tree, run.base) } else { crew.publish.changed(run.checkout, tree) }
     }
@@ -2722,8 +2722,7 @@ fn suite_lines(run: Run) -> Vec<str> {
 }
 
 fn commit(mut run: Run) -> crew.r#loop.Event
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
-fails { std.sys.IoError } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let passed = run.reviews.checked.clone()
     let judge = run.lane.tier == "judge"
     let read = if mechanical(run) { run.passed == passed } else { run.reviews.reviewer.passed == passed }
@@ -3182,7 +3181,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         .Suite => suite(mut run)?,
         .Review => review(mut run, "reviewer")?,
         .SecondReview => review(mut run, "tech-lead")?,
-        .Commit => commit(mut run)?,
+        .Commit => commit(mut run),
         .Publish => publish(mut run, moves),
         .Ci => ci(mut run),
         .Proof => proof(mut run)?,
@@ -3756,8 +3755,7 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, 
 /// the stop signals holds them back for the whole run, so that a stop also ends the `gh` of a move.
 /// The lane runs under `Signals.Lane`, so a stop ends it where it would with no board.
 fn boarded(spec: std.json.Value, root: str) -> Ending
-needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, crew.run_pid.ProbeIo, crew.onboard_record.Publish, std.tasks.Tasks }
-fails { std.sys.IoError } {
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, crew.run_pid.ProbeIo, crew.onboard_record.Publish, std.tasks.Tasks } {
     let moves: std.sync.Channel<str> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move moves)
     // A rebase only republishes, so it has no `started`. Node's truthiness: the spec is not yet validated.
@@ -3812,7 +3810,7 @@ fails { std.sys.IoError } {
 }
 
 /// Writes the lines of the run's board moves, once they are all over.
-fn say(lines: Vec<str>) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } {
+fn say(lines: Vec<str>) needs { std.os.Libc, std.sys.Stdio } {
     for line in lines { let _ = crew.board.put_from(line, 0, false, true) }
 }
 
@@ -3982,7 +3980,7 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
             std.sys.Stdio.write_out(unread())?
             return 1
         }
-        let end = boarded(holding_parts(spec, source), root)?
+        let end = boarded(holding_parts(spec, source), root)
         ended(mut end.lane, end.reason, end.pr, end.head)?
         } catch {
         std.sys.IoError { path, kind } => {

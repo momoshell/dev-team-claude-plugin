@@ -116,7 +116,7 @@ fn check_location(seen: Loaded) needs { std.sys.Fs } fails { Refusal } {
     }
 }
 
-fn require_project(lane: Loaded) needs { std.sys.Fs } fails { Refusal } {
+fn require_project(lane: Loaded) fails { Refusal } {
     if crew.lean.lane_project_defect(lane.spec) is .Some(stale) { fail refusal(stale.reason, stale.detail) }
 }
 
@@ -1293,7 +1293,7 @@ fn run_env(resumed: bool) -> Vec<str> {
 }
 
 fn launch_run(lane: Loaded, run: Launch)
-needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo, crew.run_died.WriteIo } fails { Refusal } {
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, crew.run_pid.ProbeIo, crew.run_died.WriteIo } fails { Refusal } {
     let task = lane.task.clone()
     let spec_path = std.path.join(task, if run.resume.is_some() { "resume.json" } else { "finish.json" })
     let folder = std.path.join(lane.root, "briefs/started")
@@ -1449,12 +1449,12 @@ fn record_return(lane: Loaded, notes: str) needs { std.sys.Fs, crew.run_died.Wri
 }
 
 fn git_said(cwd: str, task: str, args: Vec<str>) -> Option<str>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     git_within(cwd, task, args, 60000)
 }
 
 fn git_within(cwd: str, task: str, args: Vec<str>, ms: u64) -> Option<str>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let at = crew.publish.Checkout { cwd: cwd.clone(), task_dir: task.clone(), branch: "", base: "", command_ms: ms }
     let ran = crew.publish.git(at, args)
     if ran.status == "green" { .Some(ran.stdout.trim().clone()) } else { .None }
@@ -1468,14 +1468,14 @@ struct Undo {
 }
 
 fn on_branch(lane: Loaded) -> bool
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let cwd = crew.lane_core.text(lane.spec, "cwd") ?? ""
     let found = git_said(cwd, lane.task, ["symbolic-ref", "--quiet", "--short", "HEAD"].to_vec())
     found is .Some(name) && crew.lane_core.text(lane.spec, "branch") == .Some(name.clone())
 }
 
 fn undo_of(lane: Loaded, stop_at: u64) -> Option<Undo>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } fails { Refusal } {
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } fails { Refusal } {
     let rows = lane.rows.clone()
     let name = lane.lane.clone()
     let commit: Option<u64> = .None
@@ -1623,7 +1623,7 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process
 
 /// A ready lane goes through another finish pass, on the first pass's spec with new guidance.
 fn return_ready(lane: Loaded, ready_at: u64, file: str)
-needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo, crew.run_died.WriteIo } fails { Refusal } {
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, crew.run_pid.ProbeIo, crew.run_died.WriteIo } fails { Refusal } {
     let rows = lane.rows.clone()
     let name = lane.lane.clone()
     let stop: std.json.Value = .Null

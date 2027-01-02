@@ -1,7 +1,7 @@
 namespace crew.publish
 
 /// Runs `script` in `dir` and returns its trimmed output.
-fn sh(dir: str, script: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+fn sh(dir: str, script: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
     let command = std.sys.command("sh")
     for arg in ["-c", "cd '$dir' && $script"] { std.sys.arg(mut command, arg.clone()) }
     let ran = std.sys.Process.run_status(command)?
@@ -9,26 +9,26 @@ fn sh(dir: str, script: str) -> str needs { std.sys.Process } fails { std.sys.Io
 }
 
 /// A clone on branch `lane` at the one commit its origin's `trunk` holds.
-fn checkout(root: str) -> Checkout needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+fn checkout(root: str) -> Checkout needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("$root/task")?
     let _ = sh(root, "git init -q --bare origin.git && git clone -q origin.git work 2>/dev/null && cd work && git config user.name t && git config user.email t@example.invalid && git checkout -q -b trunk && echo x > a && git add a && git commit -qm base && git push -q origin trunk && git checkout -q -b lane")?
     Checkout { cwd: "$root/work", task_dir: "$root/task", branch: "lane", base: "trunk" }
 }
 
 /// An executable shell script at `path`.
-fn script(path: str, body: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+fn script(path: str, body: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     std.sys.write_text(path, "#!/bin/sh\n$body\n")?
     let _ = sh("/", "chmod +x '$path'")?
 }
 
 /// `at` with a `git` that runs `body` first, then the real one.
-fn with_git(at: Checkout, root: str, body: str) -> Checkout needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+fn with_git(at: Checkout, root: str, body: str) -> Checkout needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     script("$root/git-double", "$body\nexec git \"$$@\"")?
     Checkout { cwd: at.cwd.clone(), task_dir: at.task_dir.clone(), branch: at.branch.clone(), base: at.base.clone(), git: "$root/git-double" }
 }
 
 /// `at` with a `gh` that logs each call, lists `$root/list` and runs `create` or `edit`.
-fn with_gh(at: Checkout, root: str, body: str) -> Checkout needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+fn with_gh(at: Checkout, root: str, body: str) -> Checkout needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     script("$root/gh-double", "echo \"$$2\" >> '$root/gh.log'\n$body\ncase \"$$2\" in\nlist) cat '$root/list' 2>/dev/null || echo '[]' ;;\ncreate) cp '$root/made' '$root/list' 2>/dev/null ;;\nview) cat '$root/view' ;;\nesac")?
     std.sys.write_text("$root/made", record(1, "lane", "trunk"))?
     Checkout { cwd: at.cwd.clone(), task_dir: at.task_dir.clone(), branch: at.branch.clone(), base: at.base.clone(), gh: "$root/gh-double" }
@@ -72,12 +72,12 @@ fn unopened(published: Published) -> str {
 }
 
 /// HEAD, branch, staged paths, status and contents.
-fn state(at: Checkout) -> str needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+fn state(at: Checkout) -> str needs { std.sys.Process } fails { std.sys.IoError } {
     sh(at.cwd, "git rev-parse HEAD; git branch --show-current; git diff --cached; git status --porcelain --untracked-files=all; cat a b c 2>/dev/null; true")?
 }
 
 /// Commits `c` on the lane and pushes a `trunk` commit that writes `file`, then fetches.
-fn diverge(at: Checkout, file: str) needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, std.Malformed } {
+fn diverge(at: Checkout, file: str) needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
     let _ = sh(at.cwd, "echo mine > c && git add c && git commit -qm mine && git clone -q -b trunk ../origin.git ../other && cd ../other && echo theirs > $file && git add $file && git -c user.name=t -c user.email=t@example.invalid commit -qm theirs && git push -q origin trunk")?
     assert fetch(at)
 }

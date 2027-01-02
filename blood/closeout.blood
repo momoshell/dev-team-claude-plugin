@@ -792,7 +792,7 @@ fn prepare_archive(c: Ctx, archive: str, worktree: str, absent: bool) needs { st
 
 /// Takes the checkpoint of a dirty worktree and says how to recover it, once per commit.
 fn save(c: Ctx, worktree: str, common: str, last: str, mut held: Held) -> str
-needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio } fails { crew.run_died.Refused } {
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals } fails { crew.run_died.Refused } {
     let task = real_or(c.task)?
     let taken = crew.checkpoint.capture_for_closeout(common, c.lane, worktree, task, crew.checkpoint.GIT_MS)
     let .Some(saved) = taken.checkpoint else { fail refuse("cannot checkpoint dirty worktree: ${taken.reason}") }
@@ -804,7 +804,7 @@ fn printable(path: str) -> str {
     crew.record_pr.flat(path)
 }
 
-fn stop_processes(worktree: str, mut held: Held) needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, crew.run_pid.ProbeIo } {
+fn stop_processes(worktree: str, mut held: Held) needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, crew.run_pid.ProbeIo } {
     let found = crew.worktree_processes.reap(worktree)
     for p in found.stopped { held.say("stopped process PID ${p.pid}: ${printable(p.path)}") }
     for p in found.unproven { held.say("process PID ${p.pid}: ${printable(p.path)}: not proven stopped") }
@@ -910,7 +910,7 @@ fn pr_view(c_url: str, fields: str) -> std.json.Value needs { std.sys.Fs, std.sy
 }
 
 fn print_points(points: crew.published_points.Points, head: str, repo: Vec<str>, mut held: Held)
-needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } {
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
     let h = crew.open_point_text.History { cwd: ".", repo: repo.clone(), bounds: crew.leftovers.limits(), default_head: .None, measured: false, heads: Map.new() }
     let from: Option<str> = points.head.clone()
     if from is .None && !head.is_empty() { from = .Some(head.clone()) }
@@ -1168,7 +1168,7 @@ fails { crew.run_died.Refused } {
 
 /// The first step: what to remove, or a refusal. It removes and moves nothing of the lane.
 fn decide(lane: str, discard: bool, home: str, mut held: Held) -> Removal
-needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, crew.run_pid.ProbeIo, crew.run_died.WriteIo }
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, crew.run_pid.ProbeIo, crew.run_died.WriteIo }
 fails { crew.run_died.Refused } {
     let s = look(lane, discard, home)?
     let a = admit(lane, discard, mut s, mut held)?

@@ -300,7 +300,7 @@ fn observe(path: str) -> crew.seat_memory.Observed needs { std.sys.Fs } {
 
 /// The team memory section, empty when the role takes none or there is none.
 fn memory_section(mut lane: Lane, stage: str, role: str, id: str) -> str
-needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let dir = std.sys.Env.var("CREW_MEMORY_DIR") ?? "${lane.cwd}/.claude/dev-team/memory"
     let index = observe("$dir/MEMORY.md")
     let world: Vec<crew.seat_memory.Observed> = [observe(dir)].to_vec()
@@ -349,8 +349,8 @@ fn guidelines(lane: Lane) -> str needs { std.sys.Fs } {
 }
 
 fn prompt_for(mut lane: Lane, stage: str, seat: Seated, role: str, request: std.json.Value, prior: Option<crew.seat_prompt.Prior>) -> str
-needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let section = if seat.memory && !crew.seat_value.has(request, "repair") && prior.is_none() { memory_section(mut lane, stage, role, text(request, "id"))? } else { "" }
+needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let section = if seat.memory && !crew.seat_value.has(request, "repair") && prior.is_none() { memory_section(mut lane, stage, role, text(request, "id")) } else { "" }
     let def = crew.seat_prompt.Definition { source: seat.source.clone(), charters: seat.charters.clone(), body: seat.body.clone() }
     let do_not_flag = if role == "reviewer" || role == "tech-lead" { guidelines(lane) } else { "" }
     let wait: Option<i64> = if seat.agent == "claude" { .Some(seat.wait_s) } else { .None }
@@ -664,7 +664,7 @@ fails { std.sys.IoError, Unseated } {
         crew.record_json.put(mut asked, "prForm", .Bool { value: true })
         lane.form_asked.push(turn_id.clone())
     }
-    let prompt = prompt_for(mut lane, stage, seat, role, crew.record_json.object(asked.clone()), .None)?
+    let prompt = prompt_for(mut lane, stage, seat, role, crew.record_json.object(asked.clone()), .None)
     let prior: Vec<str> = []
     if role == "reviewer" || role == "tech-lead" {
         for finding in crew.seat_value.items(at(request, "feedback")) {
@@ -766,7 +766,7 @@ fails { std.sys.IoError, Unseated } {
             rerun = true
             crew.record_json.put(mut asked, "rerun", crew.record_json.object([("error", string(why)), ("reason", string(if ran.reason.is_empty() { "turn-failed" } else { ran.reason.clone() }))].to_vec()))
             // The rerun repeats the prompt, and says so when the turn was cut at its wait limit.
-            prompt = prompt_for(mut lane, stage, seat, role, crew.record_json.object(asked.clone()), .Some(crew.seat_prompt.Prior { prompt: prompt.clone(), wait_s: seat.wait_s }))?
+            prompt = prompt_for(mut lane, stage, seat, role, crew.record_json.object(asked.clone()), .Some(crew.seat_prompt.Prior { prompt: prompt.clone(), wait_s: seat.wait_s }))
             stem = "$turn_id.rerun"
         } else {
             if read.ends is .Some(why) {
@@ -779,7 +779,7 @@ fails { std.sys.IoError, Unseated } {
             let defects = read.defects.clone()
             if !read.error.is_empty() { defects.push(read.error.clone()) }
             crew.record_json.put(mut asked, "repair", crew.record_json.object([("defects", strings(defects))].to_vec()))
-            prompt = prompt_for(mut lane, stage, seat, role, crew.record_json.object(asked.clone()), .None)?
+            prompt = prompt_for(mut lane, stage, seat, role, crew.record_json.object(asked.clone()), .None)
             stem = "$turn_id.repair"
         }
     }

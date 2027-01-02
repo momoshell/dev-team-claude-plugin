@@ -503,7 +503,7 @@ fn is_wrapper_name(name: str) -> bool {
 }
 
 /// Whether a planner assignment in `root` names `target` as a brief.
-fn named_brief(root: str, target: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+fn named_brief(root: str, target: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     for entry in std.sys.Fs.list(root)? {
         if !is_wrapper_name(entry.name) { continue }
         let wrapper = crew.lane_core.real(std.path.join(root, entry.name))?
@@ -538,7 +538,6 @@ fn is_handed(config: Config, path: Option<str>, cwd: str) -> bool needs { std.sy
         named_brief(root, target)?
     } catch {
         std.sys.IoError { .. } => false,
-        std.Malformed { .. } => false,
     }
 }
 

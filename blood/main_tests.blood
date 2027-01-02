@@ -1,15 +1,12 @@
 namespace crew
 
 test "an unknown or missing verb is refused with exit 2 and runs nothing" {
-    // The Node refusal names the same verbs, so a verb added there turns this red.
-    let node = provide { std.sys.Host } { std.sys.Fs.read_text("../bin/crew.mjs")? }
     provide { std.sys.Stdio.Capture } {
         for verb in ["boot", ""] {
             assert crew.refuse(verb, false) is .Some(2)
         }
         assert std.sys.Stdio.Capture.stdout_bytes().len() == 0
         let list = "; expected onboard, start, show, record-pr, closeout, finish, pause, lanes, inbox, ci-checks, wait, leftovers, steps, viz, where or update"
-        assert node.contains(list)
         let expected = "$list; run `crew help`\n"
         let printed = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "stderr was not UTF-8" }
         assert printed == "crew: unknown verb \"boot\"${expected}crew: unknown verb \"\"${expected}"

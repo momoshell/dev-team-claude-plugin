@@ -10,9 +10,8 @@ fn sh(dir: str, script: str) -> str needs { std.sys.Env, std.sys.Process, std.sy
 }
 
 @timeout(ms: 120000)
-test "a capture commits the whole worktree, conflicts and staged files included, and changes nothing; Node reads it and Blood reads Node's" {
+test "a capture commits the whole worktree, conflicts and staged files included, and changes nothing; its repository file and tree are the ones Node was recorded to write" {
     provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test, std.os.Libc } {
-        let here = std.sys.Fs.resolve(".")?
         let dir = std.test.TempDir.new()?
         defer std.test.TempDir.close(move dir) ?? ()
         let root = std.sys.Fs.resolve(std.test.TempDir.path(dir))?
@@ -34,11 +33,13 @@ test "a capture commits the whole worktree, conflicts and staged files included,
         assert names == ".gitignore\na\ngone\nkept\n\"n\\377\"" || names == ".gitignore\na\ngone\nkept\nn"
         assert sh(work, "git show $commit:a")?.contains("<<<<<<<")
         assert read_repo("$root/task")? == .Some("$work/.git")
-        let script = "const m = await import(process.argv[1]); const [lane, cwd, taskDir, mine] = process.argv.slice(2); if (m.readCheckpointRepo(mine) !== cwd + '/.git') process.exit(3); process.stdout.write(m.captureCheckpoint({ lane, cwd, taskDir }).checkpoint)"
-        let node = sh(work, "node --input-type=module -e \"$$(cat <<'JS'\n$script\nJS\n)\" '$here/../crew/checkpoint.mjs' lane '$work' '$root/node-task' '$root/task'")?
+        // Node's repository file and the tree of its capture, recorded for this worktree.
+        let recorded = crew.recorded.value("checkpoint", "node")?
+        let theirs = crew.recorded.text(recorded, "repo").replace("<root>", root)
+        assert std.sys.Fs.read_text("$root/task/checkpoint-repo.json")? == theirs
+        std.sys.write_text("$root/node-task/checkpoint-repo.json", theirs)?
         assert read_repo("$root/node-task")? == .Some("$work/.git")
-        assert sh(work, "git rev-parse refs/crew/lane/checkpoint")? == node
-        assert sh(work, "git rev-parse $node^{tree}")? == sh(work, "git rev-parse $commit^{tree}")?
+        if names.ends_with("\"n\\377\"") { assert sh(work, "git rev-parse $commit^{tree}")? == crew.recorded.text(recorded, "tree") }
 
         // A capture that fails says why and leaves no commit.
         std.sys.write_text("$root/task/checkpoint-repo.json", "{\"commonDir\":\"$root/node-task\"}\n")?

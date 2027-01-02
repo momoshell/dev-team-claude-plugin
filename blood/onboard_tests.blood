@@ -88,6 +88,16 @@ fn fixture(root: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoEr
     for dir in ["repo", "home/.crew/projects/github.com/o/r", "shims", "tmp"] { std.sys.Fs.make_dir_all("$root/${dir.clone()}")? }
     assert sh("$root/repo", "git init -q && git -c user.name=t -c user.email=t@e commit -q --allow-empty -m initial && git remote add origin git@github.com:O/R.git")?
     assert sh(root, r#"for t in git node env sh cp ps mkfifo rm mv; do ln -s "$(command -v $t)" shims/$t; done; : > shims/fff-mcp; chmod +x shims/fff-mcp"#)?
+    // Blood takes a folder for the crew home when it holds bin/crew.mjs, and a Pi grant when its extension
+    // file exists. No case here runs either, so the home is the checkout's entries with empty ones of both.
+    let source = "${std.path.parent_view(std.sys.Fs.resolve(".")?) ?? "/"}"
+    assert sh(root, "mkdir -p crew-home/bin crew-home/crew/pi/extensions && : > crew-home/bin/crew.mjs")?
+    assert sh(root, "for e in '$source'/*; do case \"$${e##*/}\" in bin|crew) ;; *) ln -s \"$$e\" crew-home/ ;; esac; done")?
+    // The seat definitions are the fixed copies the recordings were made with.
+    assert sh(root, "for e in '$source'/crew/*; do case \"$${e##*/}\" in agents|pi) ;; *) ln -s \"$$e\" crew-home/crew/ ;; esac; done")?
+    assert sh(root, "ln -s '$source'/blood/testdata/agents crew-home/crew/agents")?
+    assert sh(root, "for e in '$source'/crew/pi/*; do [ \"$${e##*/}\" = extensions ] || ln -s \"$$e\" crew-home/crew/pi/; done")?
+    assert sh(root, "for x in advisor fff readgate skeletonread subagent; do : > crew-home/crew/pi/extensions/$$x.ts; done")?
 }
 
 /// Puts the stand-in claude and pi on the fixture's PATH. Each launch adds a line to `launches`.
@@ -95,10 +105,6 @@ fn stand_ins(root: str, home: str, mode: str) needs { std.sys.Fs, std.sys.Proces
     put("$root/shims/claude-agent-acp", "#!/bin/sh\nSEAT_FIXTURE='$home/test/fixtures/acp/claude-turn.ndjson' SEAT_MODE='$mode' SEAT_LAUNCHES='$root/launches' SEAT_LOG='$root/frames' exec node '$home/blood/testdata/seat-replay.mjs' \"$$@\"\n")?
     put("$root/shims/pi", "#!/bin/sh\necho \"pi $$*\" >> '$root/launches'\nexec node '$home/blood/testdata/pi-double.mjs' \"$$@\"\n")?
     assert sh(root, "ln -sf /bin/sh shims/claude && chmod +x shims/claude-agent-acp shims/pi")?
-}
-
-fn checkout() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    "${std.path.parent_view(std.sys.Fs.resolve(".")?) ?? "/"}"
 }
 
 fn isolated(root: str, home: str) -> std.sys.EnvPatch fails { std.Malformed } {
@@ -121,7 +127,7 @@ test "bare onboard directs invalid records to calibration and prints a valid one
         let target = "$root/home/.crew/projects/github.com/o/r/project.json"
         let project = r#"{"suite":"npm test","proof":[]}"#
         std.sys.Fs.make_dir_all("$repo/.crew")?
-        provide { std.sys.Env.Overlay(isolated(root, checkout()?)?) } {
+        provide { std.sys.Env.Overlay(isolated(root, "$root/crew-home")?) } {
             provide { std.os.Libc, std.sys.ProcSys, std.sys.Signals.Test, crew.run_pid.ProbeIo.Live } {
                 for (path, text, reason) in [
                     ("$repo/.crew/project.json", project.clone(), "not-onboarded"),
@@ -163,7 +169,7 @@ test "a muse seat hands the whole run to Node, and CREW_NO_NODE refuses it" {
         put("$root/draft.json", r#"{"suite":"npm test","proof":[]}"#)?
         for text in ["{\"planner\":$muse}", "{\"builder\":{\"advisor\":$muse}}"] {
             roster(root, text.clone())?
-            provide { std.sys.Env.Overlay(isolated(root, checkout()?)?) } {
+            provide { std.sys.Env.Overlay(isolated(root, "$root/crew-home")?) } {
                 provide { std.os.Libc, std.sys.ProcSys, std.sys.Signals.Test, crew.run_pid.ProbeIo.Live } {
                     for (argv, name) in [(["--seats"].to_vec(), "onboard --seats"), (["--check", "$root/draft.json"].to_vec(), "onboard --check")] {
                         let full = argv.clone()
@@ -228,7 +234,7 @@ test "a stopped probe proves its group dead before removing scratch" {
             let tmp = std.r#test.TempDir.with_prefix("onboard-halt-")?
             defer std.r#test.TempDir.close(move tmp)?
             let root = std.sys.Fs.resolve(tmp.path())?
-            let home = checkout()?
+            let home = "$root/crew-home"
             fixture(root)?
             stand_ins(root, home, "silent")?
             let cell = crew.seat_probe.Cell { agent: "claude", model: "anthropic/m", effort: "low", uses: [] }
@@ -257,7 +263,7 @@ test "crew onboard probes each distinct seat cell once across roles and tiers, t
             let tmp = std.r#test.TempDir.with_prefix("onboard-seats-")?
             defer std.r#test.TempDir.close(move tmp)?
             let root = std.sys.Fs.resolve(tmp.path())?
-            let home = checkout()?
+            let home = "$root/crew-home"
             fixture(root)?
             stand_ins(root, home, "")?
             let shared = r#"{"agent":"pi","model":"openai/probe-shared","effort":"high"}"#
@@ -266,40 +272,40 @@ test "crew onboard probes each distinct seat cell once across roles and tiers, t
             put("$root/personal-agents.json", "{\"lead\":$shared}")?
             std.sys.Fs.symlink("$root/personal-agents.json", "$root/home/.crew/agents.json")?
             roster(root, "{\"planner\":$shared,\"builder\":{\"advisor\":$advisor}}")?
-            compare(root, home, ["--seats"].to_vec())?
-            // Node and then Blood: no cell is launched twice by either.
+            compare("probes 1", root, home, ["--seats"].to_vec())?
+            // No cell is launched twice.
             let launched = std.sys.Fs.read_text("$root/launches")?
-            assert launched.split("openai-codex/probe-shared --thinking high").len() == 3
-            assert launched.split("openai-codex/probe-advisor --thinking medium").len() == 3
+            assert launched.split("openai-codex/probe-shared --thinking high").len() == 2
+            assert launched.split("openai-codex/probe-advisor --thinking medium").len() == 2
 
             // A grant refusal keeps the shared cell's one turn.
             roster(root, "{\"planner\":$shared,\"builder\":{\"advisor\":$advisor,\"tiers\":{\"build\":$claude}},\"lead\":{\"tiers\":{\"build\":$claude}}}")?
-            compare(root, home, ["--seats"].to_vec())?
+            compare("probes 2", root, home, ["--seats"].to_vec())?
             std.sys.Fs.make_dir_all("$root/repo/.pi")?
             put("$root/repo/.pi/mcp.json", "{}")?
-            compare(root, home, ["--seats"].to_vec())?
+            compare("probes 3", root, home, ["--seats"].to_vec())?
             std.sys.Fs.remove("$root/repo/.pi/mcp.json")?
             roster(root, "{\"planner\":$shared,\"builder\":{\"advisor\":$advisor,\"tiers\":{\"build\":{\"agent\":\"pi\",\"model\":\"openai/probe-shared\",\"effort\":\"high\",\"advisor\":$claude}}},\"lead\":{\"tiers\":{\"build\":$claude}}}")?
-            compare(root, home, ["--seats"].to_vec())?
+            compare("probes 4", root, home, ["--seats"].to_vec())?
 
             // An unavailable seat records nothing; an unmeasured one does not stop calibration.
             put("$root/draft.json", r#"{"suite":"npm test","proof":[]}"#)?
             let target = "$root/home/.crew/projects/github.com/o/r/project.json"
             roster(root, r#"{"planner":{"agent":"claude","model":"anthropic/probe-key","effort":"high"}}"#)?
-            compare(root, home, ["--check", "$root/draft.json"].to_vec())?
+            compare("probes 5", root, home, ["--check", "$root/draft.json"].to_vec())?
             assert !std.sys.Fs.exists(target)?
             roster(root, r#"{"planner":{"agent":"claude","model":"anthropic/probe-limit","effort":"high"}}"#)?
-            compare(root, home, ["--check", "$root/draft.json"].to_vec())?
+            compare("probes 6", root, home, ["--check", "$root/draft.json"].to_vec())?
             assert std.sys.Fs.exists(target)?
 
             std.sys.Fs.remove("$root/launches")?
             let project = "$root/home/.crew/projects/github.com/o/r/agents.json"
             std.sys.Fs.rename(project, "$project.real")?
             std.sys.Fs.symlink("$project.real", project)?
-            compare(root, home, ["--seats"].to_vec())?
+            compare("probes 7", root, home, ["--seats"].to_vec())?
             std.sys.Fs.remove(project)?
             roster(root, r#"{"unknown":{"model":"openai/nope"}}"#)?
-            compare(root, home, ["--check", "$root/draft.json"].to_vec())?
+            compare("probes 8", root, home, ["--check", "$root/draft.json"].to_vec())?
             assert !std.sys.Fs.exists("$root/launches")?
             assert std.sys.Fs.list("$root/tmp")?.len() == 0
         }
@@ -377,69 +383,54 @@ test "a stop that arrives before the rename leaves the old record and no other f
     }
 }
 
-/// Node's `crew` in the isolated environment of the comparison: only git, node, env and sh on PATH.
-fn node_crew(root: str, home: str, argv: Vec<str>) -> crew.checks.Run
-needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
-fails { std.sys.IoError } {
-    let args = ["node", "$home/bin/crew.mjs", "onboard"].to_vec()
-    for arg in argv { args.push(arg.clone()) }
-    args.push("--checkout")
-    args.push("$root/repo")
-    let watcher = crew.child.stop_signals()?
-    let out = crew.checks.run(crew.checks.Spec {
-        cwd: "$root/repo", program: "$root/shims/env", args,
-        env: ["PATH=$root/shims", "HOME=$root/home", "CREW_HOME=", "TMPDIR=$root/tmp"].to_vec(), timeout_ms: 60000,
-    }, crew.checks.Controls.new(), watcher)
-    std.sys.Signals.close(move watcher)?
-    out
+/// The recorded text under `key`, placed in this run's folders.
+fn placed(v: std.json.Value, key: str, root: str, home: str) -> str {
+    crew.recorded.text(v, key).replace("<root>", root).replace("<crew>", home)
 }
 
-/// Runs Node and then Blood on the same files and compares what each says and writes.
-fn compare(root: str, home: str, argv: Vec<str>)
+/// Runs Blood and compares what it says and writes with what Node did on the same files, recorded
+/// under `label`.
+fn compare(label: str, root: str, home: str, argv: Vec<str>)
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Random, crew.run_pid.ProbeIo }
 fails { std.sys.IoError, std.Malformed } {
     let target = "$root/home/.crew/projects/github.com/o/r/project.json"
-    let had = std.sys.Fs.exists(target)?
-    let before = if had { std.sys.Fs.read_text(target)? } else { "" }
-    let node = node_crew(root, home, argv.clone())?
-    let wrote = std.sys.Fs.exists(target)?
-    let record = if wrote { std.sys.Fs.read_text(target)? } else { "" }
-    if had { put(target, before)? } else if wrote { std.sys.Fs.remove(target)? }
+    let v = crew.recorded.value("onboard", label)?
+    let wrote = crew.seat_value.truthy(crew.seat_value.at(v, "wrote"))
     let full = argv.clone()
     full.push("--checkout")
     full.push("$root/repo")
     provide { std.sys.Env.Overlay(isolated(root, home)?) } {
         provide { std.sys.Stdio.Capture } {
             let code = run_verb(full, false)
-            assert node.code == Option.Some(code)
-            assert std.sys.Stdio.Capture.stdout_text()? == node.stdout
-            assert std.sys.Stdio.Capture.stderr_text()? == node.stderr
+            assert crew.record_json.integer(crew.seat_value.at(v, "code")) == .Some(code.to_i64())
+            assert std.sys.Stdio.Capture.stdout_text()? == placed(v, "stdout", root, home)
+            assert std.sys.Stdio.Capture.stderr_text()? == placed(v, "stderr", root, home)
         }
     }
     assert std.sys.Fs.exists(target)? == wrote
-    if wrote { assert std.sys.Fs.read_text(target)? == record }
+    if wrote { assert std.sys.Fs.read_text(target)? == placed(v, "record", root, home) }
 }
 
-test "onboard compares with Node on one synthetic checkout" {
+test "onboard answers as Node was recorded to on one synthetic checkout" {
     provide { std.sys.Host } {
         provide { std.os.Libc, std.sys.ProcSys, std.sys.Signals.Test, crew.run_pid.ProbeIo.Live } {
             let tmp = std.r#test.TempDir.with_prefix("onboard-compare-")?
             defer std.r#test.TempDir.close(move tmp)?
             let root = tmp.path()
-            let home = checkout()?
+            let home = "$root/crew-home"
             fixture(root)?
             // No agent executable is on PATH, so every seat reads unmeasured without a turn.
-            compare(root, home, ["--seats"].to_vec())?
+            compare("checkout 1", root, home, ["--seats"].to_vec())?
             let probe = r#"<testsuite><testcase name=\"passes\"/><testcase name=\"fails\"><failure/></testcase></testsuite>"#
             let entry = "{\"match\":\"probe/**\",\"run\":\"cp {file} {report}\",\"build\":\"git --version\",\"list\":\"git --version\",\"calibrate\":{\"file\":\"probe/p.xml\",\"text\":\"$probe\",\"pass\":\"passes\",\"fail\":\"fails\"}}"
             put("$root/green.json", "{\"suite\":\"npm test — é\",\"maxActiveLanes\":1e3,\"suiteLock\":true,\"builderChecks\":[\"a\\tb\"],\"worktreeSetup\":\"git --version\",\"proof\":[$entry]}")?
             put("$root/red.json", "{\"suite\":\"npm test\",\"proof\":[${entry.replace("\"pass\":\"passes\"", "\"pass\":\"absent\"")}]}")?
-            compare(root, home, [])?
-            compare(root, home, ["--check", "$root/red.json"].to_vec())?
+            compare("checkout 2", root, home, [])?
+            compare("checkout 3", root, home, ["--check", "$root/red.json"].to_vec())?
             put("$root/unknown.json", r#"{"suite":"npm test","proof":[],"bogus":1}"#)?
-            compare(root, home, ["--check", "$root/unknown.json"].to_vec())?
+            compare("checkout 4", root, home, ["--check", "$root/unknown.json"].to_vec())?
             put("$root/none.json", r#"{"suite":"npm test","proof":[]}"#)?
-            compare(root, home, ["--check", "$root/none.json"].to_vec())?
+            compare("checkout 5", root, home, ["--check", "$root/none.json"].to_vec())?
             // An accepted CI check in the record outlives a draft that lacks it.
             let target = "$root/home/.crew/projects/github.com/o/r/project.json"
             let kept = "bash {projectDir}/ci-check-0123456789abcdef-1.sh"
@@ -447,12 +438,12 @@ test "onboard compares with Node on one synthetic checkout" {
             let timed = "bash {projectDir}/ci-check-fedcba9876543210-1767000000001.sh"
             std.sys.Fs.make_dir_all("$root/home/.crew/projects/github.com/o/r")?
             put(target, "{\"fastChecks\":[\"$kept\",\"$timed\"]}")?
-            compare(root, home, ["--check", "$root/green.json"].to_vec())?
+            compare("checkout 6", root, home, ["--check", "$root/green.json"].to_vec())?
             // `compare` held the two records to the same bytes.
             assert std.sys.Fs.read_text(target)?.contains(kept) && std.sys.Fs.read_text(target)?.contains(timed)
-            compare(root, home, [])?
+            compare("checkout 7", root, home, [])?
             put(target, std.sys.Fs.read_text(target)?.replace("npm test", "cargo test"))?
-            compare(root, home, [])?
+            compare("checkout 8", root, home, [])?
         }
     }
 }

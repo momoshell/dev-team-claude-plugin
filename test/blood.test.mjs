@@ -77,16 +77,7 @@ test('cont-killed leaves no live seat process', { timeout: TIMEOUT_MS }, () => {
     // On Linux the seat agent exits by itself when the killed crew's end of its channel closes; a Mac has
     // kept it running. This one stays on any host, so only the scene's own cleanup ends it.
     const stays = join(dir, 'stays.cjs')
-    // The same preload runs the scene alone: it has no title of its own, on the old source too, so it gets one as it loads.
-    writeFileSync(stays, `if (String(process.argv[1]).endsWith('/cont-killed/bin/claude-agent-acp')) process.exit = () => { setInterval(() => {}, 1000) }
-require('node:module').registerHooks({ load(url, context, next) {
-  const loaded = next(url, context)
-  if (!url.endsWith('/testdata/lean-world.mjs')) return loaded
-  const source = String(loaded.source), scene = "if (mine()) {\\n  const lane = world('cont', 'cont-killed', "
-  if (!source.includes(scene)) throw new Error('the cont-killed scene was not found in lean-world.mjs, so it cannot run alone')
-  return { ...loaded, source: source.replace(scene, scene.replace('mine()', "mine('cont-killed')")) }
-} })
-`)
+    writeFileSync(stays, "if (String(process.argv[1]).endsWith('/cont-killed/bin/claude-agent-acp')) process.exit = () => { setInterval(() => {}, 1000) }\n")
     const ran = spawnSync(process.execPath, [join(root, 'testdata/lean-world.mjs'), bin, worlds, 'cont-killed'], {
       encoding: 'utf8', timeout: TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, NODE_TEST_CONTEXT: undefined, WORLD_WORKER: undefined, NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --require "${stays}"` },
     })

@@ -1,5 +1,6 @@
-// Runs Node's and Blood's `crew finish` on equal synthetic lanes and compares exit code, output and
-// every file of the lane. Only times, PIDs and the world's folder name are normalised.
+// Runs Blood's `crew finish` on synthetic lanes and compares exit code, output and every file of the lane
+// with what Node's gave, recorded in `recorded/finish.json`. Only times, PIDs and folder names are
+// normalised, and a run of one character is counted.
 //
 //   node testdata/finish-world.mjs <built crew> <empty scratch folder> <report|abandon|accept|return|rebase>
 //   node testdata/finish-world.mjs <built crew> <empty scratch folder> undecided <built board gate>
@@ -9,22 +10,26 @@ import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readF
 import { createHash } from 'node:crypto'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { projectHash } from '../../crew/onboard.mjs'
+import { recorded } from './recorded-results.mjs'
 import { auditScratch, owned, tidy } from './world-processes.mjs'
 
+// `proof` is empty in every record here.
+const projectHash = ({ suite }) => createHash('sha256').update(JSON.stringify([suite, []])).digest('hex')
 const binary = resolve(process.argv[2])
 const scratch = realpathSync(process.argv[3])
 const group = process.argv[4]
 const gate = process.argv[5] && resolve(process.argv[5])
 process.on('exit', () => auditScratch(scratch))
-// Node's `finish --accept` whose decision row cannot be appended, as the gate's `accept-undecided` is.
-const UNDECIDED = `import(${JSON.stringify(new URL('../../crew/finish.mjs', import.meta.url).href)}).then(async (m) => { const fs = require('node:fs'); process.exitCode = await m.main(process.argv.slice(2), { appendFileSync: (path, text, options) => { if (String(text).includes('"event":"finish-decision"')) throw Object.assign(new Error('EIO'), { code: 'EIO' }); fs.appendFileSync(path, text, options) } }) })`
 const repo = fileURLToPath(new URL('../../', import.meta.url))
 // A PID that has exited: its run is proven dead.
 const dead = spawnSync(process.execPath, ['-e', '']).pid
 // A crew home whose loop only records how it was started: a return launches it detached.
 const home = join(scratch, 'crew-home')
-for (const part of ['bin', 'crew', 'package.json']) cpSync(join(repo, part), join(home, part), { recursive: true })
+mkdirSync(join(home, 'crew'), { recursive: true })
+cpSync(join(repo, 'package.json'), join(home, 'package.json'))
+// Blood finds the loop beside `bin/crew.mjs`; neither file is ever run from this checkout.
+mkdirSync(join(home, 'bin'))
+writeFileSync(join(home, 'bin/crew.mjs'), '')
 writeFileSync(join(home, 'crew/lean.mjs'), `import { renameSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 const ran = join(process.env.HOME, 'ran')
@@ -120,8 +125,12 @@ fs.writeFileSync(at, JSON.stringify(state))
 
 const normalise = (w, text) => (w.secrets ?? []).reduce((out, secret) => out.replaceAll(secret, 'PGID'), text)
   .replaceAll(w.root, 'W')
-  // V8's parse error text is Node's own; Blood says only that the JSON is invalid.
+  .replaceAll(scratch, 'S')
+  // The parse error text some outputs carry is V8's; only that the JSON is invalid is compared.
   .replace(/Expected property name or '\}' in JSON at position \d+ \(line \d+ column \d+\)/g, 'invalid JSON')
+  .replace(new RegExp(`\\b${dead}\\b`, 'g'), 'DEAD')
+  .replace(new RegExp(`\\b${process.pid}\\b`, 'g'), 'SELF')
+  .replace(/(.)\1{199,}/g, (run, c) => `${c}{${run.length}}`)
   .replace(/\bpid=\d+/g, 'pid=PID')
   .replace(/\b1[6-9]\d{11}\b/g, 'TIME')
   .replace(/^\d+ TIME( rebase)?( linux=[^\n]*)?$/gm, 'PID TIME$1')
@@ -150,9 +159,7 @@ function written(w) {
 
 function finish(w, runtime, args, more = {}, input = 'from stdin\n') {
   args = args.map((arg) => arg === 'NOTES' ? join(w.task, 'n.txt') : arg)
-  const [file, argv] = gate && args[1] === '--accept'
-    ? runtime === 'node' ? [process.execPath, ['-e', UNDECIDED, '.', ...args]] : [gate, ['accept-undecided', args[0]]]
-    : runtime === 'node' ? [process.execPath, [join(home, 'bin/crew.mjs'), 'finish', ...args]]
+  const [file, argv] = gate && args[1] === '--accept' ? [gate, ['accept-undecided', args[0]]]
     // `raw` is Blood under a PATH and a Git redirect with a byte that is not UTF-8.
     : runtime === 'raw' ? ['/bin/sh', ['-c', 'byte="$(printf "\\377")"; PATH="$PATH:/$byte" GIT_INDEX_FILE="/$byte" exec "$0" "$@"', binary, 'finish', ...args]] : [binary, ['finish', ...args]]
   const env = { HOME: w.home, PATH: [join(w.root, 'bin'), dirname(process.execPath), process.env.PATH].join(delimiter), GIT_CONFIG_GLOBAL: '/dev/null', CREW_NO_NODE: '1', CREW_HOME: home, NODE_TEST_CONTEXT: '1', ...more }
@@ -160,29 +167,31 @@ function finish(w, runtime, args, more = {}, input = 'from stdin\n') {
   return { status: out.status, stdout: normalise(w, out.stdout), stderr: normalise(w, out.stderr) }
 }
 
+const answer = recorded('finish')
 let at = 0
-// Each step is [args, expected status, pattern of the output]; both worlds take them in order.
+// A name used twice in one group gets its turn in the key.
+const named = new Map()
+const keyed = (name) => `${group}: ${name}${named.get(name) ? ` (${named.get(name) + 1})` : ''}`
+// Each step is [args, expected status, pattern of the output]; the world takes them in order.
 function compare(name, options, steps) {
-  const dir = join(scratch, `${at++}`)
-  const [node, blood] = ['n', 'b'].map((side) => world(join(dir, side), options))
-  for (const w of [node, blood]) w.secrets = options.setup?.(w)
+  const blood = world(join(scratch, `${at++}`), options)
+  blood.secrets = options.setup?.(blood)
   if (options.cut) writeFileSync(join(blood.task, 'journal.jsonl'), readFileSync(join(blood.task, 'journal.jsonl'), 'utf8').slice(0, -1))
-  for (const [args, status, pattern] of steps) {
-    const want = finish(node, 'node', args, {}, options.input)
+  steps.forEach(([args, status, pattern], step) => {
+    const { files, ...want } = answer(`${keyed(name)} #${step}`)
     const got = finish(blood, 'blood', args, {}, options.input)
-    assert.equal(want.status, status, `${name}: node: ${want.stderr}${want.stdout}`)
+    assert.equal(want.status, status, `${name}: recorded: ${want.stderr}${want.stdout}`)
     assert.match(want.stdout + want.stderr, pattern, name)
     // A failed launch surfaces the runtime's own error text, so only the status is compared.
     if (options.loose) assert.equal(got.status, want.status, `${name}: ${got.stderr}`)
     else assert.deepEqual(got, want, name)
     if (status === 0 && ['--return', '--rebase'].includes(args[1]) && /pid=PID/.test(want.stdout)) {
-      for (const w of [node, blood]) {
-        for (let waited = 0; !existsSync(join(w.home, 'ran')) && waited < 5000; waited += 20) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
-      }
+      for (let waited = 0; !existsSync(join(blood.home, 'ran')) && waited < 5000; waited += 20) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
     }
-    assert.deepEqual(written(blood), written(node), `${name}: files`)
-  }
-  return [node, blood]
+    assert.deepEqual(written(blood), files, `${name}: files`)
+  })
+  named.set(name, (named.get(name) ?? 0) + 1)
+  return blood
 }
 
 // Also with a journal whose last newline is missing: Blood then writes what Node does on a whole one.
@@ -246,7 +255,7 @@ if (group === 'report') {
   }
   const usage = [[], ['--abandon'], ['lane9', '--nope'], ['lane9', '--return'], ['lane9', '--return', '--x'], ['lane9', '--rebase', 'x'], ['lane9', '--accept', '--notes'], ['lane9', '--abandon', 'x']]
   compare('usage', { rows: [] }, usage.map((args) => [args, 2, /usage: crew finish/]))
-  // The scenarios of Node's test of the open findings a stop report lists, on both runtimes' `finish` and `show`.
+  // The scenarios of Node's test of the open findings a stop report lists, on `finish` and `show`.
   {
     const BUILDER = { role: 'builder', id: 'lane9.builder.2', status: 'done', summary: 'built', details: { summary: 'built the change' } }
     const builderRow = { event: 'envelope', role: 'builder', id: BUILDER.id, parsed: BUILDER, defects: [], error: null }
@@ -349,22 +358,18 @@ if (group === 'report') {
       ['reviewer reuse row lost', [...bothBuilt, reusedEnd('review'), reused('tech-lead'), reusedEnd('second-review')],
         ['Open findings: 0 must-fix, 1 should-fix, 0 consider', line('reviewer', 'should-fix', 'S1')]],
     ]
-    const shown = (w) => ['node', 'blood'].map((runtime) => {
-      const [file, argv] = runtime === 'node' ? [process.execPath, [join(home, 'bin/crew.mjs'), 'show', 'lane9']] : [binary, ['show', 'lane9']]
-      const env = { HOME: w[runtime].home, PATH: [dirname(process.execPath), process.env.PATH].join(delimiter), CREW_NO_NODE: '1', CREW_HOME: home, NODE_TEST_CONTEXT: '1' }
-      const out = spawnSync(file, argv, { env, encoding: 'utf8', timeout: 20_000 })
-      return { status: out.status, stdout: normalise(w[runtime], out.stdout).replace(/^Found at: .*$/m, 'Found at: NOW'), stderr: normalise(w[runtime], out.stderr) }
-    })
     const roster = (w) => { writeFileSync(join(w.task, '../crew.json'), JSON.stringify({ members: { builder: { agent: 'pi' } } })) }
-    const sameShow = (name, [node, blood]) => {
-      const [want, got] = shown({ node, blood })
-      assert.deepEqual(got, want, `${name}: show`)
-      return want
+    const sameShow = (name, w) => {
+      const env = { HOME: w.home, PATH: [dirname(process.execPath), process.env.PATH].join(delimiter), CREW_NO_NODE: '1', CREW_HOME: home, NODE_TEST_CONTEXT: '1' }
+      const out = spawnSync(binary, ['show', 'lane9'], { env, encoding: 'utf8', timeout: 20_000 })
+      const got = { status: out.status, stdout: normalise(w, out.stdout).replace(/^Found at: .*$/m, 'Found at: NOW'), stderr: normalise(w, out.stderr) }
+      assert.deepEqual(got, answer(`show: ${group}: ${name}`), `${name}: show`)
+      return got
     }
     const exact = (lines) => new RegExp(`^${lines.join('\n').replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')}\n$`)
     for (const [name, rows, expected] of scenarios) {
-      const worlds = compare(name, { rows: [...rows, bound], setup: roster }, [[['lane9'], 0, exact(['crew finish: lane=lane9 stop=round-bound', ...expected])]])
-      assert.equal(sameShow(name, worlds).stdout, [
+      const lane = compare(name, { rows: [...rows, bound], setup: roster }, [[['lane9'], 0, exact(['crew finish: lane=lane9 stop=round-bound', ...expected])]])
+      assert.equal(sameShow(name, lane).stdout, [
         'Stop reason: round-bound', `see the observation in journal row ${rows.length + 1}`, ...expected, '',
         'builder  pi  unknown  unknown', '  no session file: transport unknown records none this reads', '',
       ].join('\n'), name)
@@ -375,13 +380,13 @@ if (group === 'report') {
     writeFileSync(guide, 'keep going\n')
     const planner = { role: 'planner', id: 'lane9.planner.1', status: 'done', summary: 'built it', details: { subject: 'fix(x): y', plan_path: '/tmp/plan.md', files_in_scope: ['a.txt'], tests: [] } }
     const returning = [started, { event: 'envelope', role: 'planner', id: planner.id, defects: [], parsed: planner }, { event: 'stage-start', stage: 'build' }, ...scenarios[0][1], bound]
-    const worlds = compare('return', { rows: returning, files: { 'planner-1.json': JSON.stringify(planner) } }, [
+    const sentBack = compare('return', { rows: returning, files: { 'planner-1.json': JSON.stringify(planner) } }, [
       [['lane9'], 0, /Open findings.*: 2 must-fix, 2 should-fix, 2 consider/], [['lane9', '--return', guide], 0, /findings=\d/],
     ])
-    const imported = JSON.parse(readFileSync(join(worlds[1].task, 'finish.json'), 'utf8')).finish
+    const imported = JSON.parse(readFileSync(join(sentBack.task, 'finish.json'), 'utf8')).finish
     assert.deepEqual(imported.findings.filter(({ severity }) => severity === 'must-fix').map(({ id, role }) => `${role ?? imported.findingsRole ?? 'reviewer'} ${id}`), ['reviewer R4', 'tech-lead T1'])
 
-    // Paths Node's table does not reach; Node is the oracle.
+    // Paths Node's table does not reach; Node's recorded answers are the oracle.
     const item = (kind, summary) => ({ id: 'D1', kind, location: 'lib.mjs:2', other: 'README.md:3', summary, fix: 'Update it.' })
     const items = [item('docs', 'Update the example.\nsecond line'), item('reader', 'A reader is stale.')]
     const scan = { role: 'reviewer', id: 'lane9.reviewer.4', status: 'done', summary: 'Scanned', details: { items } }
@@ -398,16 +403,15 @@ if (group === 'report') {
       ['previous spec directory', [...reviewedOnce, bound], { setup: (w) => { roster(w); mkdirSync(join(w.task, 'finish.json')) } }, /stop=round-bound|finish\.json/],
       ['recovery beyond the stop', [...reviewedOnce, bound], { files: { 'finish.json': '{"finish":{"recoveredStopAt":99}}' } }, /invalid recovery metadata/],
     ]) {
-      const node = world(join(scratch, `probe-${at}`), { rows, ...options })
-      const status = finish(node, 'node', ['lane9']).status
+      const { status } = answer(`${keyed(name)} #0`)
       sameShow(name, compare(name, { rows, setup: roster, ...options }, [[['lane9'], status, pattern]]))
     }
 
     // `show` alone reads past a line that is no row; `finish` refuses it.
     const torn = `${reviewedOnce.map((row) => JSON.stringify(row)).join('\n')}\n{"event":\n${JSON.stringify(bound)}\n`
-    const [node, blood] = ['n', 'b'].map((side) => world(join(scratch, 'torn', side), { rows: [], journal: torn }))
-    for (const w of [node, blood]) roster(w)
-    assert.match(sameShow('torn line', [node, blood]).stdout, /Unread records: 1 \(journal row 3\)/)
+    const cracked = world(join(scratch, 'torn'), { rows: [], journal: torn })
+    roster(cracked)
+    assert.match(sameShow('torn line', cracked).stdout, /Unread records: 1 \(journal row 3\)/)
   }
 } else if (group === 'accept') {
   const check = (name, more = {}) => ({ event: 'check', check: name, lane: 'lane9', timeoutMs: 1000, result: { status: 'green' }, ...more })
@@ -467,7 +471,7 @@ if (group === 'report') {
   for (const [name, args, status, pattern] of [['no', undefined, 0, /published/], ['object', {}, 1, /saved suite;/], ['text', 'x', 1, /saved suite;/]]) {
     compare(`${name} suite args`, on({ spec: { ...bareSpec, suite: { command: 'npm', args, timeoutMs: 1000 } } }), accept(status, pattern))
   }
-  // Blood alone: Node's own Git reads follow the variable and refuse.
+  // Not recorded: Node's own Git reads follow the variable and refuse.
   const pointed = world(join(scratch, 'pointed'), on({}))
   const elsewhere = join(pointed.root, 'elsewhere')
   mkdirSync(elsewhere)
@@ -680,7 +684,7 @@ if (group === 'report') {
     compare(`order ${ids}`, on(overlap), [back(1, /finish-unreadable/, say(`o${ids.length}${ids.slice(0, 6).replaceAll(/\W/g, '')}`, `merge-order: ${ids}\n`))])
   }
   compare('legacy paused elsewhere', on([...built, stop('paused', { observation: { continuation: 'x.bin' } })]), [[['lane9', '--accept'], 1, /finish-not-ready/]])
-  // Pauses are the runtime's own, so these have no Node side to compare with.
+  // Pauses are the runtime's own, so these have no recorded Node side.
   const paused = (name, continuation) => world(join(scratch, name), { rows: [...built, stop('paused', { observation: { continuation } })], files: plan, git: true, spec: { brief: 'b', source: 's', shape: 'standard' } })
   const node = paused('node-pause', 'continuation.bin')
   const before = written(node)

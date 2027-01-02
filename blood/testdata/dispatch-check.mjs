@@ -15,12 +15,21 @@ import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { projectHash } from '../../crew/onboard.mjs'
+import { recorded } from './recorded-results.mjs'
+
+// The mask dispatch.json was recorded under: the rows compare file modes.
+process.umask(0o002)
 
 const binary = process.argv[2] ? resolve(process.argv[2]) : ''
 const checkout = fileURLToPath(new URL('../../', import.meta.url))
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'crew-dispatch-')))
 const nodeDir = dirname(process.execPath)
+// What the Node crew gave for the same command, recorded with this run's folders, commits and times replaced.
+const SAID = recorded('dispatch')
+const portable = (value) => JSON.parse(JSON.stringify(value, (key, v) => v?.type === 'Buffer' ? Buffer.from(v.data).toString() : v)
+  .replaceAll(scratch, 'SCRATCH').replaceAll(checkout, 'CHECKOUT/').replaceAll(process.execPath, 'NODEBIN').replaceAll(nodeDir, 'NODEDIR')
+  .replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, 'TIME').replace(/\b\d+[smhd] ago\b/g, 'AGO').replace(/\b[0-9a-f]{40}\b/g, 'OID'))
+const same = (key, got, message = key) => assert.deepEqual(portable(got), SAID(key), message)
 
 function dir(...parts) {
   const path = join(scratch, ...parts)
@@ -67,12 +76,9 @@ async function main() {
     // `where` and `update` act on their home and need no script in it, so their probes get an empty
     // one: no `update` here points at the checkout or an install.
     const env = { CREW_HOME: ['where', 'update'].includes(args[0]) ? dir('probe-home') : checkout }
-    const node = run(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args], { env })
-    assert.equal(node.status, 2, `${args}: ${node.stderr}`)
-    // Only Blood has `update --wait`, and its usage line says so.
-    const same = args[0] === 'update' ? { ...node, stderr: Buffer.from(String(node.stderr).replace('[--force]', '[--force | --wait]')) } : node
-    assert.deepEqual(run(binary, args, { env }), same, args.join(' '))
-    if (PORTED.includes(args[0])) assert.deepEqual(run(binary, args, { env: { ...noNode, ...env } }), same, args.join(' '))
+    // Only Blood has `update --wait`, so its recorded usage line says so.
+    same(`usage ${args.join(' ')}`, run(binary, args, { env }), args.join(' '))
+    if (PORTED.includes(args[0])) same(`usage ${args.join(' ')}`, run(binary, args, { env: { ...noNode, ...env } }), args.join(' '))
     else refusal(run(binary, args, { env: noNode }), 1, new RegExp(`^crew ${args[0]}: not ported`))
   }
   // `crew help` lists every verb a person uses and no verb that only programs call; a bare `crew`
@@ -88,10 +94,7 @@ async function main() {
     assert.deepEqual([...new Set(listed)], [...VERBS, 'check', 'help']) // Node has no `check`
   }
   for (const args of [[''], ['boot'], ['handshake'], ['a"b\\c\n\t\r\b\f\u0001\u001f\u007f é \u2028']]) {
-    const node = run(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args], { env: { CREW_HOME: checkout } })
-    assert.equal(node.status, 2)
-    const hinted = { ...node, stderr: Buffer.from(String(node.stderr).replace(/\n$/, '; run `crew help`\n')) }
-    for (const env of unlaned) assert.deepEqual(run(binary, args, { env }), hinted, JSON.stringify(args))
+    for (const env of unlaned) same(`unknown ${args.join(' ')}`, run(binary, args, { env }), JSON.stringify(args))
   }
   assert.equal(existsSync(trip), false, 'a refusal started node')
 
@@ -103,9 +106,7 @@ async function main() {
   file(join(task, 'journal.jsonl'), `{"event":"verdict","stage":"build","status":"done","at":${Date.now() - 60_000}}\n`)
   for (const args of [['lanes'], ['wait', 'one'], ['steps'], ['steps', '--json'], ['show', 'one'], ['show', 'one', 'planner'], ['show', 'one', 'planner', '--json']]) {
     const env = { HOME: join(scratch, 'ported') }
-    const node = run(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args], { env })
-    assert.equal(node.status, 0, String(node.stderr))
-    assert.deepEqual(run(binary, args, { env: { ...noNode, ...env } }), node, args.join(' '))
+    same(`ported ${args.join(' ')}`, run(binary, args, { env: { ...noNode, ...env } }), args.join(' '))
   }
   // `inbox` reads its sources without Node, and takes the checkout's `.env.local` under what is exported.
   const stubs = dir('stubs')
@@ -124,9 +125,7 @@ async function main() {
   file(join(blocked, 'claude'), '')
   const unrunnable = { ...inbox, PATH: `${blocked}${delimiter}${noNode.PATH}` }
   const reported = run(binary, ['inbox', '--json'], { env: unrunnable })
-  const byNode = run(process.execPath, [join(checkout, 'bin/crew.mjs'), 'inbox', '--json'], { env: { ...unrunnable, CREW_HOME: checkout } })
-  const reasons = (out) => JSON.parse(out.stdout).sources.map((source) => source.reason)
-  assert.deepEqual(reasons(reported), reasons(byNode))
+  same('inbox unrunnable claude', JSON.parse(reported.stdout).sources.map((source) => source.reason))
   assert.match(String(reported.stdout), /could not run: EACCES/)
   // record-pr writes the row Node writes, but for the time it measures.
   const journal = join(task, 'journal.jsonl')
@@ -137,8 +136,8 @@ async function main() {
     assert.equal(out.status, 0, String(out.stderr))
     return { ...out, journal: readFileSync(journal, 'utf8').replace(/"at":\d+/, '"at":0') }
   }
-  assert.deepEqual(record(binary, [], noNode), record(process.execPath, [join(checkout, 'bin/crew.mjs')]))
-  // A pause of a lane this process stands for, which Node's listing then shows.
+  same('record-pr row', record(binary, [], noNode))
+  // A pause of a lane this process stands for, which the listing then shows.
   const live = dir('paused', '.crew', 'dt-one', 'one', 'task')
   file(join(live, '..', 'crew.json'), '{"members":{"planner":{"agent":"pi"}}}')
   file(join(live, 'lean.json'), '{"id":"one"}')
@@ -150,8 +149,8 @@ async function main() {
   const asked = run(binary, ['pause', 'one'], { env: { ...noNode, ...paused } })
   assert.equal(asked.status, 0, String(asked.stderr))
   assert.match(readFileSync(join(invocation, 'request'), 'utf8'), /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z\n$/)
-  assert.deepEqual(run(process.execPath, [join(checkout, 'bin/crew.mjs'), 'pause', 'one'], { env: paused }), asked)
-  assert.match(String(run(process.execPath, [join(checkout, 'bin/crew.mjs'), 'lanes'], { env: paused }).stdout), /\(pause requested\)/)
+  same('pause again', run(binary, ['pause', 'one'], { env: { ...noNode, ...paused } }))
+  assert.match(String(run(binary, ['lanes'], { env: { ...noNode, ...paused } }).stdout), /\(pause requested\)/)
   assert.equal(existsSync(trip), false, 'a ported verb started node')
 
   const repo = dir('leftovers-repo')
@@ -159,9 +158,7 @@ async function main() {
   assert.equal(run('/usr/bin/git', ['remote', 'add', 'origin', 'https://github.com/o/r.git'], { at: repo }).status, 0)
   // The tripwire is not on this PATH: the verb starts git, so it needs the system's folders.
   const home = { HOME: join(scratch, 'ported') }
-  const leftovers = run(process.execPath, [join(checkout, 'bin/crew.mjs'), 'leftovers'], { env: home, at: repo })
-  assert.equal(leftovers.status, 0, String(leftovers.stderr))
-  assert.deepEqual(run(binary, ['leftovers'], { env: { ...home, CREW_NO_NODE: '1' }, at: repo }), leftovers)
+  same('leftovers', run(binary, ['leftovers'], { env: { ...home, CREW_NO_NODE: '1' }, at: repo }))
 
   // Arguments, cwd, environment, stdin, both outputs and the exit code pass through.
   const echo = dir('echo')
@@ -241,12 +238,10 @@ async function ciChecks() {
   }
   const record = join(home, '.crew/projects/github.com/o/r')
   const project = { suite: 'npm test', proof: [], suiteGate: 'ci' }
-  file(join(record, 'project.json'), JSON.stringify({ ...project, onboarded: { hash: projectHash(project) } }))
+  file(join(record, 'project.json'), JSON.stringify({ ...project, onboarded: { hash: SAID('hash of the plain project') } }))
   const seen = (lane) => ({ lane, at: 1, workflow: 'CI', jobName: 'lint', step: 'Run lint', command: 'true', tests: false })
   file(join(record, 'ci-learning.json'), JSON.stringify({ version: 1, observations: [seen('a'), seen('b')], dismissed: {} }))
-  const node = run(process.execPath, [join(checkout, 'bin/crew.mjs'), 'ci-checks', 'list'], { env: { HOME: home }, at: repo })
-  assert.equal(node.status, 0, String(node.stderr))
-  assert.deepEqual(run(binary, ['ci-checks', 'list'], { env, at: repo }), node)
+  same('ci-checks list', run(binary, ['ci-checks', 'list'], { env, at: repo }))
 
   const id = createHash('sha256').update(JSON.stringify(['o/r', 'CI', 'lint', 'Run lint'])).digest('hex').slice(0, 16)
   const ran = join(scratch, 'ci-checks', 'ran')
@@ -273,40 +268,36 @@ async function ciChecks() {
 // the script is written and from the checkout when Bash opens it, so this needs a known launch folder.
 function relativeScratch({ env, repo, record, id, project }) {
   const target = join(record, 'project.json')
-  const onboarded = (value) => JSON.stringify({ ...value, onboarded: { hash: projectHash(value) } })
+  const onboarded = (value, hash) => JSON.stringify({ ...value, onboarded: { hash: SAID(hash) } })
   const entries = () => readdirSync(record).sort()
   const untimed = (out) => ({ ...out, ...Object.fromEntries(['stdout', 'stderr'].map((key) => [key, String(out[key])
     .replace(/crew-proof-\w{6}/g, 'crew-proof-#').replace(/took [\d.]+s/g, 'took #s').replace(/(ci-check-\w{16})-\d+/g, '$1-#')])) })
   const ran = join(scratch, 'ci-checks', 'ran')
-  const accept = (verb, tmp, at) => {
-    const [cmd, first] = verb === 'node' ? [process.execPath, [join(checkout, 'bin/crew.mjs')]] : [binary, []]
-    const out = run(cmd, [...first, 'ci-checks', 'accept', id, '--command', `: > ${word(ran)}`, '--checkout', repo], { env: { ...env, TMPDIR: tmp }, at, input: 'y\n' })
-    assert.deepEqual(readdirSync(at).filter((name) => name.startsWith('crew-proof-')), [], `${verb} ${tmp}: a scratch folder is left`)
-    assert.equal(String(run('git', ['worktree', 'list'], { at: repo }).stdout).trim().split('\n').length, 1, `${verb} ${tmp}: a checkout is left registered`)
+  const accept = (tmp, at) => {
+    const out = run(binary, ['ci-checks', 'accept', id, '--command', `: > ${word(ran)}`, '--checkout', repo], { env: { ...env, TMPDIR: tmp }, at, input: 'y\n' })
+    assert.deepEqual(readdirSync(at).filter((name) => name.startsWith('crew-proof-')), [], `${tmp}: a scratch folder is left`)
+    assert.equal(String(run('git', ['worktree', 'list'], { at: repo }).stdout).trim().split('\n').length, 1, `${tmp}: a checkout is left registered`)
     return untimed(out)
   }
-  const before = onboarded(project)
+  const before = onboarded(project, 'hash of the plain project')
   writeFileSync(target, before)
   const folder = entries()
 
-  // Nothing is at the path from the checkout: Bash finds no script, in both.
+  // Nothing is at the path from the checkout: Bash finds no script.
   const launch = dir('ci-checks', 'launch')
-  const missing = accept('node', '.', launch)
+  const missing = accept('.', launch)
   assert.equal(missing.status, 1, missing.stderr)
   assert.match(missing.stderr, /exit 127[^]*crew-proof-#\/ci-check\.sh: No such file/)
-  assert.deepEqual(accept('blood', '.', launch), missing)
+  same('relative missing', missing)
   assert.equal(existsSync(ran), false)
   assert.equal(readFileSync(target, 'utf8'), before)
   assert.deepEqual(entries(), folder)
 
   // Two levels up from the launch folder and from the checkout is one place: the script runs.
   const deep = dir('ci-checks', 'deep', 'er')
-  const green = accept('node', '../..', deep)
+  const green = accept('../..', deep)
   assert.equal(green.status, 0, green.stderr)
-  for (const name of entries()) if (!folder.includes(name)) rmSync(join(record, name))
-  writeFileSync(target, before)
-  rmSync(ran)
-  assert.deepEqual(accept('blood', '../..', deep), green)
+  same('relative green', green)
   assert.equal(existsSync(ran), true)
   assert.equal(entries().length, folder.length + 1)
   for (const name of entries()) if (!folder.includes(name)) rmSync(join(record, name))
@@ -315,9 +306,9 @@ function relativeScratch({ env, repo, record, id, project }) {
 
   // Setup leaves another script at that path: it is not the one shown, so it is not run.
   file(join(record, 'setup.sh'), `d=$(basename "$(dirname "$PWD")")\nmkdir "$d"\nprintf '%s\\n' ${word(`: > ${word(ran)}`)} > "$d/ci-check.sh"\n`)
-  const planted = onboarded({ ...project, worktreeSetup: 'sh {projectDir}/setup.sh' })
+  const planted = onboarded({ ...project, worktreeSetup: 'sh {projectDir}/setup.sh' }, 'hash of the planted project')
   writeFileSync(target, planted)
-  const other = accept('blood', '.', launch)
+  const other = accept('.', launch)
   assert.equal(other.status, 1, other.stderr)
   assert.match(other.stderr, /names another file in the scratch checkout, so the command was not run/)
   assert.equal(existsSync(ran), false)
@@ -500,7 +491,6 @@ function boardSide(world, command, { args, scenario = {}, draft, before, env = {
   return { took, seen: { status: out.status, stdout: String(out.stdout), stderr: String(out.stderr), calls, files } }
 }
 
-const nodeOnboard = [process.execPath, join(checkout, 'bin/crew.mjs'), 'onboard']
 const bloodOnboard = (built) => [built, 'onboard']
 
 const seedBoard = (text) => (world) => file(join(world.record, 'board.json'), text)
@@ -596,18 +586,15 @@ function setupGate(built, gate) {
     if (env.HOME === 'a b') env.HOME = world.at('a b')
     return { ...row, env, at: row.at === undefined && 'at' in row ? world.at() : row.at }
   }
-  const compare = (name, row, node = nodeOnboard, blood = bloodOnboard(built)) => {
-    const want = boardSide(world, node, prepared(row))
+  const compare = (name, row, blood = bloodOnboard(built)) => {
     const got = boardSide(world, blood, prepared(row))
-    assert.deepEqual(unstaged(got.seen), unstaged(want.seen), name)
+    same(`setup ${name}`, unstaged(got.seen), name)
     return got
   }
-  // Node runs itself by its own path, so `gh-missing` needs no `node` on PATH.
-  for (const [name, row] of setupRows()) compare(name, row, nodeOnboard, [built, 'onboard'])
+  for (const [name, row] of setupRows()) compare(name, row)
 
-  // A hang, against a short limit: Node's test seam and Blood's gate entry.
+  // A hang, against a short limit: Blood's gate entry.
   const limit = 3000
-  const short = [process.execPath, '-e', `import(${JSON.stringify(join(checkout, 'crew/onboard.mjs'))}).then(async (m) => { process.exitCode = await m.main(process.argv.slice(2), { boardDeps: { moveBudgetMs: ${limit} } }) })`, '.']
   const hang = { hang: true }
   const late = { ...account(), delay: 2000 }
   for (const [name, row] of [
@@ -619,18 +606,18 @@ function setupGate(built, gate) {
     ['alternatives hang', { args: BOARD, draft: FULL, scenario: { ...OK, board: boardAnswer(null), linked: hang } }],
     ['probe hangs', { args: BOARDS, scenario: { user: hang, linked: gqlError('FORBIDDEN') } }],
   ]) {
-    const got = compare(name, row, short, [gate, String(limit)])
+    const got = compare(name, row, [gate, String(limit)])
     assert.ok(got.took >= limit && got.took < limit + 1500, `${name}: ${got.took}ms`)
     assert.match(got.seen.stdout, /timeout/, name)
   }
   // The public flags, at the 20 s default.
-  for (const row of [{ args: BOARDS, scenario: { user: hang } }, { args: BOARD, draft: FULL, scenario: { user: hang } }]) {
-    const got = compare('default limit', row)
+  for (const [at, row] of [{ args: BOARDS, scenario: { user: hang } }, { args: BOARD, draft: FULL, scenario: { user: hang } }].entries()) {
+    const got = compare(`default limit ${at}`, row)
     assert.ok(got.took >= 20_000 && got.took < 22_000, `${got.took}ms`)
   }
 }
 
-// --- Board moves: Node's `moveBoard` beside the gate's `move`, then the commands that call it. ---
+// --- Board moves: the gate's `move` against Node's recorded `moveBoard`, then the commands that call it. ---
 
 const MOVES = { project: { owner: 'o', number: 3 }, columns: { started: 'In progress', review: 'In review', stopped: 'Blocked', done: 'Done' } }
 const COLUMNS = { id: 'F', options: Object.values(MOVES.columns).map((name, at) => ({ id: String(at), name })) }
@@ -666,20 +653,19 @@ const rowsOf = (seen) => Object.entries(seen.files).filter(([path]) => path.ends
 
 async function moveGate(built, gate) {
   const world = boardWorld(dir('moves'))
-  const nodeMove = [process.execPath, '-e', `import(${JSON.stringify(join(checkout, 'crew/board.mjs'))}).then(async (m) => { const [limit, settle, event, task] = process.argv.slice(2); await m.moveBoard(event, m.laneSpec(task), { deps: { moveBudgetMs: Number(limit), addedCardSettleMs: Number(settle) }, log: (line) => console.log(line) }) })`, '.']
   let count = 0
   // `expect` is matched against the printed line, and `null` demands silence and no row.
   const move = (name, event, scenario, expect, { lane, limit = 20_000, settle = 0, env = { GH_REPO: 'other/repo' }, before } = {}) => {
-    const sides = [nodeMove, [gate, 'move']].map((command) => boardSide(world, command, {
+    const side = boardSide(world, [gate, 'move'], {
       args: [String(limit), String(settle), event, laneTask(world)], scenario, env,
       before: () => { seedLane(world, lane); before?.(world) },
-    }))
-    assert.deepEqual(untimed(sides[1].seen), untimed(sides[0].seen), name)
-    const { seen } = sides[1]
+    })
+    same(`move ${count} ${name}`, untimed(side.seen), name)
+    const { seen } = side
     if (expect === null) assert.deepEqual([seen.stdout, rowsOf(seen), seen.calls], ['', [], []], name)
     else assert.match(seen.stdout, expect, name)
     count++
-    return sides[1]
+    return side
   }
 
   move('started, a named login', 'started', assigned('bot', ['old']), /assignee old, bot; column In progress/, { lane: { config: { ...MOVES, assignee: 'bot' } } })
@@ -790,12 +776,11 @@ async function moveGate(built, gate) {
 // `record-pr` through each public command: the journal, the output and the move.
 function recordGate(built) {
   const world = boardWorld(dir('record'))
-  const node = [process.execPath, join(checkout, 'bin/crew.mjs')]
   const args = ['record-pr', 'one', '--pr', 'https://github.com/o/r/pull/1']
   const both = (name, scenario, lane) => {
-    const sides = [node, [built]].map((command) => boardSide(world, command, { args, scenario, env: command === node ? {} : { CREW_NO_NODE: '1' }, before: () => seedLane(world, lane) }))
-    assert.deepEqual(untimed(sides[1].seen), untimed(sides[0].seen), name)
-    return sides[1]
+    const side = boardSide(world, [built], { args, scenario, env: { CREW_NO_NODE: '1' }, before: () => seedLane(world, lane) })
+    same(`record ${name}`, untimed(side.seen), name)
+    return side
   }
   const moving = both('record-pr moves to review', moved('In review'))
   assert.match(moving.seen.stdout, /board: issue #7: column In review/)
@@ -812,7 +797,7 @@ function recordGate(built) {
   assert.deepEqual(journal(hung), journal(without))
 }
 
-// `crew show` beside Node's, on logs of every kind.
+// `crew show` against Node's recorded output, on logs of every kind.
 function showGate(built) {
   const world = boardWorld(dir('shown'))
   const row = (at, reason, more = {}) => JSON.stringify({ at, lane: 'one', move: 'review', issue: 7, assignment: { wanted: null, read: null, reason: 'not-this-move' }, column: { wanted: 'In review', read: null, reason }, ...more })
@@ -821,11 +806,10 @@ function showGate(built) {
     'slow one last': [row(5, null), row(1, 'timeout')], tie: [row(1, null), row(1, 'gh-failed')], scope: [row(1, 'no-project-scope', { account: 'me' })],
     'no account': [row(1, 'no-project-scope', { account: null })], 'torn and foreign': ['{', 'null', '[]', '{"at":"x"}', row(1, 'mismatch')], 'nothing readable': ['{'], empty: [],
   }
-  const node = [process.execPath, join(checkout, 'bin/crew.mjs')]
   const both = (name, before, args = ['show', 'one']) => {
-    const sides = [node, [built]].map((command) => boardSide(world, command, { args, before: () => { seedLane(world); before?.(join(laneTask(world), 'board.jsonl')) } }))
-    assert.deepEqual(sides[1].seen, sides[0].seen, `show ${name}`)
-    return sides[1].seen
+    const { seen } = boardSide(world, [built], { args, before: () => { seedLane(world); before?.(join(laneTask(world), 'board.jsonl')) } })
+    same(`show ${name}`, seen, `show ${name}`)
+    return seen
   }
   for (const [name, rows] of Object.entries(logs)) {
     const seen = both(name, (path) => file(path, rows.map((line) => `${line}\n`).join('')))
@@ -838,7 +822,7 @@ function showGate(built) {
   both('one role', (path) => file(path, `${row(1, 'timeout')}\n`), ['show', 'one', 'planner'])
 }
 
-// A record-pr move that Node's `show` then reads, from this tree's build.
+// A record-pr move that `show` then reads, from this tree's build.
 function recordProof() {
   const built = buildCrew('proof-record')
   const world = boardWorld(dir('record-proof'))
@@ -848,7 +832,7 @@ function recordProof() {
   const out = spawnSync(built, ['record-pr', 'one', '--pr', 'https://github.com/o/r/pull/1'], { ...options, env: { ...world.env, CREW_NO_NODE: '1' } })
   assert.equal(out.status, 0, out.stderr)
   assert.match(readFileSync(join(laneTask(world), 'journal.jsonl'), 'utf8'), /"event":"pr"/, 'the PR is recorded')
-  const shown = spawnSync(process.execPath, [join(checkout, 'bin/crew.mjs'), 'show', 'one'], options)
+  const shown = spawnSync(built, ['show', 'one'], { ...options, env: { ...world.env, CREW_NO_NODE: '1' } })
   assert.equal(shown.status, 0, shown.stderr)
   assert.match(shown.stdout, /Warning: board: warning: issue #7 review: column: wanted In review, GitHub shows In progress/)
 }
@@ -861,12 +845,12 @@ function buildCrew(name, entry = 'crew.main') {
   return built
 }
 
-// A ready row that was decided and then overtaken by a new stage is not finish-ready, in either runtime.
+// A ready row that was decided and then overtaken by a new stage is not finish-ready.
 function laterStageProof() {
   const built = buildCrew('later-stage')
   const rows = [{ event: 'run-start' }, { event: 'finish-ready', lane: 'lane9' }, { event: 'finish-decision', choice: 'abandon' }, { event: 'stage-start', stage: 'build' }]
   const journal = rows.map((row) => `${JSON.stringify(row)}\n`).join('')
-  for (const [name, command] of [['blood', [built]], ['node', [process.execPath, join(checkout, 'bin/crew.mjs')]]]) {
+  for (const [name, command] of [['blood', [built]]]) {
     const home = dir('later-stage-home', name)
     const task = dir('later-stage-home', name, '.crew/dt-lane9/lane9/task')
     file(join(task, 'lean.json'), JSON.stringify({ id: 'lane9', cwd, taskDir: task, tier: 'build', branch: 'lane9', base: 'main' }))
@@ -887,22 +871,19 @@ function installProof() {
   const kept = () => [readFileSync(config, 'utf8'), readFileSync(roster, 'utf8')]
   const install = (command, scenario) => {
     writeFileSync(world.at('scenario.json'), JSON.stringify(scenario))
-    const run = spawnSync(command[0], [...command.slice(1), ...BOARD], { cwd: world.repo, env: { ...world.env, ...(command === nodeOnboard ? {} : { CREW_NO_NODE: '1' }) }, timeout: 30_000 })
+    const run = spawnSync(command[0], [...command.slice(1), ...BOARD], { cwd: world.repo, env: { ...world.env, CREW_NO_NODE: '1' }, timeout: 30_000 })
     return { status: run.status, stdout: String(run.stdout), stderr: String(run.stderr), files: tree(world.record) }
   }
   writeFileSync(world.at('draft.json'), JSON.stringify(FULL))
   const refused = { ...OK, user: account('repo') }
   const target = join(world.record, 'board.json')
-  const node = install(nodeOnboard, OK)
-  assert.equal(node.status, 0, node.stderr)
-  rmSync(target)
-  assert.deepEqual(install(bloodOnboard(built), OK), node)
+  same('install', install(bloodOnboard(built), OK))
   assert.equal(readFileSync(target, 'utf8'), `${JSON.stringify(FULL, null, 2)}\n`)
   writeFileSync(target, '{"assignee":"old"}\n')
   const again = install(bloodOnboard(built), refused)
   assert.equal(again.status, 1, again.stdout)
   assert.equal(readFileSync(target, 'utf8'), '{"assignee":"old"}\n')
-  assert.deepEqual(again, install(nodeOnboard, refused))
+  same('install refused', again)
   assert.deepEqual(kept(), ['{}\n', '{}\n'])
 }
 
@@ -953,7 +934,7 @@ if (process.argv[2]) {
 } else {
   after(() => rmSync(scratch, { recursive: true, force: true }))
   test('Blood onboard validates before replacing board.json', () => installProof())
-  test('Blood record-pr writes a board attempt Node show can read', () => recordProof())
+  test('Blood record-pr writes a board attempt show can read', () => recordProof())
   test('Blood seat-turn reports paths and distinct file error causes', () => fileCauses())
   test('Blood finish abandon checks for a later stage before a decision', () => laterStageProof())
 }

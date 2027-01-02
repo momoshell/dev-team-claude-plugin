@@ -1,16 +1,19 @@
-// The GitHub double and the Node writer of `publish_tests.blood`'s form tests. Argv: ROOT CALL...
-// `node` opens or republishes the lane's PR with Node's writer, `show` prints what the host holds (`show calls`: and every PR and comment call made), `seed`
-// sets up one named scenario, and anything else is one `gh` call. ROOT/host.json is the one host both
-// runtimes write.
+// The GitHub double of `publish_tests.blood`'s form tests. Argv: ROOT CALL...
+// `show` prints what the host holds (`show calls`: and every PR and comment call made), `seed` sets up one named
+// scenario, `recorded KEY` prints what recorded/publish.json holds for Node, `replay KEY` makes the calls Node's
+// writer made, and anything else is one `gh` call. ROOT/host.json is the one host Blood and the replay write.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { openPullRequest } from '../../crew/checks.mjs'
+import { execFileSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { recorded } from './recorded-results.mjs'
 
 const [root, ...args] = process.argv.slice(2)
 const file = `${root}/host.json`
 const host = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : { prs: [], comments: [] }
 const save = () => writeFileSync(file, JSON.stringify(host))
 const after = (flag) => args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined
-const say = (value) => process.stdout.write(JSON.stringify(value))
+// A long run of one character is written as the character and its count, so that the recording stays readable.
+const say = (value) => process.stdout.write(JSON.stringify(value).replace(/(.)\1{199,}/g, (run, one) => `${one}{${run.length}}`))
 
 const form = { lane: 'lane', title: 'Form title', text: 'the form' }
 const stamp = '<!-- crew:pr-form lane -->'
@@ -39,13 +42,10 @@ const scenarios = {
   'create fails, another listed': { create: 'raced' },
 }
 
-if (args[0] === 'node') {
-  const read = (name) => readFileSync(`${root}/${name}`, 'utf8')
-  const [report, title, text] = args.slice(1)
-  const prForm = report === undefined ? JSON.parse(read('form.json')) : { lane: 'lane', title, text }
-  process.env.PATH = `${root}:${process.env.PATH}`
-  const made = await openPullRequest({ cwd: `${root}/work`, branch: 'lane', base: 'trunk', title: 'feat: x', body: report ?? read('report.txt'), prForm })
-  process.stdout.write(made.status === 'green' ? `open ${!!made.owned} ${!!made.formShown} ${made.reportComment ?? ''}` : 'unopened')
+if (args[0] === 'recorded') process.stdout.write(recorded('publish')(args[1]))
+else if (args[0] === 'replay') {
+  // Node's writer, as the gh calls it made on this host.
+  for (const call of recorded('publish')(args[1]).trim().split('\n')) execFileSync(process.execPath, [fileURLToPath(import.meta.url), root, ...JSON.parse(call)])
 } else if (args[0] === 'seed') {
   const { report = 'the report', form: seeded = form, ...state } = scenarios[args[1]]
   writeFileSync(`${root}/report.txt`, report)

@@ -1,11 +1,12 @@
-// The hook gate: the Node hooks against the built Blood `crew`. Started by the comparator, in `blood/`:
+// The hook gate: the built Blood `crew`'s hooks against what the Node hooks answered on the same
+// input (recorded/hooks.json). Started by the comparator, in `blood/`:
 //
 //   blood build crew.main -o <crew> && blood build crew.hook_compare.main -o <comparator>
 //   <comparator> <crew>
 //
-// Shell commands, their options and process tables come from the Node tests on every run (see
-// hook-record.mjs). The rows below them run both hooks on equal, separate synthetic state. No
-// command text is ever executed.
+// The first part replays each shell command, its options and process table, and each hook payload
+// with the files it could read, that the Node tests reached. The rows below it run the Blood hooks
+// on synthetic state. No command text is ever executed.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -13,11 +14,11 @@ import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHash } from 'node:crypto'
-import { projectHash } from '../../crew/onboard.mjs'
+import { recorded } from './recorded-results.mjs'
 
 const [binary, comparator] = process.argv.slice(2).map((path) => resolve(path))
 assert.ok(comparator, 'usage: <comparator> <built crew>, run in blood/')
-// Node creates a journal 0666 and Blood 0644: one fixed mask lets file modes be compared as they are.
+// One fixed mask, the one the recording was made under, so file modes can be compared as they are.
 process.umask(0o022)
 const checkout = fileURLToPath(new URL('../../', import.meta.url))
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'crew-hooks-')))
@@ -27,46 +28,21 @@ mkdirSync(tripwire)
 writeFileSync(join(tripwire, 'node'), `#!/bin/sh\n: > '${trip}'\n`)
 chmodSync(join(tripwire, 'node'), 0o755)
 
-const NODE = {
-  readonly: join(checkout, 'crew/adapters/claude-readonly.mjs'),
-  turn: join(checkout, 'crew/adapters/claude-turn-hooks.mjs'),
-  scout: join(checkout, 'crew/adapters/adapter-claude.mjs'),
-  gates: join(checkout, 'hooks/crew-gates.mjs'),
-  'session-start': join(checkout, 'hooks/crew-gates.mjs'),
-}
+const want = recorded('hooks')
 let folders = 0
 const folder = () => { const path = join(scratch, `f${++folders}`); mkdirSync(path); return path }
 
-function run(impl, name, input, env, cwd = scratch) {
-  const blood = impl === 'blood'
-  const event = { gates: 'pre-tool-use', 'session-start': 'session-start' }[name]
-  const argv = blood ? ['hook', name] : [NODE[name], ...(event ? [event] : [])]
-  const base = { PATH: `${blood ? tripwire : dirname(process.execPath)}${delimiter}/usr/bin${delimiter}/bin`, HOME: join(scratch, 'user') }
+function run(name, input, env, cwd = scratch) {
+  const base = { PATH: `${tripwire}${delimiter}/usr/bin${delimiter}/bin`, HOME: join(scratch, 'user') }
   const all = Object.fromEntries(Object.entries({ ...base, ...env }).filter(([, value]) => value !== undefined))
-  const out = spawnSync(blood ? binary : process.execPath, argv, { input, env: all, cwd, encoding: 'utf8', timeout: 120_000 })
+  const out = spawnSync(binary, ['hook', name], { input, env: all, cwd, encoding: 'utf8', timeout: 120_000 })
   assert.equal(out.error, undefined, String(out.error))
   return { status: out.status, stdout: out.stdout, stderr: out.stderr }
 }
 
-// Named differences. Each is applied to both sides and counted; nothing else is rewritten.
-const used = new Map()
-const DIFFERENCES = {
-  'lone surrogate in a quoted segment reads as U+FFFD': (text) => text.replace(/\\+ud[89a-f][0-9a-f]{2}/gi, '\ufffd'),
-  'turn hook failure reason text': (text) => text.replace(/(\\"claude_turn_hook_failure\\":\{\\"hook\\":(?:null|\\"\w+\\"),\\"reason\\":)\\".*?\\"(?=\}\}\\n)/g, '$1<reason>'),
-  'scout reservation error text': (text) => text.replace(/(spawn reservation could not be recorded \()[^)]*\)/g, '$1<error>)'),
-}
-function same(label, node, blood, names = []) {
-  const text = JSON.stringify(node)
-  if (text === JSON.stringify(blood)) return
-  let [a, b] = [text, JSON.stringify(blood)]
-  for (const name of names) {
-    const next = [DIFFERENCES[name](a), DIFFERENCES[name](b)]
-    if (next[0] !== a || next[1] !== b) used.set(name, (used.get(name) ?? 0) + 1)
-    ;[a, b] = next
-  }
-  assert.equal(b, a, label)
-}
 const refuses = (stdout) => /"permissionDecision":"deny"|"decision":"block"/.test(stdout)
+// This process and its parent stand for the recording test's.
+const pids = (text) => text.replace(new RegExp(`(?<![0-9])(${process.pid}|${process.ppid})(?![0-9])`, 'g'), (n) => (Number(n) === process.pid ? '<self>' : '<parent>'))
 
 // ---- 1. every command and payload the Node tests reach --------------------------------------
 
@@ -75,55 +51,83 @@ const REQUIRED = ['crew/acp-permission.test.mjs', 'crew/acp-signal.test.mjs', 'c
 // One named test of a slow file reaches the check.
 const ONLY = { 'crew/loop.test.mjs': 'a green finish run' }
 
-function recorded() {
-  const found = spawnSync('git', ['grep', '-lE', "(acp-permission|acp-signal|claude-readonly|acp/seat|\\./seat)\\.mjs['\"]|acp-server\\.ts['\"]|crew-gates", '--', '*.test.mjs', '*.test.ts'], { cwd: checkout, encoding: 'utf8' })
-  assert.equal(found.status, 0, found.stderr)
-  const sources = [...new Set([...REQUIRED, ...found.stdout.trim().split('\n')])]
-  const file = join(scratch, 'rows.jsonl')
-  writeFileSync(file, '')
-  for (const source of sources) {
-    const env = { ...process.env, NODE_OPTIONS: `--import ${new URL('./hook-record.mjs', import.meta.url).href}`,
-      CREW_RECORD_FILE: file, CREW_RECORD_SOURCE: source, CREW_RECORD_CMP: comparator, CREW_RECORD_BIN: binary, CREW_RECORD_TRIP: tripwire }
-    delete env.NODE_TEST_CONTEXT
-    const only = ONLY[source] ? [`--test-name-pattern=${ONLY[source]}`] : []
-    const out = spawnSync(process.execPath, ['--test', '--test-reporter=dot', ...only, source], { cwd: checkout, env, encoding: 'utf8', timeout: 600_000, maxBuffer: 1 << 26 })
-    assert.equal(out.status, 0, `${source} under the recorder:\n${out.stdout.slice(-4000)}${out.stderr.slice(-2000)}`)
+/** The temporary folders one recorded call could read, made again; `<tmpN>` names the Nth. */
+function materialise(state) {
+  const roots = state.map(() => join(folder(), 'r'))
+  const fill = (text) => roots.reduce((out, root, i) => out.replaceAll(`<tmp${i}>`, root), text)
+    .replaceAll('<checkout>', checkout.slice(0, -1)).replaceAll('<self>', String(process.pid))
+    .replaceAll('<parent>', String(process.ppid)).replaceAll('<node>', process.execPath)
+  const back = (text) => pids(roots.reduce((out, root, i) => out.replaceAll(root, `<tmp${i}>`), text).replaceAll(checkout.slice(0, -1), '<checkout>'))
+  state.forEach((entries, i) => {
+    if (entries === null) return
+    mkdirSync(roots[i])
+    const modes = []
+    for (const [name, kind, mode, content] of entries) {
+      const path = join(roots[i], name)
+      if (kind === 'link') { symlinkSync(fill(mode), path); continue }
+      if (kind === 'dir') mkdirSync(path)
+      else writeFileSync(path, fill(content ?? ''))
+      modes.push([path, mode])
+    }
+    // Children first, so a folder without write or search permission is closed last.
+    for (const [path, mode] of modes.reverse()) chmodSync(path, mode)
+  })
+  return { fill, back, roots }
+}
+
+function replay() {
+  const states = want('states')
+  const tables = want('tables')
+  const made = new Map()
+  const at = (i) => {
+    if (!made.has(i)) made.set(i, materialise(i === undefined ? [] : states[i]))
+    return made.get(i)
   }
-  const rows = readFileSync(file, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+  const rows = want('rows')
   const counts = {}
-  for (const source of sources) counts[source] = {}
   const excluded = {}
   const looser = []
   const other = []
   let denied = 0
   for (const row of rows) {
     const key = row.kind === 'payload' ? `payload ${row.hook}` : row.kind
+    counts[row.source] ??= {}
     counts[row.source][key] = (counts[row.source][key] ?? 0) + 1
     if (row.kind === 'excluded') { excluded[row.type] = (excluded[row.type] ?? 0) + 1; continue }
-    let node, blood
+    const { fill, back } = at(row.state)
+    const deep = (value) => Object.fromEntries(Object.entries(value).map(([name, text]) => [name, fill(text)]))
+    let blood, refused
     if (row.kind === 'payload') {
-      assert.equal(row.status, 0, row.stderr)
-      assert.equal(row.stderr, '', row.input)
-      assert.equal(typeof row.blood, 'string', row.input)
-      ;[node, blood] = [row.node, row.blood]
-      if (refuses(node)) denied++
-      if (refuses(node) && !refuses(blood)) looser.push(row)
+      const env = deep(row.env)
+      const path = [tripwire, env.PATH, '/usr/bin', '/bin'].filter(Boolean).join(delimiter)
+      const out = spawnSync(binary, ['hook', row.hook], { input: fill(row.input), env: { ...env, PATH: path }, cwd: checkout, encoding: 'utf8', timeout: 30_000 })
+      assert.equal(out.status, 0, out.stderr)
+      assert.equal(out.stderr, '', row.input)
+      blood = back(out.stdout)
+      refused = refuses(blood)
     } else {
-      assert.ok(row.blood && 'reason' in row.blood, `no verdict: ${JSON.stringify(row)}`)
-      ;[node, blood] = [row.node.allowed ? null : row.node.reason, row.blood.reason]
-      if (!row.node.allowed) denied++
-      if (!row.node.allowed && blood === null) looser.push(row)
+      const table = row.table === undefined ? {} : { table: tables[row.table] }
+      const out = spawnSync(comparator, ['row'], { input: JSON.stringify({ ...deep(row.row), ...table }), encoding: 'utf8', timeout: 30_000 })
+      assert.equal(out.status, 0, `no verdict: ${JSON.stringify(row)} ${out.stderr}`)
+      const reason = JSON.parse(out.stdout)
+      blood = reason === null ? null : back(reason)
+      refused = blood !== null
     }
-    try { same(JSON.stringify(row), node, blood, ['lone surrogate in a quoted segment reads as U+FFFD']) } catch { other.push(row) }
+    if (row.refusedByNode) denied++
+    if (row.refusedByNode && !refused) looser.push(row)
+    if (blood !== row.answer) other.push({ ...row, blood })
+  }
+  for (const { roots } of made.values()) {
+    for (const root of roots) if (existsSync(root)) spawnSync('chmod', ['-R', 'u+rwX', root])
   }
   for (const source of [...REQUIRED, ...Object.keys(ONLY)]) assert.ok(Object.keys(counts[source] ?? {}).some((kind) => kind !== 'excluded'), `${source} yields no rows`)
   console.log('rows per source:', JSON.stringify(counts, null, 1))
   console.log(`recorded rows ${rows.length}; refused by Node ${denied}; of those allowed by Blood ${looser.length}; other mismatches ${other.length}; non-string commands excluded by type ${JSON.stringify(excluded)}`)
   assert.deepEqual(looser.slice(0, 10), [], 'Blood allows what Node refuses')
-  assert.deepEqual(other.slice(0, 10), [], 'Blood differs from Node')
+  assert.deepEqual(other.slice(0, 10), [], 'Blood differs from the recorded answer')
 }
 
-// ---- 2. both hooks on equal, separate state ------------------------------------------------
+// ---- 2. the hooks on synthetic state -------------------------------------------------------
 
 let compared = {}
 const count = (name, refused) => {
@@ -146,16 +150,28 @@ const normal = (value, dir) => JSON.parse(JSON.stringify(value).replaceAll(dir, 
   .replace(/\\"at\\":\d+/g, '\\"at\\":0')
   .replace(/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/g, '<uuid>'))
 
-/** `steps(dir, hook)` drives one implementation over its own folder. */
-function pair(name, label, steps, names = []) {
-  const [node, blood] = ['node', 'blood'].map((impl) => {
-    const dir = folder()
-    const outs = []
-    steps(dir, (input, env, as = impl) => { const out = run(as, name, input, env, dir); outs.push(out); return out })
-    return normal({ outs, files: tree(dir) }, dir)
-  })
-  for (const out of node.outs) count(name, refuses(out.stdout))
-  same(`${name}: ${label}\n${JSON.stringify(node)}\n${JSON.stringify(blood)}`, node, blood, names)
+// The recording holds `<scout-model>` for the model of claude-scout.json.
+const { model } = JSON.parse(readFileSync(join(checkout, 'crew/adapters/claude-scout.json'), 'utf8'))
+const pairs = JSON.parse(JSON.stringify(want('pairs')).replaceAll('<scout-model>', model))
+const unused = new Set(Object.keys(pairs))
+const seen = new Map()
+const observed = (outs, dir) => JSON.parse(pids(JSON.stringify(normal({ outs, files: tree(dir) }, dir))
+  .replaceAll(scratch, '<scratch>').replaceAll(checkout, '<checkout>/')))
+
+/** `steps(dir, hook)` drives the Blood hook over its own folder. */
+function pair(name, label, steps) {
+  const dir = folder()
+  const outs = []
+  steps(dir, (input, env) => { const out = run(name, input, env, dir); outs.push(out); return out })
+  let key = pids(`${name}: ${label}`)
+  const again = (seen.get(key) ?? 0) + 1
+  seen.set(key, again)
+  if (again > 1) key = `${key} (${again})`
+  assert.ok(unused.delete(key), `no recorded hooks case: ${key}`)
+  const { nodeRefused, ...expected } = pairs[key]
+  const got = observed(outs, dir)
+  for (const refused of nodeRefused) count(name, refused)
+  assert.deepEqual(got, expected, key)
 }
 
 function names() {
@@ -196,8 +212,7 @@ function readonly() {
       pair('readonly', `${command} under ${pid}`, (dir, hook) => hook(`{${call(command)}}`, { CREW_READ_ONLY: '0', CREW_SEAT_PID: pid }))
     }
   }
-  pair('readonly', 'a lone surrogate in the refused command', (dir, hook) => hook(`{${call('kill 1 \ud800')}}`, { CREW_READ_ONLY: '0' }),
-    ['lone surrogate in a quoted segment reads as U+FFFD'])
+  pair('readonly', 'a lone surrogate in the refused command', (dir, hook) => hook(`{${call('kill 1 \ud800')}}`, { CREW_READ_ONLY: '0' }))
 }
 
 /** Every character `\s` matches beyond space, tab, line feed, form feed and return. */
@@ -278,8 +293,7 @@ function turn() {
   const env = (dir, warn = '1') => ({ CREW_CLAUDE_TURN_RETURN: join(dir, 'return.json'), CREW_CLAUDE_TURN_STATE: join(dir, 'state'),
     CREW_CLAUDE_TURN_JOURNAL: join(dir, 'journal.jsonl'), CREW_CLAUDE_TURN_WARN: warn })
   const event = (name, extra = {}) => JSON.stringify({ hook_event_name: name, ...extra })
-  const failure = ['turn hook failure reason text']
-  const scenario = (label, body) => pair('turn', label, (dir, hook) => { mkdirSync(join(dir, 'state')); body(dir, hook) }, failure)
+  const scenario = (label, body) => pair('turn', label, (dir, hook) => { mkdirSync(join(dir, 'state')); body(dir, hook) })
   const ready = (dir) => writeFileSync(join(dir, 'state/warning-ready'), '')
   scenario('Stop blocks once', (dir, hook) => { hook(event('Stop'), env(dir)); hook(event('Stop'), env(dir)) })
   scenario('Stop with a return', (dir, hook) => { writeFileSync(join(dir, 'return.json'), '{}'); hook(event('Stop'), env(dir)) })
@@ -297,11 +311,9 @@ function turn() {
 }
 
 function scout() {
-  const { model } = JSON.parse(readFileSync(join(checkout, 'crew/adapters/claude-scout.json'), 'utf8'))
   const env = (dir, extra = {}) => ({ CREW_SCOUT: '1', CREW_TASK_DIR: dir, CREW_SCOUT_TURN_ID: 'turn-1', CREW_ROLE: 'builder', ...extra })
   const call = (input = { subagent_type: 'scout' }, extra = {}) => JSON.stringify({ tool_name: 'Agent', tool_use_id: 'use-1', tool_input: input, ...extra })
-  const failure = ['scout reservation error text']
-  const scenario = (label, body) => pair('scout', label, body, failure)
+  const scenario = (label, body) => pair('scout', label, body)
   const slots = (dir) => join(dir, 'subagent-spawns', createHash('sha256').update('turn-1').digest('hex'))
   const fill = (dir, n) => { mkdirSync(slots(dir), { recursive: true, mode: 0o700 }); for (let i = 1; i <= n; i++) writeFileSync(join(slots(dir), String(i)), '', { mode: 0o600 }) }
   scenario('allowed, then a fresh turn', (dir, hook) => { hook(call(), env(dir)); hook(call(), env(dir, { CREW_SCOUT_TURN_ID: 'turn-2', CREW_PARENT_RECORDING: 'r' })) })
@@ -321,26 +333,35 @@ function scout() {
   }
   scenario('reservation failure', (dir, hook) => { writeFileSync(join(dir, 'subagent-spawns'), ''); hook(call(), env(dir)) })
   for (const label of Object.keys(forms(''))) scenario(label, (dir, hook) => hook(forms('"tool_name":"Agent","tool_use_id":"use-1","tool_input":{"subagent_type":"scout"}')[label], env(dir)))
-  // The last slot and exhaustion, with Node and Blood taking turns on one fixture layout.
-  const shared = [['node', 'blood'], ['blood', 'node']].map(([first, second]) => {
+  // The last slot and exhaustion: after a slot Node took, as recorded, and after one Blood takes.
+  const shared = pairs['shared budget']
+  unused.delete('shared budget')
+  for (const first of ['node', 'blood']) {
     const dir = folder()
     fill(dir, 23)
-    const outs = [run(first, 'scout', call(), env(dir), dir), run(second, 'scout', call(), env(dir), dir)]
+    const outs = []
+    if (first === 'node') {
+      fill(dir, 24)
+      writeFileSync(join(dir, 'journal.jsonl'), `${shared.files.find(([path]) => path === 'journal.jsonl')[2].split('\n')[0]}\n`, { mode: 0o644 })
+      outs.push(shared.outs[0])
+    } else outs.push(run('scout', call(), env(dir), dir))
+    outs.push(run('scout', call(), env(dir), dir))
     assert.equal(outs[0].stdout, '', `${first} takes slot 24`)
-    assert.match(outs[1].stdout, /24 of 24 spawns/, `${second} finds the budget spent`)
+    assert.match(outs[1].stdout, /24 of 24 spawns/, `the budget ${first} spent`)
     count('scout', false)
     count('scout', true)
-    return normal({ outs, files: tree(dir) }, dir)
-  })
-  same('shared budget', shared[0], shared[1], failure)
-  for (const line of shared[0].files.find(([path]) => path === 'journal.jsonl')[2].trim().split('\n')) {
-    assert.equal(JSON.parse(line).subagent_usage.model, model, 'the scout model of claude-scout.json')
+    const got = observed(outs, dir)
+    for (const line of got.files.find(([path]) => path === 'journal.jsonl')[2].trim().split('\n')) {
+      assert.equal(JSON.parse(line).subagent_usage.model, model, 'the scout model of claude-scout.json')
+    }
+    // A seeded journal line keeps its recorded time; every time reads as 0.
+    assert.deepEqual(got, { outs: shared.outs, files: shared.files }, `shared budget after ${first}`)
   }
 }
 
 function sessionStart() {
   const project = { suite: 'npm test', proof: [] }
-  const hash = projectHash(project)
+  const hash = want('projectHash')
   const setup = (dir, record) => {
     const repo = join(dir, 'repo')
     mkdirSync(repo)
@@ -370,19 +391,17 @@ function sessionStart() {
 function timing() {
   const command = `cat ${'some/file.txt '.repeat(20_000)}&& kill 1`
   const input = JSON.stringify({ tool_name: 'Bash', cwd: scratch, tool_input: { command } })
-  for (const mode of ['0', '1']) {
-    const took = ['node', 'blood'].map((impl) => {
-      const start = process.hrtime.bigint()
-      const out = run(impl, 'readonly', input, { CREW_READ_ONLY: mode, CREW_SEAT_PID: String(process.pid), CREW_READ_ONLY_ROOT: scratch })
-      assert.ok(refuses(out.stdout), `${impl} large command`)
-      return Number((process.hrtime.bigint() - start) / 1_000_000n)
-    })
-    console.log(`${command.length}-byte command, CREW_READ_ONLY=${mode}: node ${took[0]} ms, blood ${took[1]} ms`)
+  // Node's times for the same command, measured once when the answers were recorded.
+  for (const [mode, node] of [['0', 76], ['1', 49]]) {
+    const start = process.hrtime.bigint()
+    const out = run('readonly', input, { CREW_READ_ONLY: mode, CREW_SEAT_PID: String(process.pid), CREW_READ_ONLY_ROOT: scratch })
+    assert.ok(refuses(out.stdout), 'large command')
+    console.log(`${command.length}-byte command, CREW_READ_ONLY=${mode}: node ${node} ms when recorded, blood ${Number((process.hrtime.bigint() - start) / 1_000_000n)} ms`)
   }
 }
 
 try {
-  recorded()
+  replay()
   names()
   readonly()
   textForms()
@@ -392,8 +411,10 @@ try {
   sessionStart()
   timing()
   assert.equal(existsSync(trip), false, 'a Blood hook started node')
-  console.log('side-by-side rows:', JSON.stringify(compared))
-  console.log('named differences met:', JSON.stringify(Object.fromEntries(used)))
+  // The one row a root user skips.
+  if (process.getuid() === 0) unused.delete('gates: owner may not execute the first crew')
+  assert.deepEqual([...unused], [], 'recorded cases no row asked for')
+  console.log('rows on synthetic state:', JSON.stringify(compared))
   console.log('hook comparison: ok')
 } finally {
   rmSync(scratch, { recursive: true, force: true })

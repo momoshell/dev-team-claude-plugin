@@ -1,0 +1,40 @@
+{
+  "source": "the Node crew of commit 1fe0da3a, captured while each comparison still ran both runtimes and passed",
+  "cases": {
+    "checkpoint.json": 1,
+    "ci-checks.json": 60,
+    "claude-readgate.json": 55,
+    "cli.json": 239,
+    "closeout.json": 242,
+    "dispatch.json": 247,
+    "finish.json": 342,
+    "hooks.json": 2726,
+    "inbox.json": 27,
+    "lean.json": 539,
+    "leftovers.json": 16,
+    "onboard.json": 16,
+    "pi-scout.json": 1,
+    "pi-seat.json": 1,
+    "publish.json": 20,
+    "seat-prompt.json": 10618,
+    "session-start.json": 20,
+    "start.json": 55,
+    "update.json": 17
+  },
+  "differences": {
+    "finish.json": "holds Node's answer in four steps that compare status and files only: the decision append failure, where Node's stack trace is cut to `Error: EIO` as it named the recording machine, and `launch fails`, `launch fails dead` and `launch fails ready`, where Node's stack traces are whole",
+    "update.json": "holds Blood's answer where the two are known to differ: the `update` usage line (`--wait` is Blood's own) and the `binary  not built` line of `where`. `diverged` keeps only Git's `fatal:` line, as its advice is worded differently from version to version",
+    "closeout.json": "holds Blood's answer where the two are known to differ: the 'order: not checked' line and the standard error of an unreadable lane",
+    "dispatch.json": "holds Blood's answer for the `update` usage line (`--wait` is Blood's own) and the `run `crew help`` hint on an unknown verb; Node has neither",
+    "hooks.json": "holds Blood's answer where the two are known to differ: a lone surrogate in a refused command, a scout reservation failure and the turn hook's failure reason text"
+  },
+  "omissions": {
+    "record_pr_tests.blood": "that Node refuses while Blood holds the finish claim: a Node-side case",
+    "main_tests.blood": "that bin/crew.mjs names the same verbs: a Node-side case",
+    "seat_tests.blood": "that Node's show reads Blood's recording: now asserted of Blood's show",
+    "checkpoint_tests.blood": "Node reading Blood's repo file (now byte equality) and Node's commit-ref equality: Node-side cases",
+    "lean-world.mjs": "Node's journal reader taking Blood's outward report, Node's finish refusing Blood's pause record, Node's `pause` verb and Node's loop pausing and resuming: Node-side cases. `crew pause` is now Blood's in every scene",
+    "start-world.mjs": "a Node start followed by a Blood start and the reverse: one case with Blood on both sides",
+    "dispatch-check.mjs": "Node's `lanes` listing Blood's pause request is now Blood's listing; Node's `show` reading Blood's board row is now Blood's show; Node's `finish --abandon` refusal is a Node-side case"
+  }
+}

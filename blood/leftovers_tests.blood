@@ -3,31 +3,20 @@ namespace crew.leftovers
 /// Noon UTC on 2026-12-29, the time both verbs are given.
 const NOW: i64 = 1798545600000
 
-/// Runs `crew/leftovers.mjs` and `report_at` in `cwd` for the same time, environment and bounds, and
-/// asserts the same exit code, stdout and stderr. Returns stdout followed by stderr.
-fn same(home: str, cwd: str, args: Vec<str>, bounds: RunLimits) -> str
+/// Runs `report_at` in `cwd` and asserts the exit code, stdout and stderr recorded from Node's
+/// `crew leftovers` for the same time, environment and bounds under `label`. Returns stdout followed by stderr.
+fn same(label: str, home: str, cwd: str, args: Vec<str>, bounds: RunLimits) -> str
 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Stdio.CaptureControl }
 fails { std.sys.IoError, std.Malformed } {
-    let script = "import { spawnSync } from 'node:child_process'; import { main } from ${std.json.encode(std.sys.Fs.resolve("../crew/leftovers.mjs")?)}; const run = (cmd, args, options) => spawnSync(cmd, args, { encoding: 'utf8', maxBuffer: ${bounds.max_stream_bytes}, timeout: ${bounds.timeout_ns / 1000000}, ...options }); process.exitCode = main(process.argv.slice(2), { now: () => $NOW, run })"
-    let node = std.sys.command("node")
-    for arg in ["--input-type=module", "-e", script.clone(), "--", "/dev/null"].to_vec() {
-        std.sys.arg(mut node, arg)
-    }
-    for arg in args {
-        std.sys.arg(mut node, arg)
-    }
-    std.sys.in_dir(mut node, cwd)
-    node.env = .Some(process_env())
-    let expected = std.sys.Process.run_status(node)?
+    let want = crew.recorded.answer("leftovers", label, home)?
     std.sys.Stdio.CaptureControl.clear_stdout()
     std.sys.Stdio.CaptureControl.clear_stderr()
     let code = report_at(args.clone(), home, cwd, NOW, bounds)
     let out = std.sys.Stdio.CaptureControl.stdout_text()?
     let err = std.sys.Stdio.CaptureControl.stderr_text()?
-    assert err == expected.stderr
-    assert out == expected.stdout
-    assert expected.status is .Code
-    if expected.status is .Code { code: want } { assert code == want }
+    assert err == want.stderr
+    assert out == want.stdout
+    assert code.to_i64() == want.code
     "$out$err"
 }
 
@@ -52,7 +41,7 @@ test "crew leftovers matches Node on the same archived copies" {
         let path = std.sys.Env.var("PATH") ?? ""
         let map = std.sys.EnvMap.set(std.sys.Env.snapshot(), "HOME", home)?
         map = std.sys.EnvMap.set(map, "PATH", "$home/bin:$path")?
-        // Node's cleared environment: none of this may reach Git.
+        // The environment Node cleared: none of this may reach Git.
         map = std.sys.EnvMap.set(map, "GIT_DIR", "/nowhere")?
         std.sys.EnvMap.set(map, "CREW_HOME", "/nowhere")?
     }
@@ -67,7 +56,7 @@ test "crew leftovers matches Node on the same archived copies" {
         let locked = "$home/.crew-journal-archive/dt-locked/locked/task"
         set_mode("000", locked)?
         defer set_mode("755", locked) ?? ()
-        let all = same(home, repo, none.clone(), limits())?
+        let all = same("all", home, repo, none.clone(), limits())?
         set_mode("755", locked)?
         for want in [
             "alpha | https://github.com/o/r/pull/1 | should-fix: a.txt:1 — point one | reviewer | unchanged",
@@ -86,10 +75,10 @@ test "crew leftovers matches Node on the same archived copies" {
         assert !all.contains("pull/99")
         assert all.contains("journal-link/journal-link (task journal is not a regular file)")
 
-        let _ = same(home, repo, ["--since", "2026-12-20"].to_vec(), limits())?
-        let _ = same(home, repo, ["--since", "2027-01-01"].to_vec(), limits())?
+        let _ = same("since December 20", home, repo, ["--since", "2026-12-20"].to_vec(), limits())?
+        let _ = same("since January 1", home, repo, ["--since", "2027-01-01"].to_vec(), limits())?
         for args in [["--since"].to_vec(), ["--since", "2026-02-30"].to_vec(), ["--since", "2026-12-1"].to_vec(), ["--bogus"].to_vec()] {
-            assert same(home, repo, args, limits())? == "usage: crew leftovers [--since YYYY-MM-DD]\n"
+            assert same("usage ${std.text.join(args, " ")}", home, repo, args, limits())? == "usage: crew leftovers [--since YYYY-MM-DD]\n"
         }
         // The stub saw only the copies without a receipt or with a hand-recorded PR, with these arguments.
         let asked = std.sys.Fs.read_text("$home/gh.log")?
@@ -98,25 +87,27 @@ test "crew leftovers matches Node on the same archived copies" {
 
         // A child that stalls or floods either stream is cut off; noise under the cap is not.
         let short = RunLimits { timeout_ns: 1500000000, max_stream_bytes: 4096 }
+        let turn: u64 = 0
         for body in ["case $3 in */pull/45) exec sleep 20;; esac; echo '{\"state\":\"OPEN\"}'", "head -c 9000 /dev/zero", "head -c 9000 /dev/zero >&2", "echo noise >&2; echo '{\"state\":\"OPEN\"}'", "exit 3"].to_vec() {
             script("$home/bin/gh", "#!/bin/sh\n$body\n")?
-            let got = same(home, repo, Vec.new(), short)?
+            turn += 1
+            let got = same("child $turn", home, repo, Vec.new(), short)?
             if body.contains("sleep") { assert got.contains("ETIMEDOUT") }
             if body.contains("9000") { assert got.contains("ENOBUFS") }
         }
         std.sys.Fs.remove("$home/bin/gh")?
         script("$home/bin/git", "#!/bin/sh\nexec sleep 20\n")?
-        assert same(home, repo, none.clone(), short.clone())? == "crew leftovers: git remote get-url failed (ETIMEDOUT)\n"
+        assert same("stalled git", home, repo, none.clone(), short.clone())? == "crew leftovers: git remote get-url failed (ETIMEDOUT)\n"
         std.sys.Fs.remove("$home/bin/git")?
 
         // No checkout, a remote elsewhere, and a lane root that is not a folder.
-        let _ = same(home, home, none.clone(), limits())?
+        let _ = same("no checkout", home, home, none.clone(), limits())?
         let elsewhere = std.sys.command("git")
         for arg in ["-C", repo.clone(), "remote", "set-url", "origin", "https://example.com/o/r"].to_vec() {
             std.sys.arg(mut elsewhere, arg)
         }
         assert std.sys.Process.run_status(elsewhere)?.stderr == ""
-        assert same(home, repo, none.clone(), limits())?.starts_with("crew leftovers: ")
+        assert same("elsewhere", home, repo, none.clone(), limits())?.starts_with("crew leftovers: ")
         for args in [["-C", repo.clone(), "remote", "set-url", "origin", "https://github.com/O/R.git"].to_vec()] {
             let restore = std.sys.command("git")
             for arg in args {
@@ -129,7 +120,7 @@ test "crew leftovers matches Node on the same archived copies" {
         std.sys.arg(mut aside, "$home/crew-aside")
         assert std.sys.Process.run_status(aside)?.stderr == ""
         std.sys.write_text("$home/.crew", "not a folder")?
-        assert same(home, repo, none.clone(), limits())?.starts_with("crew leftovers: ")
+        assert same("crew not a folder", home, repo, none.clone(), limits())?.starts_with("crew leftovers: ")
     }
 }
 

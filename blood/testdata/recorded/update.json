@@ -1,0 +1,19 @@
+{
+"bogus": {"status":2,"stdout":"","stderr":"usage: crew update [--force | --wait]\n"},
+"current": {"status":0,"stdout":"crew update: already at SHA\n","stderr":""},
+"diverged": {"status":1,"stdout":"","stderr":"crew update: git merge --ff-only --quiet origin/main: fatal: Not possible to fast-forward, aborting.\n"},
+"empty-path-npm": {"status":0,"stdout":"crew update: SHA..SHA\nhome-npm\nhome-npm\n","stderr":""},
+"forced-off-stable": {"status":1,"stdout":"","stderr":"crew update: ROOT/home is on main, not stable — refusing\n"},
+"forward": {"status":0,"stdout":"crew update: SHA..SHA\n","stderr":""},
+"install": {"status":0,"stdout":"crew update: SHA..SHA\n","stderr":""},
+"local": {"status":1,"stdout":"","stderr":"crew update: ROOT/home has local changes — refusing\n"},
+"no-path": {"status":0,"stdout":"home    ROOT/home\nbranch  stable\nhead    SHA one\nbinary  not built\n","stderr":""},
+"npm-fails": {"status":1,"stdout":"crew update: SHA..SHA\n","stderr":"bad\n"},
+"off-stable": {"status":1,"stdout":"","stderr":"crew update: ROOT/home is on main, not stable — refusing\n"},
+"relative-git": {"status":0,"stdout":"home    ROOT/home\nbranch  caller-git\nhead    caller-git\nbinary  not built\n","stderr":""},
+"relative-npm": {"status":0,"stdout":"crew update: SHA..SHA\nhome-npm\nhome-npm\n","stderr":""},
+"twice": {"status":2,"stdout":"","stderr":"usage: crew update [--force | --wait]\n"},
+"untracked": {"status":0,"stdout":"crew update: already at SHA\n","stderr":""},
+"where": {"status":0,"stdout":"home    ROOT/home\nbranch  stable\nhead    SHA one\nbinary  not built\n","stderr":""},
+"where-extra": {"status":2,"stdout":"","stderr":"usage: crew where\n"}
+}

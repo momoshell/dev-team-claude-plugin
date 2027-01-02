@@ -129,7 +129,7 @@ async function seat() {
     sendUserMessage: (content) => { script(content.map((part) => part.text).join('')) },
     sendMessage: (message) => { warned.push(message.customType) },
   }
-  const loaded = process.argv.find((arg) => arg.endsWith('/forwarder.ts') || arg.endsWith('/acp-server.ts'))
+  const loaded = process.argv.find((arg) => arg.endsWith('/forwarder.ts'))
   createInterface({ input: process.stdin }).on('line', (line) => {
     const record = JSON.parse(line)
     if (record.type === 'extension_ui_response') waiting.get(record.id)?.(record)
@@ -140,8 +140,8 @@ async function seat() {
     }
   })
   if (process.env.SEAT_LOG) {
-    // The launch as both runtimes should give it: the gate extension and the runtime folder differ by design,
-    // and only Node names its hook script.
+    // The launch as the recording of Node's has it: the gate extension and the runtime folder differ by
+    // design, and only Node names its hook script.
     const NODE_HOOK = ['CREW_READ_ONLY_NODE', 'CREW_READ_ONLY_HOOK']
     const args = process.argv.slice(2).map((arg) => arg === loaded ? 'GATE' : arg.replace(/\S*acp-seat-[^/]+/, 'RUNTIME'))
     const env = Object.entries(process.env).filter(([key]) => /^(CREW_|PI_CODING)/.test(key) && !['CREW_SEAT_PID', 'CREW_ACP_SOCKET', ...NODE_HOOK].includes(key))
@@ -149,9 +149,6 @@ async function seat() {
     writeFileSync(`${process.env.SEAT_LOG}.launch`, JSON.stringify({ args, env: env.sort() }).replaceAll(root, 'ROOT'))
   }
   ;(await import(loaded)).default(pi)
-  // Only Node's launch names its `agent` extension; Blood's forwarder registers the tool itself.
-  const legacy = process.argv.find((arg) => arg.endsWith('/extensions/subagent.ts'))
-  if (legacy) (await import(legacy)).default(pi)
   await fire('session_start', {})
 }
 

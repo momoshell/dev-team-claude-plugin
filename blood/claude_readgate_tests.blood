@@ -24,27 +24,16 @@ fn words(env: Env) -> Vec<str> {
     out
 }
 
-/// What the Node hook `script` prints for `input`, after checking it exits 0 and says nothing on
-/// standard error.
-fn node(script: str, env: Env, input: str) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
-    let cmd = std.sys.command("/usr/bin/env")
-    std.sys.arg(mut cmd, "-i")
-    std.sys.arg(mut cmd, "PATH=${std.sys.Env.var("PATH") ?? ""}")
-    for word in words(env) { std.sys.arg(mut cmd, word) }
-    std.sys.arg(mut cmd, "node")
-    std.sys.arg(mut cmd, "../crew/adapters/$script")
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
-    defer std.sys.IoChild.abort(move child)
-    std.sys.IoChild.write_all(mut child, std.bytes.of_str(input).view_of())?
-    std.sys.IoChild.close_stdin(mut child)
-    // The deadlines only keep a hung hook from hanging the test.
-    let out = std.bytes.Bytes.new()
-    while std.sys.IoChild.read_stdout_within(mut child, mut out, 30000000000)? > 0 {}
-    let said = std.bytes.Bytes.new()
-    while std.sys.IoChild.read_stderr_within(mut child, mut said, 30000000000)? > 0 {}
-    assert std.sys.IoChild.wait_within(mut child, 30000000000)? == .Some(.Code { code: 0 })
-    assert said.len() == 0
-    out.to_str()?.clone()
+/// What the Node hook was recorded to print for the turn `key`, having exited 0 with nothing on standard
+/// error. The state it left is written as it left it. `root` is the scratch folder, or empty.
+fn node(key: str, root: str, env: Env, input: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    // The recording holds what this gave.
+    let _ = input.len()
+    let v = crew.recorded.value("claude-readgate", key)?
+    let said = crew.recorded.text(v, "stdout")
+    let state = crew.recorded.text(v, "state")
+    if state != "" { std.sys.write_text(env.state.clone() ?? "", state.replace("<root>", root))? }
+    if root == "" { said } else { said.replace("<root>", root) }
 }
 
 /// What `run` prints for `input`.
@@ -111,7 +100,7 @@ fn state_text(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std
     out
 }
 
-test "the readgate hook prints what the Node hook prints and writes the same state and journal" {
+test "the readgate hook prints, keeps and journals what the Node hook was recorded to" {
     provide { std.sys.Host, std.os.Libc, crew.readgate.Inspect.Real } {
         let dir = std.r#test.TempDir.with_prefix("claude-readgate")?
         defer std.r#test.TempDir.close(move dir)?
@@ -155,18 +144,21 @@ test "the readgate hook prints what the Node hook prints and writes the same sta
             "not json",
         ]
         let denied: u64 = 0
+        let at: u64 = 0
         for payload in payloads {
+            at += 1
             let from_node = env_at("$root/node/state", "$root/node")
             let from_blood = env_at("$root/blood/state", "$root/blood")
             from_node.brief = .Some(brief.clone())
             from_blood.brief = .Some(brief.clone())
-            let expected = node("claude-readgate.mjs", from_node.clone(), payload)?
+            let expected = node("payload $at", root, from_node.clone(), payload)?
             assert blood(.Readgate, from_blood.clone(), payload)? == expected
             if expected.contains("\"deny\"") { denied += 1 }
         }
         assert denied == 5
-        assert state_text("$root/blood")? == state_text("$root/node")?.replace("$root/node/", "$root/blood/")
-        let theirs = journal_rows("$root/node")?
+        let left = crew.recorded.text(crew.recorded.value("claude-readgate", "payloads state")?, "text").replace("<root>", root)
+        assert state_text("$root/blood")? == left.replace("$root/node/", "$root/blood/")
+        let theirs = crew.recorded.text(crew.recorded.value("claude-readgate", "payloads journal")?, "text").replace("<root>", root).split("\n")
         let ours = journal_rows("$root/blood")?
         assert ours.len() == theirs.len()
         for i in 0..ours.len() {
@@ -192,7 +184,7 @@ test "the compact reminder names the handed files, and fff changes the advice" {
         env.plan = .Some("/b/plan.md")
         env.fff = .Some("1")
         let start = "{\"hook_event_name\":\"SessionStart\",\"source\":\"compact\"}"
-        let expected = node("claude-readgate.mjs", env, start)?
+        let expected = node("reminder start", root, env, start)?
         assert expected.contains("Plan: /b/plan.md")
         assert blood(.Readgate, env, start)? == expected
         let large = "$root/large é.txt"
@@ -203,7 +195,7 @@ test "the compact reminder names the handed files, and fff changes the advice" {
         let refusal = blood(.Readgate, env, again)?
         assert refusal.contains("Use mcp__fff__grep with a targeted pattern instead.")
         // The Node hook reads what Blood wrote.
-        assert node("claude-readgate.mjs", env, again)? == refusal
+        assert node("reminder again", root, env, again)? == refusal
         env.role = .Some("planner")
         assert blood(.Readgate, env, start)? == ""
     }
@@ -218,16 +210,16 @@ test "state is shared with the Node hook in both directions, and a torn record i
         let env = env_at("$root/node/state", "$root/node")
         let large = "$root/large é.txt"
         // Node holds, Blood settles, both refuse.
-        assert node("claude-readgate.mjs", env, pre(root, "Read", range_of(large, 1, 100), "a"))? == ""
+        assert node("shared hold", root, env, pre(root, "Read", range_of(large, 1, 100), "a"))? == ""
         std.sys.write_text("$root/node/state", "${std.sys.Fs.read_text("$root/node/state")?}\n{\"reset\":\"torn\"}")?
         assert blood(.Readgate, env, post(root, large, "a", 1, 100))? == ""
         let again = pre(root, "Read", range_of(large, 1, 100), "b")
         let refusal = blood(.Readgate, env, again)?
         assert refusal.contains("\"deny\"")
-        assert node("claude-readgate.mjs", env, again)? == refusal
+        assert node("shared refuses", root, env, again)? == refusal
         // Blood holds, Node settles.
         assert blood(.Readgate, env, pre(root, "Read", range_of(large, 200, 50), "c"))? == ""
-        assert node("claude-readgate.mjs", env, post(root, large, "c", 200, 50))? == ""
+        assert node("shared settle", root, env, post(root, large, "c", 200, 50))? == ""
         assert blood(.Readgate, env, pre(root, "Read", range_of(large, 200, 50), "d"))?.contains("\"deny\"")
     }
 }
@@ -262,14 +254,16 @@ test "A1 granted claude Bash search is refused with the fff replacement" {
         let payload = "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rg needle\"}}"
         let expected = "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"Refusing rg: use mcp__fff__grep instead.\"}}\n"
         assert blood(.Fff, env, payload)? == expected
-        assert node("adapter-claude.mjs", env, payload)? == expected
+        assert node("fff rg", "", env, payload)? == expected
+        let turn: u64 = 0
         for raw in [
             "", "{bad", "null", "0", "[]", "\"x\"", "{}", "{\"tool_name\":\"Read\"}", "{\"tool_name\":\"Bash\"}",
             "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"  \"}}", "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"\\uFEFF\"}}", "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":3}}",
             "{\"toolName\":\"Bash\",\"toolInput\":{\"command\":\"find .\"}}", "{\"tool_name\":\"Bash\",\"input\":{\"command\":\"fd x\"}}",
             "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"}}", "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"echo $(rg x)\"}}",
         ] {
-            assert blood(.Fff, env, raw)? == node("adapter-claude.mjs", env, raw)?
+            turn += 1
+            assert blood(.Fff, env, raw)? == node("fff raw $turn", "", env, raw)?
         }
         assert decide(.Fff, env, .None) == decide(.Fff, env, .Some(""))
         env.fff = .Some("0")

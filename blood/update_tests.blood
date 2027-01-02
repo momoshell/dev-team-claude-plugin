@@ -207,6 +207,47 @@ test "the busy check counts lane processes and leaves out itself, the launcher, 
     ].to_vec()
     let found = counted("/home", "/real/home", [1u64, 2].to_vec(), matched, images)
     assert std.text.join(found, "\n") == "14 node /home/crew/lean.mjs\n9 /home/bin/crew hook gates\n7 crew serve"
+    // Another look is left out only as a whole command, by a `pgrep` that is not under the home.
+    for (line, left_out) in [
+        ("21 pgrep -af /home/", true),
+        ("21 /usr/bin/pgrep -af /home/", true),
+        ("21 pgrep -fl /home/", true),
+        ("21 /usr/bin/pgrep -fl /home/", true),
+        ("21 sh /home/monitor.sh pgrep -af /home/", false),
+        ("21 sh /home/monitor.sh pgrep -fl /home/", false),
+        ("21 sh /home/pgrep -af /home/", false),
+        ("21 /home/pgrep -af /home/", false),
+    ] {
+        assert counted("/home", "/real/home", [], ["$line"].to_vec(), []).len() == if left_out { 0u64 } else { 1u64 }
+    }
+    // The shell of a waiter is left out only when the wait is all it names under the home, and its
+    // executable is shown not to be under it.
+    provide { std.sys.Host, std.os.Libc } {
+        let host = host_at("/nowhere", "", Budgets {})
+        let one = "/home/bin/crew"
+        let first = "/home/bin/crew-first"
+        let wrapped = "30 sh -c /home/bin/crew update --wait; echo done"
+        let relative = "30 ./bin/sh -c /home/bin/crew update --wait; echo done"
+        for (line, ran_as, exe, left_out) in [
+            ("$wrapped", "$one", "/bin/dash", true),
+            ("30 sh -c '/home/bin/crew' update --wait; echo done", "$one", "/bin/dash", true),
+            ("30 sh -c \"/home/bin/crew\" update --wait; echo done", "$one", "/bin/dash", true),
+            ("31 sh -c /home/bin/crew update --wait; echo done", "$one", "/bin/dash", false),
+            ("30 sh /home/x.sh", "$one", "/bin/dash", false),
+            ("30 sh -c /home/bin/crew update --wait; /home/bin/crew hook gates", "$one", "/bin/dash", false),
+            ("$relative", "$one", "/bin/dash", true),
+            ("$relative", "$one", "/real/home/bin/sh", false),
+            ("$relative", "$one", "", false),
+            ("30 sh -c /home/bin/crew-first update --wait; echo done", "$first", "/bin/dash", true),
+            ("30 sh -c /home/bin/crew-first update --wait; echo done", "$one", "/bin/dash", false),
+            ("$wrapped", "$first", "/bin/dash", false),
+        ] {
+            let images: Vec<Image> = []
+            if exe != "" { images.push(at(30, exe, "-c")) }
+            let kept = unwrapped(host, true, "/home", "/real/home", [(30u64, ran_as.clone())].to_vec(), images, ["$line"].to_vec())
+            assert kept.len() == if left_out { 0u64 } else { 1u64 }
+        }
+    }
 }
 
 test "the macOS scan counts any txt file under the home, and a process ps cannot read" {
@@ -236,6 +277,21 @@ test "the macOS scan counts any txt file under the home, and a process ps cannot
             shim(root, "ps", "case \"$$5\" in args=) echo '$args';; comm=) echo '$comm';; esac")?
             let found = counted("/nowhere", "", [], [], darwin_images(host_of(root, Budgets {}))?)
             assert found.len() == if left_out { 0u64 } else { 1u64 }
+        }
+        let waiter = darwin_argv("/home/bin/crew-first update --wait", ["/home/bin/crew-first"].to_vec())
+        assert std.text.join(waiter, "|") == "/home/bin/crew-first|update|--wait"
+        // A waiter's shell is left out only when `lsof` names its files and none is under the home.
+        for (lsof, left_out) in [
+            ("printf 'p30\\nftxt\\nn/bin/bash\\nftxt\\nn/usr/lib/dyld\\n'", true),
+            ("printf 'p30\\nftxt\\nn/real/home/bin/sh\\nftxt\\nn/usr/lib/dyld\\n'", false),
+            ("printf 'p30\\nftxt\\nn/bin/bash\\n'; exit 1", false),
+            ("exit 0", false),
+            ("printf 'p31\\nftxt\\nn/bin/bash\\n'", false),
+        ] {
+            shim(root, "lsof", "$lsof")?
+            let line = ["30 ./bin/sh -c /home/bin/crew update --wait; echo done"].to_vec()
+            let kept = unwrapped(host_of(root, Budgets {}), false, "/home", "/real/home", [(30u64, "/home/bin/crew")].to_vec(), [], line)
+            assert kept.len() == if left_out { 0u64 } else { 1u64 }
         }
         // A scan that cannot run, or that leaves out a `crew` that runs, is a failure. One that names
         // nothing because its processes ended is an empty one.

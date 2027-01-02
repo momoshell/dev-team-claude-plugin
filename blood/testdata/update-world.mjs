@@ -96,7 +96,9 @@ function same(name, args, status, arrange = () => {}, tail = '') {
     return run(program, args, w)
   })
   assert.equal(node.status, status, `${name}: ${node.stderr}`)
-  assert.deepEqual(blood, { ...node, stdout: node.stdout + tail }, name)
+  // Only Blood has `update --wait`, and its usage line says so.
+  const stderr = node.stderr.replace('usage: crew update [--force]', 'usage: crew update [--force | --wait]')
+  assert.deepEqual(blood, { ...node, stdout: node.stdout + tail, stderr }, name)
 }
 
 function compare() {

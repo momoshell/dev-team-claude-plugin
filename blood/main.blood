@@ -27,7 +27,7 @@ const VERBS: [Verb; 25] = [
     Verb { name: "steps", route: .Steps, help: .Some("  crew steps [--since <ISO date>] [--json]        count lane steps and repeat builder triggers") },
     Verb { name: "viz", route: .Viz, help: .Some("  crew viz                                        serve the visualizer") },
     Verb { name: "where", route: .Where, help: .Some("  crew where                                      print the crew home, its branch and its commit") },
-    Verb { name: "update", route: .Update, help: .Some("  crew update [--force]                           update the crew home and rebuild what changed") },
+    Verb { name: "update", route: .Update, help: .Some("  crew update [--force | --wait]                  update the crew home and rebuild what changed") },
     Verb { name: "help", route: .Help, help: .Some("  crew help | --help | -h                         list the commands") },
     Verb { name: "--help", route: .Help, help: .None },
     Verb { name: "-h", route: .Help, help: .None },

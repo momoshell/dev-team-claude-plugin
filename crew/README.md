@@ -24,7 +24,7 @@ crew closeout <lane> --discard                       # archive a stopped lane wi
 crew ci-checks list | dismiss <id> | accept <id> [--command <text>]  # failed CI steps of this project; accept adds a local check
 crew viz                                             # serve the visualizer from the crew home
 crew where                                           # the crew home, its branch and its commit; Blood adds the built binary
-crew update [--force]                                # fast-forward the crew home to origin/main and rebuild what changed; Blood also builds and links the binary
+crew update [--force | --wait]                       # fast-forward the crew home to origin/main and rebuild what changed; Blood also builds and links the binary; --wait is Blood only
 crew help | --help | -h                              # list the commands; Blood only
 ```
 
@@ -221,7 +221,7 @@ removing it by hand. With `maxActiveLanes` set, `crew start`, `crew finish --ret
 and `crew finish --rebase` refuse and name any unreadable candidate journal.
 A missing journal does not block admission.
 
-`crew update` refuses unless the crew home is on branch `stable` with no tracked changes; `--force` only overrides the refusal when processes still run from the home. `crew wait` and `crew inbox` only read and do not count. The Blood `update` also refuses, before it moves the home, when the Blood toolchain that the fetched `main` pins is missing or another version; `--force` does not override that.
+`crew update` refuses unless the crew home is on branch `stable` with no tracked changes; `--force` only overrides the refusal when processes still run from the home. `crew wait` and `crew inbox` only read and do not count. The Blood `crew update --wait` waits for those processes instead of refusing, and a waiting one does not count for another Blood `update`; see `blood/README.md`, Install and update. The Blood `update` also refuses, before it moves the home, when the Blood toolchain that the fetched `main` pins is missing or another version; `--force` does not override that.
 
 ### Stop checkpoints
 

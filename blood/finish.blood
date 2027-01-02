@@ -2223,7 +2223,10 @@ fn published_build(rows: Vec<std.json.Value>, lines: Vec<str>, last: u64, pr_at:
     if !done_builder(rows[build]) || !done_builder(rows[first]) { fail unproven() }
     let reviewed = flag(rows[last], "reviewed")
     if !explicit {
-        let scope = last_of(rows, 0, pr_at, "recheck-scope", "", "")
+        // A mechanical lane reads only the published commit's own row: an earlier attempt's precedes
+        // it. shortcut: build and judge read any earlier row, as before; bound them in their own change.
+        let from = if tier == "mechanical" { commit_at ?? 0 } else { 0 }
+        let scope = last_of(rows, from, pr_at, "recheck-scope", "", "")
         let carried = !repaired && if scope is .Some(i) { crew.lane_core.is(rows[i], "reason", "clean-disjoint") } else { false }
         reviewed = !carried
         let roles: Vec<str> = ["reviewer"].to_vec()

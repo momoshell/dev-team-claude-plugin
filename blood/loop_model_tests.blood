@@ -521,7 +521,7 @@ fn rechecked(m: Lane, tier: Tier, was: Rules, moved: Moved, spent: bool, proved:
                 head_changed: true, rechecks: if spent { crew.recheck.MAX_RECHECKS } else { 0 },
                 resolved: moved == .Resolved, lock_only: moved == .Locks || moved == .Dirtied,
             })
-            if !route.row {
+            if !route.row || tier == .Mechanical {
                 proof = .Some(seen(m, s.unnamed, proved))
                 if proved == .Unproven {
                     event = .Failed { why: .ProofUnproven }
@@ -546,9 +546,11 @@ fn rechecked(m: Lane, tier: Tier, was: Rules, moved: Moved, spent: bool, proved:
     }
     // What the rules let stand from before the move: a lane's clean disjoint or lock-file recheck
     // keeps the earlier suite (`recheck`), and a disjoint one the reviews, as a `--rebase` does
-    // (`republished`), which reads a lane finished by hand not at all.
+    // (`republished`), which reads a lane finished by hand not at all. A mechanical lane keeps its
+    // suite over a disjoint one only, and not on the ci gate.
     let reviewed = tier == .Mechanical || m.hand || m.kind != .Finish && moved == .Disjoint && holds
-    let tree = m.kind == .Start && tier != .Mechanical && holds && (moved == .Disjoint || moved == .Locks && !spent)
+    let kept = if tier == .Mechanical { moved == .Disjoint && m.gate != .Ci } else { moved == .Disjoint || moved == .Locks && !spent }
+    let tree = m.kind == .Start && holds && kept
     s.proof = proof ?? .Missing
     s.suite = suite ?? (if tree { s.suite } else { .Missing })
     s.lock = lock

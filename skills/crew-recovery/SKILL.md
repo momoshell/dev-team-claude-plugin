@@ -403,7 +403,9 @@ A planning resume follows the normal tier loop instead:
 build and judge can repeat only proof after a clean, measured disjoint rebase.
 A lock-file-only overlap can skip the suite after proof and green fast checks,
 but still needs scoped review. Mechanical lanes still re-prove the rebased
-commit and rerun the suite if the gate is `lane`.
+commit and rerun the suite if the gate is `lane`. Under the Blood loop a
+mechanical lane also skips the second suite after a clean, measured disjoint
+rebase.
 A red suite or proof with at least 30 seconds of run sleep credit (`sleep_credited_s`)
 runs once more on the unchanged tree (ADR-054 §1). Smaller credits still extend
 the time budget and are journaled, but do not trigger a sleep re-run. If the sleep

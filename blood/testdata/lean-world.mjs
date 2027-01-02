@@ -201,7 +201,7 @@ function act(prompt) {
       const body = ['proof-reuse', 'proof-replan'].includes(mode) ? "appendFileSync(" + JSON.stringify(task + '/runs') + ", existsSync(new URL('./a.txt', import.meta.url)) && readFileSync(new URL('./a.txt', import.meta.url), 'utf8').startsWith('hello') ? 'build\\\\n' : 'old\\\\n'); assert.match(readFileSync(new URL('./a.txt', import.meta.url), 'utf8'), /^hello/)" : mode.startsWith('proof-unproven') ? 'assert.ok(true)' : mode === 'proof-timeout' ? 'return new Promise((done) => setTimeout(done, 60000))' : "assert.match(readFileSync(new URL('./a.txt', import.meta.url), 'utf8'), /^hello/)"
       writeFileSync(work + '/a.test.mjs', "import test from 'node:test'\\nimport assert from 'node:assert/strict'\\nimport { readFileSync, appendFileSync, existsSync } from 'node:fs'\\ntest('greets', () => { " + body + " })\\n" + (mode === 'proof-renamed' ? "test('greets too', () => { " + body + " })\\n" : ''))
       envelope({ summary: 'added', tests: ['proof-mech-dropped', 'proof-dropped'].includes(mode) && nth > 1 ? [] : mode === 'proof-renamed' ? [{ file: 'a.test.mjs', title: 'greets' }, { file: 'a.test.mjs', title: 'greets too' }] : [{ file: 'a.test.mjs', title: 'greets' }], notes: 'built' , ...(mode.startsWith('proof-mech') ? { subject: 'feat(greet): greet by hand' } : {}) })
-    } else envelope({ summary: 'added', tests: [], notes: 'built', ...(mode.startsWith('mech') && !(mode === 'mech-finish-bare' && nth > 2) ? { subject: mode === 'mech-ci-repair' && nth > 1 ? 'fix(greet): repair the greeting' : 'feat(greet): greet by hand' } : {}) })
+    } else envelope({ summary: 'added', tests: [], notes: 'built', ...((mode.startsWith('mech') || mode === 'late-shared') && !(mode === 'mech-finish-bare' && nth > 2) ? { subject: mode === 'mech-ci-repair' && nth > 1 ? 'fix(greet): repair the greeting' : 'feat(greet): greet by hand' } : {}) })
     if (mode === 'stop-returned') { ready(); return 'hold' }
   } else if (prompt.includes('Use status done for a completed report')) {
     // The outward review and the warm-up each wait for the other's mark.
@@ -2273,14 +2273,14 @@ async function returned(lane, runtime, guidance) {
   return { status: /"status":"done"/.test(out) ? 0 : 1, out }
 }
 const invocations = (lane) => readdirSync(lane.task).filter((name) => name.startsWith('pause-'))
-function moveBase(lane, file = 'b.txt', content = 'theirs\n') {
+function moveBase(lane, file = 'b.txt', content = 'theirs\n', push = true) {
   const other = join(lane.root, 'other')
   if (!existsSync(other)) lane.git(lane.root, 'clone', '-q', '-b', 'trunk', lane.origin, 'other')
   else lane.git(other, 'pull', '-q', '--ff-only')
   writeFileSync(join(other, file), content)
   lane.git(other, 'add', '-A')
   lane.git(other, 'commit', '-qm', 'theirs')
-  lane.git(other, 'push', '-q', 'origin', 'trunk')
+  if (push) lane.git(other, 'push', '-q', 'origin', 'trunk')
 }
 
 // A recheck of one moved base reads each of its three lists once. The disjoint and published cases
@@ -2308,7 +2308,7 @@ exec '${real}' "$@"
     const reviewed = rows.findLast((row) => row.event === 'seat-turn' && row.role === 'reviewer' && row.stage !== 'outward-review')
     return {
       row: scopes[0], said: scopes.map((row) => [row.scope, row.review, row.reason ?? null, row.shared ?? null]), turns: turnsOf(rows),
-      prompt: lane.prompt('reviewer', Number(reviewed.id.split('.').at(-1))), reads: existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [], context,
+      prompt: reviewed && lane.prompt('reviewer', Number(reviewed.id.split('.').at(-1))), reads: existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [], context,
     }
   }
   const once = ({ row, reads, context }) => assert.deepEqual(reads.toSorted(), [`${row.oldBase} ${row.reviewed}`, `${row.onto} ${row.rebased}`, `${row.oldBase} ${row.onto}`].sort(), context)
@@ -2348,6 +2348,96 @@ exec '${real}' "$@"
   // A base that did not move compares nothing.
   const unmoved = rechecked(world('pr', 'reads-unmoved'), { fastChecks })
   assert.deepEqual([unmoved.said, unmoved.reads], [[], []], unmoved.context)
+
+  // A mechanical lane has no review to move the base under, so its `git` pushes the base's new commit
+  // before the first fetch that follows the lane's commit.
+  const lateMove = (lane) => gitDouble(lane, `case " $* " in *" fetch "*)
+  if [ ! -e '${lane.root}/moved' ] && grep -q '"event":"commit"' '${lane.journal}' 2>/dev/null; then
+    : > '${lane.root}/moved'; '${REAL_GIT}' -C '${lane.root}/other' push -q origin trunk >/dev/null 2>&1 || exit 1
+  fi ;;
+esac
+exec '${REAL_GIT}' "$@"
+`)
+  const stepsOf = (rows) => rows.flatMap((row) => row.event === 'check' && ['proof', 'suite'].includes(row.check) && row.result.status === 'green' ? [row.check]
+    : row.event === 'stage-end' && row.stage === 'rebase' && row.outcome.status === 'green' ? ['rebase']
+      : ['commit', 'recheck-scope', 'pr'].includes(row.event) ? [row.event] : []).join(' ')
+  // The PR names `checked` as the commit the carried suite ran on.
+  const attributed = (body, checked, oldBase, head, onto) => {
+    assert.ok(body.includes(`- The suite checked pre-rebase commit ${checked} on old base ${oldBase}. It was not repeated on rebased commit ${head} on new base ${onto} because the rebase was clean and shared no path.`), body)
+    assert.ok(body.includes(`- Suite on pre-rebase commit ${checked}: green;`), body)
+  }
+  for (const [name, mode, file, content, fault, steps] of [
+    ['disjoint', 'proof-mech', 'b.txt', 'theirs\n', false, 'rebase proof suite commit rebase proof recheck-scope pr'],
+    ['shared', 'late-shared', 'notes.txt', 'one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\ntheirs\n', false, 'rebase suite commit rebase suite pr'],
+    ['unreadable', 'proof-mech', 'b.txt', 'theirs\n', true, 'rebase proof suite commit rebase proof suite pr'],
+  ]) {
+    const lane = world(mode, `reads-mech-${name}`)
+    moveBase(lane, file, content, false)
+    lateMove(lane)
+    const got = rechecked(lane, { tier: 'mechanical', ...suite('green') }, fault)
+    const rows = lane.rows()
+    assert.equal(stepsOf(rows), steps, got.context)
+    assert.equal(got.turns, 'builder', got.context)
+    const committed = rows.find((row) => row.event === 'commit').head
+    const oldBase = lane.git(lane.work, 'rev-parse', `${committed}^`), onto = lane.git(lane.origin, 'rev-parse', 'trunk'), head = lane.git(lane.origin, 'rev-parse', 'lane')
+    assert.notEqual(head, committed, got.context)
+    const body = openedBody(lane)
+    if (name === 'disjoint') {
+      assert.deepEqual(got.said, [['measured', 'skipped', 'clean-disjoint', null]], got.context)
+      assert.deepEqual([got.row.reviewed, got.row.onto, got.row.rebased, got.row.oldBase], [committed, onto, head, oldBase], got.context)
+      once(got)
+      attributed(body, committed, oldBase, head, onto)
+    } else {
+      assert.deepEqual(got.said, [], got.context)
+      for (const range of [`${oldBase} ${committed}`, `${onto} ${head}`, `${oldBase} ${onto}`]) assert.ok(got.reads.includes(range), `${range}\n${got.context}`)
+      // The range the fault fails is the first one read.
+      if (fault) assert.equal(got.reads[0], `${oldBase} ${committed}`, got.context)
+      assert.doesNotMatch(body, /shared no path|pre-rebase/)
+    }
+  }
+
+  // Paused in the recheck's suite: the resume's recheck compares from the head that suite passed, not
+  // from the lane's commit. With no second move, the resume's first fetch fails instead, so the lane
+  // fetches and rebases again.
+  for (const [name, file, content, steps] of [
+    ['disjoint', 'b.txt', 'theirs\n', 'rebase suite commit rebase suite rebase recheck-scope pr'],
+    ['reverted', 'notes.txt', 'one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\n', 'rebase suite commit rebase suite rebase suite pr'],
+    ['unfetched', null, null, 'rebase suite commit rebase suite rebase pr'],
+  ]) {
+    const lane = world('late-shared', `reads-mech-again-${name}`)
+    moveBase(lane, 'notes.txt', 'one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\ntheirs\n', false)
+    lateMove(lane)
+    // The suite holds only for its run after the commit.
+    const held = `if [ -e '${lane.task}/hold-suite' ] && grep -q '"event":"commit"' '${lane.journal}'; then : > '${lane.task}/held'; i=0
+while [ ! -e '${lane.task}/release' ] && [ $i -lt 1500 ]; do sleep 0.02; i=$((i+1)); done; fi`
+    const paused = await pausedRun(lane, BLOOD, 'suite', BLOOD_PAUSE, { tier: 'mechanical', suite: { command: 'sh', args: ['-c', held], timeoutMs: 60000 } })
+    assert.equal(verdictOf(lane)?.reason, 'paused', paused.out)
+    const checked = lane.git(lane.work, 'rev-parse', 'HEAD'), oldBase = lane.git(lane.work, 'rev-parse', `${checked}^`)
+    // The record a binary that never advances `committed` writes too.
+    const saved = JSON.parse(readFileSync(resume(lane, '').resume.continuation, 'utf8')).run
+    assert.deepEqual([saved.sha, saved.committed, saved.pre_rebase], [checked, lane.rows().find((row) => row.event === 'commit').head, ''], paused.out)
+    if (file) moveBase(lane, file, content)
+    else gitDouble(lane, `case " $* " in *" fetch "*)
+  if [ ! -e '${lane.root}/unfetched' ]; then : > '${lane.root}/unfetched'; exit 128; fi ;;
+esac
+exec '${REAL_GIT}' "$@"
+`)
+    const ended = await returned(lane, 'blood', 'go on')
+    const rows = lane.rows()
+    assert.equal(ended.status, 0, ended.out)
+    assert.equal(stepsOf(rows), steps, ended.out)
+    const onto = lane.git(lane.origin, 'rev-parse', 'trunk'), head = lane.git(lane.origin, 'rev-parse', 'lane')
+    const scopes = rows.filter((row) => row.event === 'recheck-scope')
+    const body = openedBody(lane)
+    if (name === 'disjoint') {
+      assert.deepEqual(scopes.map((row) => [row.reason, row.reviewed, row.oldBase, row.onto, row.rebased]), [['clean-disjoint', checked, oldBase, onto, head]], ended.out)
+      attributed(body, checked, oldBase, head, onto)
+    } else {
+      if (!file) assert.equal(head, checked, ended.out)
+      assert.deepEqual(scopes, [], ended.out)
+      assert.doesNotMatch(body, /shared no path|pre-rebase/)
+    }
+  }
 }
 
 // Puts a `git` that runs `body` ahead of the real one.

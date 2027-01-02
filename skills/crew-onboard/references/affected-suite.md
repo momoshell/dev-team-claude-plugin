@@ -67,10 +67,10 @@ conflict-prediction moves and full build, judge and finish publishing-rebase
 rechecks soft-reset onto the new base before checks. No lane commits sit above
 that base at suite time. The loop stages measured lane paths, but the script
 must account for staged, unstaged and nonignored untracked paths. Proof-only
-publishing rechecks on build or judge run no second suite when their checks
-pass; lock-file rechecks skip it only when `fastChecks` is configured and passes.
+publishing rechecks on build or judge, and on a mechanical lane under the Blood
+loop, run no second suite when their checks pass; lock-file rechecks skip it only when `fastChecks` is configured and passes.
 
-A mechanical publishing-rebase suite still runs on the clean, committed rebased head. A clean tree must run everything. That fallback also
+When it runs, a mechanical publishing-rebase suite runs on the clean, committed rebased head. A clean tree must run everything. That fallback also
 makes onboarding and hand runs safe when there is no lane change.
 
 From the checkout root, union tracked changes against `HEAD` with nonignored

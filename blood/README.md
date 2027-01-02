@@ -162,7 +162,7 @@ settings in its record, which `crew onboard` of Blood accepts:
 | `compileCheck` | One command line, split as `fastChecks` are, with no shell. A word `{files}` becomes the files that differ from the lane's base, new ones included and deleted ones left out, each its own argument. The program comes before that word, `{files}` inside a longer word is refused, and so is a changed link or a path through one. A nested repository or submodule is no file of the checkout; where no file is left and one of them changed, nothing is run and the answer names it. Without `{files}` the command runs as written |
 | `checkTimeoutMs` | The limit for one request, 300000 when unset |
 
-The Node crew refuses these three as unknown keys, so to go back to Node remove all three from the record.
+Set them only once every lane of the project runs on Blood: the Node crew refuses all three as unknown keys.
 
 `crew check` compiles the lane's changes, and `crew check --test <file> <title>` then also runs that one
 test. There is no other form. The test runner is the one `proof` would use for the file: a `proof` entry

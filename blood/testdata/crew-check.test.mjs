@@ -66,6 +66,15 @@ process.exitCode = 1`)
 console.log('pkg.ConfigInvalid: missing key foo')
 console.log('  detail line\\n'.repeat(2000))
 process.exitCode = 1`)
+  // A long exception line, then another failure with more detail than the end of an answer holds.
+  const twice = script('twice.mjs', `console.log('Traceback (most recent call last):\\n  File "check.py", line 3, in <module>')
+console.log('pkg.ConfigInvalid: ' + 'x'.repeat(7800))
+console.log('error SECOND_FAILURE')
+console.log('  detail line\\n'.repeat(1000))
+process.exitCode = 1`)
+  // A compile that puts a FIFO where the check's own journal goes.
+  const journalled = script('journalled.mjs', `spawnSync('mkfifo', [process.env.CREW_TASK_DIR + '/crew-check.jsonl'])`)
+  writeFileSync(journalled, `import { spawnSync } from 'node:child_process'\n${readFileSync(journalled, 'utf8')}`)
   // A compile that puts a FIFO where the named test was.
   const piped = script('piped.mjs', `const fifo = 'ignored/a.test.mjs'
 rmSync(fifo)
@@ -211,6 +220,9 @@ test('other', () => say('two'))
   const cut = lane(by(`node ${deepTrace}`)).check().said
   assert.match(cut, /^crew check: red\n[\s\S]*pkg\.ConfigInvalid: missing key foo\n/)
   assert.ok(Buffer.byteLength(cut) <= 16000 + 'crew check: red\n\n'.length, String(cut.length))
+  const both = lane(by(`node ${twice}`)).check().said
+  assert.match(both, /pkg\.ConfigInvalid: x{100}[\s\S]*error SECOND_FAILURE\n/)
+  assert.ok(Buffer.byteLength(both) <= 16000 + 'crew check: red\n\n'.length, String(both.length))
 
   const over = lane(by(`node ${slow}`, { checkTimeoutMs: 4000 }))
   const late = over.check()
@@ -366,6 +378,13 @@ test('other', () => say('two'))
   assert.match(stuck.said, /^crew check: red\n[\s\S]*error KNOWN/)
   assert.deepEqual(blocked.rows().map((row) => [row.result, row.key]), [['red', '']])
   rmSync(join(blocked.cwd, 'ignored/a.test.mjs'))
+
+  // Nor does one that leaves a FIFO for the journal: there is no row, so the answer is a refusal.
+  const unkept = lane(by(`node ${journalled}`))
+  const lost = unkept.check()
+  assert.notEqual(lost.status, 0)
+  assert.match(lost.said, /crew-check\.jsonl is not a regular file/)
+  rmSync(join(unkept.task, 'crew-check.jsonl'))
 
   // The runner `proof` names for the file, told the title; one that takes none is not used.
   clear()

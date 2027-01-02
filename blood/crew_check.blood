@@ -4,6 +4,8 @@ namespace crew.crew_check
 
 const DEFAULT_LIMIT_MS: u64 = 300000
 const SAID_BYTES: u64 = 16000
+/// The most one failure line takes at the head of a cut answer.
+const LED_BYTES: u64 = 1000
 const USAGE: str = "usage: crew check [--test <file> <title>]"
 
 /// Why nothing was run.
@@ -237,14 +239,16 @@ fn excerpt(said: str) -> Excerpt {
 }
 
 /// What a command wrote of its failure, in `SAID_BYTES`: the end of its `excerpt`, led by the failure
-/// lines that would cut off.
+/// lines that would cut off, each clipped so that one long line leaves room for the others.
 fn short(wrote: str) -> str {
     let found = excerpt(wrote)
     let said = found.text.clone()
     if said.len() <= SAID_BYTES { return said }
     let led = ""
     for (at, line) in found.failures {
-        if said.len() - at > SAID_BYTES / 2 && led.len() + line.len() < SAID_BYTES / 2 { led.push("$line\n") }
+        let end = if line.len() > LED_BYTES { LED_BYTES } else { line.len() }
+        while !line.is_char_boundary(end) { end -= 1 }
+        if said.len() - at > SAID_BYTES / 2 && led.len() + end < SAID_BYTES / 2 { led.push("${line[0..end]}\n") }
     }
     let start = said.len() - (SAID_BYTES - led.len())
     while !said.is_char_boundary(start) { start += 1 }

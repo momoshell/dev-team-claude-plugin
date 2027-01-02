@@ -172,7 +172,8 @@ must take `{title}` in `run`, name its program (not `{title}` or `{report}`) and
 `crew check: green` and exit 0, or the diagnostics and exit 1. Where it recognises failure lines, the answer
 is each of those with the lines that go on from it (the next line, indented, diff and code-frame lines, and
 the line after a blank one), a Python traceback's exception line among them, and a count of the other lines left out; otherwise it is the output. A long answer
-is cut to its end, led by the failure lines the cut would drop. A title that matches no test, or more than
+is cut to its end, led by the failure lines the cut would drop: whole where they fit in half the answer, else with
+the middle of the longest left out, and a count of any that still do not fit. A title that matches no test, or more than
 one, is `not measured`, and so is a request over the limit. A report that is not a regular file is not
 opened: `the report could not be read`.
 

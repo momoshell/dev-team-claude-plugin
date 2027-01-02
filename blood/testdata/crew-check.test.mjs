@@ -72,6 +72,19 @@ console.log('pkg.ConfigInvalid: ' + 'x'.repeat(7800))
 console.log('error SECOND_FAILURE')
 console.log('  detail line\\n'.repeat(1000))
 process.exitCode = 1`)
+  // A long failure line whose reason is at its end, then more detail than an answer holds.
+  const longLine = script('long-line.mjs', `console.log('error: ' + 'x'.repeat(1100) + ' required key database.url is missing')
+console.log('  detail line\\n'.repeat(2000))
+process.exitCode = 1`)
+  // Long failure lines, a short one after them, and one longer than all the room there is.
+  const crowd = script('crowd.mjs', `for (let i = 0; i < 8; i++) console.log('error: START' + i + ' ' + 'é'.repeat(i === 7 ? 9000 : 1500) + ' END' + i)
+console.log('error SHORT_ONE')
+console.log('  detail line\\n'.repeat(2000))
+process.exitCode = 1`)
+  // More failure lines than the head of an answer holds.
+  const many = script('many.mjs', `for (let i = 0; i < 500; i++) console.log('error: N' + i + ' ' + 'x'.repeat(200))
+console.log('  detail line\\n'.repeat(2000))
+process.exitCode = 1`)
   // A compile that puts a FIFO where the check's own journal goes.
   const journalled = script('journalled.mjs', `spawnSync('mkfifo', [process.env.CREW_TASK_DIR + '/crew-check.jsonl'])`)
   writeFileSync(journalled, `import { spawnSync } from 'node:child_process'\n${readFileSync(journalled, 'utf8')}`)
@@ -223,6 +236,15 @@ test('other', () => say('two'))
   const both = lane(by(`node ${twice}`)).check().said
   assert.match(both, /pkg\.ConfigInvalid: x{100}[\s\S]*error SECOND_FAILURE\n/)
   assert.ok(Buffer.byteLength(both) <= 16000 + 'crew check: red\n\n'.length, String(both.length))
+  assert.match(lane(by(`node ${longLine}`)).check().said, /error: x{1100} required key database\.url is missing\n/)
+  const crowded = lane(by(`node ${crowd}`)).check().said
+  for (let i = 0; i < 8; i++) assert.match(crowded, new RegExp(`error: START${i} é+…é+ END${i}\n`))
+  assert.match(crowded, /\nerror SHORT_ONE\n/)
+  assert.ok(Buffer.byteLength(crowded) <= 16000 + 'crew check: red\n\n'.length, String(crowded.length))
+  const counted = lane(by(`node ${many}`)).check().said
+  const uncounted = Number(counted.match(/\((\d+) more failure lines left out\)\n/)[1])
+  assert.equal(counted.match(/^error: N\d+ x+…x+$/gm).length + uncounted, 500)
+  assert.ok(Buffer.byteLength(counted) <= 16000 + 'crew check: red\n\n'.length, String(counted.length))
 
   const over = lane(by(`node ${slow}`, { checkTimeoutMs: 4000 }))
   const late = over.check()

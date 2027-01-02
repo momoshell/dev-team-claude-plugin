@@ -4,8 +4,8 @@ namespace crew.crew_check
 
 const DEFAULT_LIMIT_MS: u64 = 300000
 const SAID_BYTES: u64 = 16000
-/// The most one failure line takes at the head of a cut answer.
-const LED_BYTES: u64 = 1000
+/// The least a cut failure line keeps at the head of an answer.
+const LED_BYTES: u64 = 80
 const USAGE: str = "usage: crew check [--test <file> <title>]"
 
 /// Why nothing was run.
@@ -170,7 +170,7 @@ fn diagnostic(line: str) -> bool {
         if line.contains(mark) { return true }
     }
     // pytest gives the detail of an assertion on lines led by `E`.
-    line.starts_with("E  ") || crew.failures.names_test(line)
+    line.starts_with("error ") || line.starts_with("E  ") || crew.failures.names_test(line)
 }
 
 /// Whether an unindented `line` still goes on from a failure line above: indented or blank, a line
@@ -238,18 +238,51 @@ fn excerpt(said: str) -> Excerpt {
     Excerpt { text: out, failures }
 }
 
+/// What `lines` take, a newline each, when none keeps more than `most` bytes.
+fn taken(lines: Vec<str>, most: u64) -> u64 {
+    let sum: u64 = 0
+    for line in lines { sum += std.num.min(line.len(), most) + 1 }
+    sum
+}
+
+/// Both ends of a `line` longer than `most` bytes.
+fn ends(line: str, most: u64) -> str {
+    if line.len() <= most { return line.clone() }
+    let head = (most - "…".len()) / 2
+    let tail = line.len() - head
+    while !line.is_char_boundary(head) { head -= 1 }
+    while !line.is_char_boundary(tail) { tail += 1 }
+    "${line[0..head]}…${line[tail..line.len()]}"
+}
+
 /// What a command wrote of its failure, in `SAID_BYTES`: the end of its `excerpt`, led by the failure
-/// lines that would cut off, each clipped so that one long line leaves room for the others.
+/// lines that would cut off. Those take up to half: whole where they fit, and otherwise only the
+/// longest are cut, all to one length, so that none crowds out another.
 fn short(wrote: str) -> str {
     let found = excerpt(wrote)
     let said = found.text.clone()
     if said.len() <= SAID_BYTES { return said }
-    let led = ""
+    let lost: Vec<str> = []
     for (at, line) in found.failures {
-        let end = if line.len() > LED_BYTES { LED_BYTES } else { line.len() }
-        while !line.is_char_boundary(end) { end -= 1 }
-        if said.len() - at > SAID_BYTES / 2 && led.len() + end < SAID_BYTES / 2 { led.push("${line[0..end]}\n") }
+        if said.len() - at > SAID_BYTES / 2 { lost.push(line.clone()) }
     }
+    // Room for the count of the lines that do not fit even when cut.
+    let room = SAID_BYTES / 2 - 64
+    let most = LED_BYTES
+    let past = room + 1
+    while past - most > 1 {
+        let middle = (most + past) / 2
+        if taken(lost, middle) <= room { most = middle } else { past = middle }
+    }
+    let led = ""
+    let held: u64 = 0
+    for line in lost {
+        let cut = ends(line, most)
+        if led.len() + cut.len() + 1 > room { break }
+        led.push("$cut\n")
+        held += 1
+    }
+    if held < lost.len() { led.push("(${lost.len() - held} more failure lines left out)\n") }
     let start = said.len() - (SAID_BYTES - led.len())
     while !said.is_char_boundary(start) { start += 1 }
     led.push(said[start..said.len()])

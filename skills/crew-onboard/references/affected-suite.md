@@ -183,7 +183,8 @@ Re-run onboarding after changing the configured `suite` command, proof entries
 or `worktreeSetup`. Editing only the contents of a script named by the unchanged
 `suite` command does not require re-onboarding. Neither do changes only to
 `suiteGate`, `ciTimeoutMs`, `suiteLock`, `suiteSlots`, `builderChecks`,
-`suiteTimeoutMs` or `proofTimeoutMs`.
+`suiteTimeoutMs`, `proofTimeoutMs`, `checksBy`, `compileCheck` or
+`checkTimeoutMs`.
 The onboarding hash covers selected configuration values, not script contents
 or the entire JSON file.
 In either case, commit and push the changes to the base branch before starting

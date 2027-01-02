@@ -85,7 +85,7 @@ async function main() {
     assert.deepEqual(run(binary, [], { env }), { status: 2, signal: null, stdout: Buffer.alloc(0), stderr: help.stdout })
     const listed = [...String(help.stdout).matchAll(/^  crew (\S+).*?\s{2,}\S.*$/gm)].map((match) => match[1])
     assert.equal(listed.length, String(help.stdout).match(/^  crew /gm).length, 'a line lacks a description')
-    assert.deepEqual([...new Set(listed)], [...VERBS, 'help'])
+    assert.deepEqual([...new Set(listed)], [...VERBS, 'check', 'help']) // Node has no `check`
   }
   for (const args of [[''], ['boot'], ['handshake'], ['a"b\\c\n\t\r\b\f\u0001\u001f\u007f é \u2028']]) {
     const node = run(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args], { env: { CREW_HOME: checkout } })

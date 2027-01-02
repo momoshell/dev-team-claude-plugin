@@ -45,6 +45,7 @@ crew closeout <lane>                    # remove a quiet merged lane's worktree,
 crew viz                                # serve the visualizer
 crew where | crew update                # the crew home; fast-forward it
 crew help                               # list the commands (Blood only)
+crew check [--test <file> <title>]      # compile the lane's changes, run one test (Blood only; in a seat of an opted-in lane)
 ```
 
 If the journal shows a successful publish but has no PR row, `crew finish`

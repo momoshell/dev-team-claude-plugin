@@ -530,6 +530,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         return failed(.InvalidInput)
     }
     run.base = onto.clone()
+    run.lane.base = onto.clone()
     run.start = onto.clone()
     run.sha = expected.clone()
     run.committed = expected.clone()
@@ -797,6 +798,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             // A builder the lead sent back hears the resolution ahead of the finish's own list (crew/loop.mjs:1958).
             if feedback is .Some(items) { run.feedback = copies(items) }
             run.base = onto.clone()
+            run.lane.base = onto.clone()
             run.start = onto.clone()
             // Only the stopped lane's last review, when the spec holds it, has something to carry over.
             run.reviews.after_move = run.reviews.snapshot.is_some()

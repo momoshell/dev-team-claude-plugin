@@ -23,6 +23,9 @@ pub struct Lane {
     pub guidance: Vec<str> = []
     /// The builder turns that were asked for the pull request form, by turn id.
     pub form_asked: Vec<str> = []
+    /// The base the lane last took, which `crew check` in a seat compares with; empty until then.
+    /// A pause does not keep it: the run it resumes holds it.
+    pub base: str = ""
 }
 
 /// What a pause record holds of a lane. The rest comes from the spec of the resume, or is counted
@@ -41,7 +44,7 @@ struct Kept {
 impl std.Json for Lane {
     fn to_json(x: Lane, mut out: [u8], mut at: u64) {
         // With no `..`, so a new field does not compile until it is kept or left out by name.
-        let Lane { spec: _, root: _, id: _, cwd: _, task_dir: _, tier, journal: _, turns, unwritten: _, journal_error: _, stage, ended, guidance, form_asked } = x
+        let Lane { spec: _, root: _, id: _, cwd: _, task_dir: _, tier, journal: _, turns, unwritten: _, journal_error: _, stage, ended, guidance, form_asked, base: _ } = x
         std.Json.to_json(Kept { tier: tier.clone(), turns, stage: stage.clone(), ended: ended.clone(), guidance: guidance.clone(), form_asked: form_asked.clone() }, mut out, mut at)
     }
     fn from_json(bytes: [u8], mut at: u64) -> Lane fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
@@ -419,6 +422,20 @@ fn brief_path(lane: Lane) -> str {
     "${lane.task_dir[0..lane.task_dir.len() - laid.len()]}/briefs/started/${lane.id}.md"
 }
 
+/// The environment a seat inherits. `CREW_CHECK_BASE` is there for an opted-in lane alone, and
+/// binds its seats to this program as `crew`.
+fn seat_vars(lane: Lane) -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = []
+    for (name, value) in std.sys.Env.vars() {
+        if name != "CREW_CHECK_BASE" { out.push((name.clone(), value.clone())) }
+    }
+    if crew.crew_check.opted_in(lane.spec) {
+        let base = if lane.base.is_empty() { crew.lane_core.text(lane.spec, "checkBase") ?? "" } else { lane.base.clone() }
+        out.push(("CREW_CHECK_BASE", base))
+    }
+    out
+}
+
 /// Runs the seat once over `prompt`, recording the prompt and turn rows of its session file.
 fn run_once(lane: Lane, seat: Seated, role: str, turn_id: str, stem: str, prompt: str, return_path: str, plan_path: str, early: bool) -> Ran
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
@@ -440,7 +457,7 @@ fails { std.sys.IoError } {
     let detail: std.json.Value = .Null
     let partial: std.json.Value = .Null
     try {
-        let host = crew.claude.Host { home: lane.root.clone(), base: std.sys.Fs.resolve(".")?, env: std.sys.Env.vars(), strict_record: true }
+        let host = crew.claude.Host { home: lane.root.clone(), base: std.sys.Fs.resolve(".")?, env: seat_vars(lane), strict_record: true }
         let ran = crew.seat.run_acp_seat(req, host, { ask => crew.seat.shell_allowed(ask) })?
         result = std.json.Value.parse(ran.result)?
     } catch {

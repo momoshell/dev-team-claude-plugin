@@ -1313,7 +1313,7 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, crew.run_pid.Pr
     let entry = ""
     try {
         // A finish.json takes the loop `crew start` would; a pause stays in the runtime that paused.
-        if run.resume.is_some() || std.sys.Env.var("CREW_BLOOD_LOOP") == .Some("1") {
+        if run.resume.is_some() || crew.crew_check.opted_in(lane.spec) || std.sys.Env.var("CREW_BLOOD_LOOP") == .Some("1") {
             program = "${std.sys.Process.self_path()?}"
             entry = "lean"
         } else {
@@ -1342,6 +1342,7 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, crew.run_pid.Pr
         std.sys.IoError { kind, .. } => { fail refusal("finish-unreadable", "cannot launch lane $id: ${crew.journal.error_code(kind)}") },
     }
     let args = run_env(run.resume.is_some())
+    if run.resume.is_none() && crew.crew_check.opted_in(lane.spec) { args.push("CREW_BLOOD_LOOP=1") }
     for arg in [program, entry, spec_path.clone()] { args.push(arg.clone()) }
     let .Some(pid) = crew.start_host.launch("/usr/bin/env", args, cwd, log) else {
         if !run.recovery.is_empty() && write_to(run_pid, run.recovery).is_some() { warn_pid() }

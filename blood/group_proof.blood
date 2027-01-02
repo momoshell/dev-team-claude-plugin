@@ -171,17 +171,25 @@ fn held(again: Vec<Row>, pid: i32, identity: str) -> bool {
     again[i].identity == identity
 }
 
-/// Whether row `at` is a member of the group, or descends from one through parents that both
-/// looks agree on.
-fn descends(rows: Vec<Row>, again: Vec<Row>, at: u64, pgid: i32) -> bool {
-    if rows[at].pgid == pgid { return held(again, rows[at].pid, rows[at].identity.clone()) }
+/// Whether `row` is a process recorded earlier, under the same identity.
+fn recorded(kept: Vec<(i32, str)>, row: Row) -> bool {
+    for one in kept {
+        if one.0 == row.pid && one.1 == row.identity { return true }
+    }
+    false
+}
+
+/// Whether row `at` is a member of the group or recorded in `kept`, or descends from one through
+/// parents that both looks agree on.
+fn descends(rows: Vec<Row>, again: Vec<Row>, at: u64, pgid: i32, kept: Vec<(i32, str)>) -> bool {
+    if rows[at].pgid == pgid || recorded(kept, rows[at]) { return held(again, rows[at].pid, rows[at].identity.clone()) }
     let current = at
     for _ in 0..rows.len() {
         let .Some(parent) = index_of(rows, rows[current].ppid) else { return false }
         if rows[parent].started > rows[current].started || !held(again, rows[current].pid, rows[current].identity.clone()) { return false }
         let .Some(seen) = index_of(again, rows[current].pid) else { return false }
         if again[seen].ppid != rows[current].ppid { return false }
-        if rows[parent].pgid == pgid { return held(again, rows[parent].pid, rows[parent].identity.clone()) }
+        if rows[parent].pgid == pgid || recorded(kept, rows[parent]) { return held(again, rows[parent].pid, rows[parent].identity.clone()) }
         current = parent
     }
     false
@@ -242,20 +250,70 @@ fn witnessed(rows: Vec<Row>, again: Vec<Row>, pgid: i32, own: i32) -> bool {
     false
 }
 
+/// The rows that descend from the group or from `kept`. A group number that is not `anchored` owns
+/// nothing, so only `kept` does then.
+fn owned(rows: Vec<Row>, again: Vec<Row>, pgid: i32, anchored: bool, kept: Vec<(i32, str)>) -> Vec<(i32, str)> {
+    let out: Vec<(i32, str)> = []
+    let group = if anchored { pgid } else { 0i32 - 1i32 }
+    for i in 0..rows.len() {
+        if rows[i].pid != pgid && descends(rows, again, i, group, kept) { out.push((rows[i].pid, rows[i].identity.clone())) }
+    }
+    out
+}
+
+/// `found` with the processes of `kept` that it does not name and whose PIDs still answer. A look
+/// may leave a live process out, and the identity is asked again before any signal.
+fn with_kept(found: Vec<(i32, str)>, kept: Vec<(i32, str)>) -> Vec<(i32, str)> needs { std.sys.ProcSys } {
+    let out = found.clone()
+    for one in kept {
+        let named = false
+        for other in found {
+            if other.0 == one.0 { named = true }
+        }
+        if !named && signal(one.0, 0i32) != ESRCH { out.push((one.0, one.1.clone())) }
+    }
+    out
+}
+
+/// One look while the command of the unreaped child `parent` runs: what to keep for the next one. A
+/// process recorded once stays owned after its parent is gone, and while a look leaves it out.
+pub fn still_owned(pgid: i32, parent: i32, helper: str, kept: Vec<(i32, str)>) -> Vec<(i32, str)>
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys } {
+    let rows = snapshot(helper)
+    if rows.is_empty() { return kept.clone() }
+    with_kept(owned(rows, rows, pgid, child_leads(rows, rows, pgid, parent), kept), kept)
+}
+
 /// What the group kill may miss: descendants outside the group, which the kill would reparent out
 /// of reach. Recorded before the SIGKILL, signalled after it. `parent` anchors the group number to
-/// our unreaped child; without one a witnessed member anchors it.
-pub fn record_descendants(pgid: i32, parent: Option<i32>, helper: str) -> Sweep needs { std.sys.Fs, std.sys.Process } {
+/// our unreaped child; without one a witnessed member anchors it. `kept` is what `still_owned` saw.
+pub fn record_descendants(pgid: i32, parent: Option<i32>, helper: str, kept: Vec<(i32, str)> = []) -> Sweep
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys } {
     let rows = snapshot(helper)
-    let again = snapshot(helper)
-    let out: Vec<(i32, str)> = []
-    if rows.is_empty() || again.is_empty() { return Sweep { unswept: "unreadable-table", strays: out } }
+    // A table that cannot be read once is not waited for twice.
+    let again = if rows.is_empty() { [] } else { snapshot(helper) }
+    if rows.is_empty() || again.is_empty() { return Sweep { unswept: "unreadable-table", strays: kept.clone() } }
     let anchored = if parent is .Some(p) { child_leads(rows, again, pgid, p) } else { witnessed(rows, again, pgid, number("${std.sys.Process.pid()}")) }
-    if !anchored { return Sweep { unswept: "unproven-leader", strays: out } }
-    for i in 0..rows.len() {
-        if rows[i].pid != pgid && descends(rows, again, i, pgid) { out.push((rows[i].pid, rows[i].identity.clone())) }
+    Sweep { unswept: if anchored { "" } else { "unproven-leader" }, strays: with_kept(owned(rows, again, pgid, anchored, kept), kept) }
+}
+
+/// One round of a swept cutoff: SIGKILL to each of `strays` that one look shows under its identity.
+/// Returns those still owed. One is done with when its PID is gone or names another process; one
+/// the look leaves out is owed still.
+pub fn end_strays(strays: Vec<(i32, str)>, helper: str) -> Vec<(i32, str)>
+needs { std.sys.ProcSys, std.sys.Fs, std.sys.Process } {
+    let owed: Vec<(i32, str)> = []
+    if strays.is_empty() { return owed }
+    let now = snapshot(helper)
+    for one in strays {
+        if signal(one.0, 0i32) == ESRCH { continue }
+        if index_of(now, one.0) is .Some(i) {
+            if now[i].identity != one.1 { continue }
+            let _ = signal(one.0, SIGKILL)
+        }
+        owed.push((one.0, one.1.clone()))
     }
-    Sweep { strays: out }
+    owed
 }
 
 /// Signals each recorded process that still reads as it did, and returns how many were signalled.

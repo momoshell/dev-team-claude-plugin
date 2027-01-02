@@ -80,18 +80,31 @@ pub struct Checkout {
 struct Probe {
     cwd: str
     ms: u64
+    /// Set by `crew check`: the reader `run_swept` takes, to end what left a cut command's group.
+    sweeper: Option<str> = .None
 }
 
 /// `.None` when Git did not exit 0, or 1 where `accept_one` is set and then the text is empty.
 /// Anything Git says on standard error may be something it left out, so it is noted.
-fn git(at: Probe, args: Vec<str>, accept_one: bool, mut notes: Vec<str>) -> Option<str>
-needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fn git(at: Probe, mut deadline_ns: u64, mut left: str, args: Vec<str>, accept_one: bool, mut notes: Vec<str>) -> Option<str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
 fails { std.sys.IoError } {
+    // Nothing is started after a deadline.
+    if deadline_ns != 0 && std.sys.Clock.now() >= deadline_ns { return .None }
+    let controls = crew.checks.Controls.new()
+    controls.sleep_credit = deadline_ns != 0
+    controls.credit_hard = deadline_ns != 0
     let all: Vec<str> = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-C", at.cwd.clone()].to_vec()
     for arg in args { all.push(arg.clone()) }
     let watcher = crew.child.stop_signals()?
-    let out = crew.checks.run(crew.checks.Spec { cwd: at.cwd.clone(), program: "git", args: all, env: crew.checks.git_env(), timeout_ms: at.ms },
-        crew.checks.Controls.new(), watcher)
+    let spec = crew.checks.Spec { cwd: at.cwd.clone(), program: "git", args: all, env: crew.checks.git_env(), timeout_ms: at.ms }
+    let out = if at.sweeper is .Some(helper) {
+        crew.checks.run_swept(spec, controls, deadline_ns, watcher, helper)
+    } else {
+        crew.checks.run_until(spec, controls, deadline_ns, watcher)
+    }
+    if at.sweeper.is_some() && out.timed_out { left.push(crew.checks.left_behind(out)) }
+    if deadline_ns != 0 { deadline_ns += out.slept_ns }
     crew.child.end_if_stopped(move watcher, out.stopped || out.status == "cancelled")?
     if !out.stderr.is_empty() {
         let said = out.stderr.trim().replace("\n", " ")
@@ -114,7 +127,7 @@ fn lossy(name: str) -> bool {
 
 /// What `git add` would take from one path of the worktree, `.None` when that cannot be read
 /// exactly.
-fn entry(file: str, filemode: bool, ms: u64) -> Option<str>
+fn entry(file: str, filemode: bool, ms: u64, mut deadline_ns: u64, mut left: str, sweeper: Option<str>) -> Option<str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     if lossy(file) { return .None }
     try {
@@ -128,7 +141,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
                 std.sys.IoError { kind: .NotFound, .. } => { return .Some("directory") },
                 _ => ?,
             }
-            let .Some(inner) = checkout(file, ms) else { return .None }
+            let .Some(inner) = checkout_within(file, ms, mut deadline_ns, mut left, sweeper) else { return .None }
             if inner.unreadable.len() > 0 { return .None }
             let all = inner.head.clone()
             for one in inner.paths { all.push("\0${one.path}\0${one.held}") }
@@ -136,7 +149,13 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         }
         if !(found.kind is .File) { return .None }
         let mode = if filemode && (found.mode & 0o100u16) != 0u16 { "100755" } else { "100644" }
-        .Some("$mode ${crew.readgate.sha256_hex(std.sys.Fs.read(file)?.view_of())}")
+        // Under a deadline, a file swapped for a FIFO since the lstat must not block the open.
+        let hash = if deadline_ns == 0 {
+            crew.readgate.sha256_hex(std.sys.Fs.read(file)?.view_of())
+        } else {
+            crew.readgate.sha256_hex(std.sys.Fs.read_regular_bounded_nofollow(file, crew.lane_core.MAX_READ)?.view_of())
+        }
+        .Some("$mode $hash")
     } catch {
         // A tracked file under a directory that is now a file is missing, too.
         std.sys.IoError { kind, .. } => if kind is .NotFound || crew.journal.error_code(kind) == "ENOTDIR" { .Some("missing") } else { .None },
@@ -151,24 +170,34 @@ fn add(mut paths: std.Map<str, str>, path: str, held: str) {
 /// `checkoutState`: `.None` when Git cannot measure `cwd`. `ms` bounds each Git operation.
 pub fn checkout(cwd: str, ms: u64) -> Option<Checkout>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let none: u64 = 0
+    let left = ""
+    checkout_within(cwd, ms, mut none, mut left)
+}
+
+/// `checkout` with every Git operation bounded by one monotonic time, which host sleep moves; 0 is
+/// none. No file is read once it has passed. With `sweeper`, a cut Git also loses what left its
+/// group, and `left` gains what could not be made sure of.
+pub fn checkout_within(cwd: str, ms: u64, mut deadline_ns: u64, mut left: str, sweeper: Option<str> = .None) -> Option<Checkout>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     try {
-        let at = Probe { cwd: cwd.clone(), ms }
+        let at = Probe { cwd: cwd.clone(), ms, sweeper: sweeper.clone() }
         let unreadable: Vec<str> = []
         let paths: std.Map<str, str> = std.Map.new()
-        let .Some(top) = git(at, ["rev-parse", "--show-toplevel"], false, mut unreadable)? else { return .None }
+        let .Some(top) = git(at, mut deadline_ns, mut left, ["rev-parse", "--show-toplevel"], false, mut unreadable)? else { return .None }
         let root = without_newline(top)
         // With an empty or invalid `.git`, Git answers for an enclosing repository.
         if std.sys.Fs.resolve(root)? != std.sys.Fs.resolve(cwd)? { return .None }
-        let .Some(mode) = git(at, ["config", "--type=bool", "--default=true", "core.filemode"], false, mut unreadable)? else { return .None }
+        let .Some(mode) = git(at, mut deadline_ns, mut left, ["config", "--type=bool", "--default=true", "core.filemode"], false, mut unreadable)? else { return .None }
         let filemode = mode.trim() == "true"
-        let .Some(staged) = git(at, ["ls-files", "-z", "-v", "--stage", "--full-name"], false, mut unreadable)? else { return .None }
+        let .Some(staged) = git(at, mut deadline_ns, mut left, ["ls-files", "-z", "-v", "--stage", "--full-name"], false, mut unreadable)? else { return .None }
         for record in staged.split("\0") {
             if record.is_empty() { continue }
             let pieces = record.split("\t")
             if pieces.len() < 2 { return .None }
             add(mut paths, record[pieces[0].len() + 1..record.len()].clone(), pieces[0].clone())
         }
-        let .Some(status) = git(at, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], false, mut unreadable)? else { return .None }
+        let .Some(status) = git(at, mut deadline_ns, mut left, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], false, mut unreadable)? else { return .None }
         for record in status.split("\0") {
             if record.is_empty() { continue }
             if record.len() < 4 { return .None }
@@ -179,23 +208,24 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         names.sort()
         let all: Vec<Held> = []
         for name in names {
-            let held = if entry("$root/$name", filemode, ms) is .Some(found) { found } else {
+            if deadline_ns != 0 && std.sys.Clock.now() >= deadline_ns { return .None }
+            let held = if entry("$root/$name", filemode, ms, mut deadline_ns, mut left, sweeper) is .Some(found) { found } else {
                 unreadable.push(name.clone())
                 "unreadable"
             }
             add(mut paths, name, held)
             all.push(Held { path: name.clone(), held: paths.get(name) ?? "" })
         }
-        let .Some(verified) = git(at, ["rev-parse", "--verify", "-q", "HEAD"], true, mut unreadable)? else { return .None }
+        let .Some(verified) = git(at, mut deadline_ns, mut left, ["rev-parse", "--verify", "-q", "HEAD"], true, mut unreadable)? else { return .None }
         let head = ""
         if !verified.is_empty() {
-            let .Some(named) = git(at, ["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"], false, mut unreadable)? else { return .None }
+            let .Some(named) = git(at, mut deadline_ns, mut left, ["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"], false, mut unreadable)? else { return .None }
             head = without_newline(named)
         } else {
             // Unborn only when the ref HEAD names is not there at all.
-            let .Some(named) = git(at, ["symbolic-ref", "HEAD"], false, mut unreadable)? else { return .None }
+            let .Some(named) = git(at, mut deadline_ns, mut left, ["symbolic-ref", "HEAD"], false, mut unreadable)? else { return .None }
             let ref = without_newline(named)
-            if git(at, ["for-each-ref", ref.clone()], false, mut unreadable)? != .Some("") { return .None }
+            if git(at, mut deadline_ns, mut left, ["for-each-ref", ref.clone()], false, mut unreadable)? != .Some("") { return .None }
             head = "unborn\n$ref"
         }
         if lossy(head) { unreadable.push(head.clone()) }

@@ -159,7 +159,7 @@ settings in its record, which `crew onboard` of Blood accepts:
 | Setting | Meaning |
 | --- | --- |
 | `checksBy` | `"crew"` turns it on. Unset or `"model"` changes nothing |
-| `compileCheck` | One command line, split as `fastChecks` are, with no shell. A word `{files}` becomes the files that differ from the lane's base, new ones included and deleted ones left out, each its own argument. The program comes before that word, `{files}` inside a longer word is refused, and so is a changed link or a path through one. Without `{files}` the command runs as written |
+| `compileCheck` | One command line, split as `fastChecks` are, with no shell. A word `{files}` becomes the files that differ from the lane's base, new ones included and deleted ones left out, each its own argument. The program comes before that word, `{files}` inside a longer word is refused, and so is a changed link or a path through one. A nested repository or submodule is no file of the checkout; where no file is left and one of them changed, nothing is run and the answer names it. Without `{files}` the command runs as written |
 | `checkTimeoutMs` | The limit for one request, 300000 when unset |
 
 The Node crew refuses these three as unknown keys, so to go back to Node remove all three from the record.
@@ -173,7 +173,8 @@ must take `{title}` in `run`, name its program (not `{title}` or `{report}`) and
 is each of those with the lines that go on from it (the next line, indented, diff and code-frame lines, and
 the line after a blank one), a Python traceback's exception line among them, and a count of the other lines left out; otherwise it is the output. A long answer
 is cut to its end, led by the failure lines the cut would drop. A title that matches no test, or more than
-one, is `not measured`, and so is a request over the limit.
+one, is `not measured`, and so is a request over the limit. A report that is not a regular file is not
+opened: `the report could not be read`.
 
 A request over the limit ends the process group of the command it was running, Git's and the file matcher's
 included, with the descendants that left the group. Those are recorded while the command runs, about every
@@ -187,7 +188,8 @@ is reaped, and a worker that left the group stays.
 
 The same request on unchanged tracked and new files, base and commands gets the earlier answer, marked
 `(reused)`, and nothing is run. The named test file's own mode and content count too, so an edit of one in a
-submodule, a nested repository or an ignored folder runs it again. Each answer is a row in `task/crew-check.jsonl`: `at`, `request`,
+submodule, a nested repository or an ignored folder runs it again; one that cannot be read as a regular file
+is never reused. Each answer is a row in `task/crew-check.jsonl`: `at`, `request`,
 `result`, `seconds`, `reused`, `key` and `said`.
 
 It works only in a seat of an opted-in lane, which it finds from `CREW_TASK_DIR` and `CREW_CHECK_BASE`.

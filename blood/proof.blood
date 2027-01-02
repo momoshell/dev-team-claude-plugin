@@ -547,9 +547,11 @@ struct Report {
     missing: bool
 }
 
-fn read_report(path: str) -> Report needs { std.sys.Fs } {
+/// With `regular`, only a regular file is opened: what a runner left there may be a FIFO, whose
+/// plain open blocks.
+fn read_report(path: str, regular: bool = false) -> Report needs { std.sys.Fs } {
     try {
-        let bytes = std.sys.Fs.read(path)?
+        let bytes = if regular { std.sys.Fs.read_regular_bounded_nofollow(path, crew.lane_core.MAX_READ)?.view_of().to_vec() } else { std.sys.Fs.read(path)? }
         let lossy = std.sys.decode_utf8_lossy(bytes.clone())
         // Invalid UTF-8 gives no cases.
         let valid = std.bytes.of_str(lossy).len() == bytes.len()
@@ -1542,7 +1544,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Sig
 /// answer is neither.
 pub fn named_verdict(named: NamedTest, cwd: str, file: str, title: str, ran: crew.checks.Run) -> str needs { std.sys.Fs } {
     if !named.report.is_empty() {
-        let report = read_report(named.report)
+        let report = read_report(named.report, true)
         let .Some(cases) = report.cases else { return if report.missing { "the test runner wrote no report" } else { "the report could not be read" } }
         let hit: Vec<str> = []
         for c in cases {

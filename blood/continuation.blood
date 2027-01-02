@@ -149,7 +149,13 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         }
         if !(found.kind is .File) { return .None }
         let mode = if filemode && (found.mode & 0o100u16) != 0u16 { "100755" } else { "100644" }
-        .Some("$mode ${crew.readgate.sha256_hex(std.sys.Fs.read(file)?.view_of())}")
+        // Under a deadline, a file swapped for a FIFO since the lstat must not block the open.
+        let hash = if deadline_ns == 0 {
+            crew.readgate.sha256_hex(std.sys.Fs.read(file)?.view_of())
+        } else {
+            crew.readgate.sha256_hex(std.sys.Fs.read_regular_bounded_nofollow(file, crew.lane_core.MAX_READ)?.view_of())
+        }
+        .Some("$mode $hash")
     } catch {
         // A tracked file under a directory that is now a file is missing, too.
         std.sys.IoError { kind, .. } => if kind is .NotFound || crew.journal.error_code(kind) == "ENOTDIR" { .Some("missing") } else { .None },

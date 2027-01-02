@@ -61,6 +61,21 @@ left.unref()`)
 console.log('pkg.ConfigInvalid: missing key foo\\n  in section EXTRA')
 console.log('routine\\n'.repeat(400))
 process.exitCode = 1`)
+  // A traceback whose exception line is ahead of more indented detail than an answer holds.
+  const deepTrace = script('deep-trace.mjs', `console.log('Traceback (most recent call last):\\n  File "check.py", line 3, in <module>\\n    main()')
+console.log('pkg.ConfigInvalid: missing key foo')
+console.log('  detail line\\n'.repeat(2000))
+process.exitCode = 1`)
+  // A compile that puts a FIFO where the named test was.
+  const piped = script('piped.mjs', `const fifo = 'ignored/a.test.mjs'
+rmSync(fifo)
+spawnSync('mkfifo', [fifo])
+console.log('a.ts(1,1): error KNOWN')
+process.exitCode = 1`)
+  writeFileSync(piped, `import { rmSync } from 'node:fs'\nimport { spawnSync } from 'node:child_process'\n${readFileSync(piped, 'utf8')}`)
+  // A runner that leaves a FIFO where its report belongs.
+  const blocker = script('blocker.mjs', `spawnSync('mkfifo', [process.argv[2]])`)
+  writeFileSync(blocker, `import { spawnSync } from 'node:child_process'\n${readFileSync(blocker, 'utf8')}`)
   // A clean filter that, under the snapshot's `git status` alone, starts a detached worker and waits.
   const filter = script('filter.mjs', `const ps = (field, pid) => spawnSync('ps', ['-o', field + '=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim()
 if ((ps('args', process.ppid) + ps('args', ps('ppid', process.ppid))).includes(' status ')) {
@@ -136,7 +151,7 @@ test('other', () => say('two'))
     }
     const env = { ...process.env, HOME: root, CREW_HOME: join(source, '..'), CREW_NO_NODE: '1', CREW_TASK_DIR: task, CREW_CHECK_BASE: git('rev-parse', 'HEAD') }
     const check = (args = [], more = {}) => {
-      const out = spawnSync(built, ['check', ...args], { cwd, env: { ...env, ...more }, encoding: 'utf8', timeout: 60_000 })
+      const out = spawnSync(built, ['check', ...args], { cwd, env: { ...env, ...more }, encoding: 'utf8', timeout: 60_000, killSignal: 'SIGKILL' })
       return { status: out.status, said: `${out.stdout}${out.stderr}` }
     }
     const rows = () => lines(join(task, 'crew-check.jsonl'))
@@ -192,6 +207,10 @@ test('other', () => say('two'))
   const raised = lane(by(`node ${traced}`)).check().said
   assert.match(raised, /main\(\)\npkg\.ConfigInvalid: missing key foo\n  in section EXTRA\n/)
   assert.doesNotMatch(raised, /routine/)
+  // A cut answer leads with the exception line of a traceback.
+  const cut = lane(by(`node ${deepTrace}`)).check().said
+  assert.match(cut, /^crew check: red\n[\s\S]*pkg\.ConfigInvalid: missing key foo\n/)
+  assert.ok(Buffer.byteLength(cut) <= 16000 + 'crew check: red\n\n'.length, String(cut.length))
 
   const over = lane(by(`node ${slow}`, { checkTimeoutMs: 4000 }))
   const late = over.check()
@@ -266,6 +285,15 @@ test('other', () => say('two'))
   assert.match(lane(by('{files}')).check().said, /no compileCheck command/)
   assert.match(lane(by(`node ${ok} --inputs={files}`)).check().said, /no compileCheck command/)
   assert.equal(lines(compiled).length, 1)
+  // A changed nested repository is no file to compile, and nothing was deleted.
+  const inner = lane(by(`node ${ok} {files}`), false)
+  inner.git('init', '-q', 'sub')
+  inner.put('sub/in.ts', 'in\n')
+  const omitted = inner.check()
+  assert.equal(omitted.status, 1, omitted.said)
+  assert.match(omitted.said, /sub\/?: a nested repository or submodule/)
+  assert.doesNotMatch(omitted.said, /deleted/)
+  assert.equal(lines(compiled).length, 1)
 
   // Nothing is run, and no Node crew is asked.
   clear()
@@ -330,6 +358,15 @@ test('other', () => say('two'))
   assert.equal(deep(), 'crew check: green\n')
   assert.deepEqual(lines(ran), ['deep', 'deep'])
 
+  // A compile that leaves a FIFO for the named test does not block the fingerprint.
+  const blocked = lane(by(`node ${piped}`))
+  mkdirSync(join(blocked.cwd, 'ignored'))
+  blocked.put('ignored/a.test.mjs', "import { test } from 'node:test'\ntest('held', () => {})\n")
+  const stuck = blocked.check(['--test', 'ignored/a.test.mjs', 'held'])
+  assert.match(stuck.said, /^crew check: red\n[\s\S]*error KNOWN/)
+  assert.deepEqual(blocked.rows().map((row) => [row.result, row.key]), [['red', '']])
+  rmSync(join(blocked.cwd, 'ignored/a.test.mjs'))
+
   // The runner `proof` names for the file, told the title; one that takes none is not used.
   clear()
   const entry = (run) => by(`node ${ok}`, { proof: [{ match: '*.spec.txt', run }] })
@@ -343,4 +380,9 @@ test('other', () => say('two'))
   chmodSync(marker, 0o755)
   assert.match(lane(entry('{title} {file} {report}')).check(['--test', 'one.spec.txt', marker]).said, /does not name its program/)
   assert.equal(lines(ran).length, 1)
+  // A FIFO where the report belongs is not opened.
+  const unread = lane(entry(`node ${blocker} {report} {title}`))
+  assert.match(unread.check(['--test', 'one.spec.txt', 'x']).said, /^crew check: not measured\nthe report could not be read\n/)
+  assert.deepEqual(unread.rows().map((row) => row.result), ['not-measured'])
+  rmSync(join(unread.task, 'crew-check-report'), { recursive: true, force: true })
 })
